@@ -1,5 +1,15 @@
 # Release notes
 
+## 1.3.0 — 2026-12-02
+
+Complete timeline filtering architecture rebuild: genuine pre-render network filtering, multi-level L1/L2/L3 country metadata cache, coordinated cross-tab lookup scheduler, and slim DOM companion layer.
+
+- **Pre-render GraphQL filtering (`src/injected/x-bridge.ts`, `src/injected/timeline-transformer.ts`)**: Intercepts both `window.fetch` and `XMLHttpRequest` timeline payloads (`HomeTimeline`, `HomeLatestTimeline`, `SearchTimeline`, `ListLatestTweetsTimeline`, `Bookmarks`, `ExplorePage`, `GenericTimelineById`, `TweetDetail`), removing confirmed excluded countries, ads, and blocked handles synchronously from L1 cache before X's React virtualizer renders them. Correctly handles `TimelineTimelineModule`, reposts, quoted posts, `TimelinePinEntry`, `TimelineReplaceEntry`, `TimelineAddToModule`, and pagination cursors, with safe passthrough fallback on unsupported payloads.
+- **L1/L2/L3 Country Metadata Engine (`src/geo/country-cache.ts`, `src/storage/db.ts`)**: Hydrates an in-memory L1 cache from a compact `chrome.storage.local` mirror in milliseconds (even across service-worker suspension), backed by IndexedDB (`L2`) and X `AboutAccountQuery` (`L3`). Distinguishes 7 metadata states (`allowed`, `excluded`, `unknown`, `pending`, `unavailable`, `temp_failure`, `stale`), handles numeric ID primary keys and handle rebinds, and recomputes country rules immediately when preferences change without re-fetching.
+- **Coordinated L3 Lookup Scheduler (`src/geo/lookup-scheduler.ts`, `src/background/service-worker.ts`)**: Deduplicates lookups across all open X tabs, prioritizes near-viewport authors, bounds queues, adapts concurrency (1–3), applies jittered exponential backoff and 6-hour negative caching, cancels obsolete tabs/routes, and strictly honors HTTP `429` / `Retry-After` / `x-rate-limit-reset`.
+- **Smooth & Strict Filtering Modes**: Adds explicit **Smooth** (default: zero stalls on unknowns, async background verification) and **Strict** (withholds unverified posts in a Strict Candidate Buffer and pauses empty `Bottom` cursors instead of looping pagination) modes in Popup and Dashboard.
+- **Slim DOM Companion & Diagnostics (`src/content/timeline-app.tsx`, `src/diagnostics/perf-diagnostics.ts`)**: Removes the global CSS country gate and pending-row collapsing, scopes DOM observation to ignore engagement counter/image/label churn, eliminates duplicate post evaluations via `WeakMap` and `articlesByHandle`, provides a safe reload prompt when toggling off after pre-render filtering, and adds opt-in Developer Diagnostics.
+
 ## 1.2.4
 
 - Require country or region clearance by default when location blocks are active. Check quoted and reposting accounts when X identifies them.

@@ -117,6 +117,27 @@ export function CountryPicker({ country, onChange, compact = false }: CountryPic
             <option value="hide">Hide Unknown Locations</option>
           </select>
         </div>
+        <div class="xa-row-between" style={{ marginBottom: '10px' }}>
+          <div>
+            <div class="xa-field-title">Live Timeline Filtering Mode</div>
+            <div class="xa-field-desc">
+              Smooth removes known excluded countries before render without stalling; Strict withholds unverified posts until confirmed.
+            </div>
+          </div>
+          <select
+            class="xa-select"
+            value={country.filteringMode ?? 'smooth'}
+            onChange={(e) =>
+              onChange({
+                ...country,
+                filteringMode: (e.target as HTMLSelectElement).value as 'smooth' | 'strict',
+              })
+            }
+          >
+            <option value="smooth">Smooth (Default)</option>
+            <option value="strict">Strict (Withhold Unverified)</option>
+          </select>
+        </div>
         <label class="xa-check-row">
           <input type="checkbox" checked={country.requireConfirmedLocation}
             onChange={(event) => onChange({ ...country, requireConfirmedLocation: event.currentTarget.checked })} />

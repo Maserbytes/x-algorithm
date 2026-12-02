@@ -1,8 +1,8 @@
-import type { FeedCountryPlan } from '../geo/feed-country-plan';
-import { relatedLocationAuthors } from '../geo/countries';
+import type { CompactL1Tuple, PreRenderFilterConfig } from '../geo/country-cache';
 import type {
   AccountProfile,
   FeedSource,
+  FilteredPostRecord,
   PostCandidate,
   UserPreferences,
 } from '../types/domain';
@@ -38,7 +38,7 @@ export function callPageBridge<T = any>(type: string, payload?: unknown, timeout
     const timer = setTimeout(() => {
       if (pendingRpc.has(requestId)) {
         pendingRpc.delete(requestId);
-        resolve({ ok: false, error: 'Page bridge timeout' } as T);
+        resolve({ ok: false, status: 0, error: 'Page bridge timeout' } as T);
       }
     }, timeoutMs);
     pendingRpc.set(requestId, (res) => {
@@ -49,34 +49,76 @@ export function callPageBridge<T = any>(type: string, payload?: unknown, timeout
   });
 }
 
-let onPromotedPosts: ((ids: string[]) => void) | null = null;
-let onFeedPoolUpdated: (() => void) | null = null;
-let onMetadataUpdated: ((handles: string[], postIds?: string[], locationPostIds?: string[]) => void) | null = null;
-let onFeedCountryPlan: ((plan: FeedCountryPlan) => void) | null = null;
-let onPrefsUpdated: ((prefs: UserPreferences) => void) | null = null;
-
-export function registerBridgeCallbacks(callbacks: {
-  onPoolUpdated?: () => void;
-  onPromotedPosts?: (ids: string[]) => void;
-  onMetadataUpdated?: (handles: string[], postIds?: string[], locationPostIds?: string[]) => void;
-  onFeedCountryPlan?: (plan: FeedCountryPlan) => void;
-  onPrefsUpdated?: (prefs: UserPreferences) => void;
-}): void {
-  onFeedPoolUpdated = callbacks.onPoolUpdated || null;
-  onPromotedPosts = callbacks.onPromotedPosts || null;
-  onMetadataUpdated = callbacks.onMetadataUpdated || null;
-  onFeedCountryPlan = callbacks.onFeedCountryPlan || null;
-  onPrefsUpdated = callbacks.onPrefsUpdated || null;
+export function sendL1Hydrate(tuples: CompactL1Tuple[], config: PreRenderFilterConfig, diagnosticsEnabled: boolean): void {
+  window.postMessage(
+    { channel: CHANNEL, from: 'extension', type: 'l1_hydrate', payload: { tuples, config, diagnosticsEnabled } },
+    ORIGIN,
+  );
 }
 
-let metadataGeneration = 0;
+export function sendL1DeltaToPage(tuples: CompactL1Tuple[]): void {
+  if (!tuples.length) return;
+  window.postMessage(
+    { channel: CHANNEL, from: 'extension', type: 'l1_delta', payload: { tuples } },
+    ORIGIN,
+  );
+}
+
+export function sendConfigUpdateToPage(config: PreRenderFilterConfig, diagnosticsEnabled?: boolean): void {
+  window.postMessage(
+    { channel: CHANNEL, from: 'extension', type: 'update_config', payload: { config, diagnosticsEnabled } },
+    ORIGIN,
+  );
+}
+
+export interface TimelineCapturedPayload {
+  source: FeedSource;
+  opName: string;
+  posts: PostCandidate[];
+  accounts: AccountProfile[];
+  bottomCursor: string | null;
+  topCursor: string | null;
+  preBlocked: Array<{ postId: string; authorHandle: string; reason: string; category: FilteredPostRecord['category'] }>;
+  unknownAuthors: Array<{ id: string; handle: string }>;
+  fallbackNeeded: boolean;
+  pausedForStrictBuffer: boolean;
+  withheldCount: number;
+}
+
+export interface StrictBufferStatus {
+  readyCount: number;
+  pendingCount: number;
+  pausedCursor: boolean;
+}
+
+let onPromotedPosts: ((ids: string[]) => void) | null = null;
+let onTimelineCaptured: ((payload: TimelineCapturedPayload) => void) | null = null;
+let onTimelineFallback: ((info: { source: FeedSource; opName: string }) => void) | null = null;
+let onStrictBufferStatus: ((status: StrictBufferStatus) => void) | null = null;
+let onL1Delta: ((tuples: CompactL1Tuple[], revision: number) => void) | null = null;
+let onPrefsUpdated: ((prefs: UserPreferences) => void) | null = null;
+let onRateLimitUpdated: ((until: number) => void) | null = null;
+
+export function registerBridgeCallbacks(callbacks: {
+  onPromotedPosts?: (ids: string[]) => void;
+  onTimelineCaptured?: (payload: TimelineCapturedPayload) => void;
+  onTimelineFallback?: (info: { source: FeedSource; opName: string }) => void;
+  onStrictBufferStatus?: (status: StrictBufferStatus) => void;
+  onL1Delta?: (tuples: CompactL1Tuple[], revision: number) => void;
+  onPrefsUpdated?: (prefs: UserPreferences) => void;
+  onRateLimitUpdated?: (until: number) => void;
+}): void {
+  onPromotedPosts = callbacks.onPromotedPosts || null;
+  onTimelineCaptured = callbacks.onTimelineCaptured || null;
+  onTimelineFallback = callbacks.onTimelineFallback || null;
+  onStrictBufferStatus = callbacks.onStrictBufferStatus || null;
+  onL1Delta = callbacks.onL1Delta || null;
+  onPrefsUpdated = callbacks.onPrefsUpdated || null;
+  onRateLimitUpdated = callbacks.onRateLimitUpdated || null;
+}
 
 export function setupPageBridgeListeners(): void {
-  const notifyMetadata = (handles: string[], postIds?: string[], locationPostIds?: string[]) => {
-    metadataGeneration++;
-    onMetadataUpdated?.(handles, postIds, locationPostIds);
-  };
-  window.addEventListener('message', async (event) => {
+  window.addEventListener('message', (event) => {
     if (event.source !== window || event.origin !== ORIGIN) return;
     const msg = event.data;
     if (!msg || msg.channel !== CHANNEL || msg.from !== 'page') return;
@@ -91,152 +133,64 @@ export function setupPageBridgeListeners(): void {
     }
 
     if (msg.type === 'timeline_captured') {
-      const { posts, accounts, source } = msg.payload as {
-        source: FeedSource;
-        opName: string;
-        posts: PostCandidate[];
-        accounts: AccountProfile[];
-        bottomCursor: string | null;
-      };
-      if (!Array.isArray(posts) || !Array.isArray(accounts)) return;
-      const promoted = posts.filter((post) => post.isPromoted).map((post) => post.id);
+      const payload = msg.payload as TimelineCapturedPayload;
+      if (!Array.isArray(payload?.posts) || !Array.isArray(payload?.accounts)) return;
+      const promoted = payload.posts.filter((p) => p.isPromoted).map((p) => p.id);
       if (promoted.length) onPromotedPosts?.(promoted);
-      const planCountries = source !== 'selected_account';
-      const checkedHandles = planCountries
-        ? [...new Set(posts.flatMap((post) => [post.authorHandle, ...relatedLocationAuthors(post).map(({ handle }) => handle)]))]
-          .filter((handle) => !needsGeoLookup(handle))
-        : [];
-      const started = metadataGeneration;
-      const result = await sendBg('xalg:ingest_timeline', { posts, accounts, planCountries, checkedHandles });
-      const currentPlan = started === metadataGeneration;
-      if (result.changedHandles?.length || result.changedPostIds?.length) {
-        notifyMetadata(result.changedHandles ?? [], result.changedPostIds ?? [], result.changedLocationPostIds ?? []);
-      }
-      if (result.countryPlan && currentPlan) onFeedCountryPlan?.(result.countryPlan);
-      onFeedPoolUpdated?.();
+      onTimelineCaptured?.(payload);
+      return;
+    }
+
+    if (msg.type === 'timeline_fallback') {
+      onTimelineFallback?.(msg.payload);
+      return;
+    }
+
+    if (msg.type === 'strict_buffer_status') {
+      onStrictBufferStatus?.(msg.payload as StrictBufferStatus);
       return;
     }
 
     if (msg.type === 'about_account') {
-      const result = await sendBg('xalg:ingest_about_account', msg.payload);
-      if (result.changedHandles?.length) notifyMetadata(result.changedHandles);
-      onFeedPoolUpdated?.();
+      void sendBg('xalg:ingest_about_account', msg.payload);
       return;
     }
 
     if (msg.type === 'account_profile') {
-      const result = await sendBg('xalg:ingest_account_profile', msg.payload);
-      if (result.changedHandles?.length) notifyMetadata(result.changedHandles);
+      void sendBg('xalg:ingest_account_profile', msg.payload);
       return;
     }
 
     if (msg.type === 'reply_created' && typeof msg.payload === 'string' && /^\d+$/.test(msg.payload)) {
-      await sendBg('xalg:observe_interaction', { kind: 'reply', post: { id: msg.payload } });
+      void sendBg('xalg:observe_interaction', { kind: 'reply', post: { id: msg.payload } });
       return;
     }
 
     if (msg.type === 'rate_limit') {
-      await sendBg('xalg:rate_limit', msg.payload);
+      void sendBg('xalg:rate_limit', msg.payload);
     }
   });
 
-  chrome.runtime.onMessage.addListener((message) => {
+  chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     if (message?.type === 'xalg:prefs_updated' && message.payload) {
       onPrefsUpdated?.(message.payload as UserPreferences);
+      return;
+    }
+    if (message?.type === 'xalg:l1_delta' && Array.isArray(message.payload?.tuples)) {
+      const tuples = message.payload.tuples as CompactL1Tuple[];
+      sendL1DeltaToPage(tuples);
+      onL1Delta?.(tuples, Number(message.payload.revision) || 0);
+      return;
+    }
+    if (message?.type === 'xalg:rate_limit_updated') {
+      onRateLimitUpdated?.(Number(message.payload?.rateLimitedUntil) || 0);
+      return;
+    }
+    if (message?.type === 'xalg:run_geo_lookup' && typeof message.handle === 'string') {
+      void callPageBridge('fetch_about_account', { screenName: message.handle }, 10_000).then(reply);
+      return true;
     }
   });
-}
-
-const geoQueue = new Set<string>();
-const visibleGeoQueue = new Set<string>();
-const geoRetryAfter = new Map<string, number>();
-const geoCheckedUntil = new Map<string, number>();
-let nextGeoRequestAt = 0;
-let geoBackoffUntil = 0;
-const activeLookups = new Set<string>();
-let geoTimer: number | undefined;
-let geoGeneration = 0;
-
-export function needsGeoLookup(handle: string): boolean {
-  return (geoCheckedUntil.get(handle) ?? 0) <= Date.now();
-}
-
-export function enqueueGeoLookups(handles: Iterable<string>, retryAt = 0, visible = true): void {
-  geoBackoffUntil = Math.max(geoBackoffUntil, retryAt);
-  for (const handle of handles) {
-    if (!needsGeoLookup(handle)) continue;
-    if (visible) visibleGeoQueue.add(handle);
-    if (visible || geoQueue.size < 100) geoQueue.add(handle);
-  }
-  scheduleGeoLookup();
-}
-
-export function clearGeoLookupQueue(): void {
-  geoQueue.clear();
-  visibleGeoQueue.clear();
-  geoRetryAfter.clear();
-  window.clearTimeout(geoTimer);
-  geoTimer = undefined;
-  geoGeneration++;
-}
-
-const MAX_CONCURRENT_GEO_LOOKUPS = 2;
-const GEO_REQUEST_STAGGER_MS = 1000;
-
-function scheduleGeoLookup(): void {
-  window.clearTimeout(geoTimer);
-  geoTimer = undefined;
-  if (activeLookups.size >= MAX_CONCURRENT_GEO_LOOKUPS || !geoQueue.size) return;
-  const now = Date.now();
-  let earliest = Infinity;
-  let handle: string | undefined;
-  for (const queue of [visibleGeoQueue, geoQueue]) {
-    for (const candidate of queue) {
-      if (activeLookups.has(candidate)) continue;
-      const retry = geoRetryAfter.get(candidate) ?? 0;
-      earliest = Math.min(earliest, retry);
-      if (retry <= now) { handle = candidate; break; }
-    }
-    if (handle) break;
-  }
-  if (!Number.isFinite(earliest)) return;
-  const delay = Math.max(nextGeoRequestAt, geoBackoffUntil, earliest) - now;
-  if (delay > 0) {
-    geoTimer = window.setTimeout(scheduleGeoLookup, Math.min(delay, 2_147_483_647));
-    return;
-  }
-  if (!handle) return;
-  activeLookups.add(handle);
-  nextGeoRequestAt = now + GEO_REQUEST_STAGGER_MS;
-  void resolveGeoLookup(handle, geoGeneration).finally(() => {
-    activeLookups.delete(handle);
-    scheduleGeoLookup();
-  });
-  scheduleGeoLookup();
-}
-
-async function resolveGeoLookup(handle: string, generation: number): Promise<void> {
-  const result = await callPageBridge('fetch_about_account', { screenName: handle }, 13_000);
-  if (generation !== geoGeneration) return;
-  const hasCountry = result.ok && typeof result.about?.accountBasedIn === 'string' &&
-    result.about.accountBasedIn.trim();
-  const saved = hasCountry ? await sendBg('xalg:ingest_about_account', result.about) : null;
-  if (generation !== geoGeneration) return;
-  const definitiveEmpty = (result.ok && result.about && !hasCountry) ||
-    (!result.ok && (result.status === 200 || result.status === 404));
-  if (saved?.ok || definitiveEmpty) {
-    visibleGeoQueue.delete(handle);
-    geoQueue.delete(handle);
-    geoRetryAfter.delete(handle);
-    geoCheckedUntil.set(handle, Date.now() + 30 * 60_000);
-    if (geoCheckedUntil.size > 2000) geoCheckedUntil.delete(geoCheckedUntil.keys().next().value!);
-    metadataGeneration++;
-    onMetadataUpdated?.([handle]);
-  } else if ([401, 403, 429].includes(result.status)) {
-    geoBackoffUntil = Math.max(geoBackoffUntil, Date.now() + 5 * 60_000, Number(result.retryAt) || 0);
-  } else {
-    geoRetryAfter.set(handle, Date.now() + 30_000);
-  }
 }
 
 /**
@@ -254,7 +208,7 @@ export async function collectExtraSources(prefs: UserPreferences): Promise<{
   const pullSource = async (
     key: string,
     source: FeedSource,
-    extra: { query?: string; userId?: string } = {}
+    extra: { query?: string; userId?: string } = {},
   ) => {
     if (limited) return;
     const res = await callPageBridge<{
@@ -270,15 +224,15 @@ export async function collectExtraSources(prefs: UserPreferences): Promise<{
       sourcesChecked.push(key);
       if (res.posts.length) {
         fetchedPosts += res.posts.length;
-        await sendBg('xalg:ingest_timeline', {
+        await sendBg('xalg:ingest_timeline_bg', {
           posts: res.posts,
           accounts: res.accounts || [],
+          source,
         });
       }
     }
   };
 
-  // 2. User-defined custom interests (natural-language search queries)
   if (prefs.engine.enableActiveInterestSearch && prefs.customInterests.length > 0) {
     const activeInterests = prefs.customInterests
       .filter((ci) => ci.preference >= 55)
@@ -296,7 +250,6 @@ export async function collectExtraSources(prefs: UserPreferences): Promise<{
     }
   }
 
-  // 3. Selected accounts
   if (prefs.engine.enableSelectedAccountFetch && prefs.engine.selectedAccounts.length > 0) {
     for (const handle of prefs.engine.selectedAccounts.slice(0, 3)) {
       if (limited) break;
@@ -304,7 +257,7 @@ export async function collectExtraSources(prefs: UserPreferences): Promise<{
       if (!clean) continue;
       const userRes = await callPageBridge<{ ok: boolean; account?: AccountProfile; status?: number }>(
         'fetch_user_by_screen_name',
-        { screenName: clean }
+        { screenName: clean },
       );
       if (userRes.status === 429) limited = true;
       if (userRes?.ok && userRes.account?.id) {
@@ -342,15 +295,21 @@ export function attachNativeInteractionObserver(
       const profileHandle = profilePath?.match(/^\/([a-z0-9_]{1,15})$/i)?.[1]?.toLowerCase();
       if (prefs.learning.observeProfileVisits && profileHandle === identity.handle) {
         void sendBg('xalg:observe_interaction', {
-          kind: 'profile_visit', authorHandle: identity.handle, post: { id: identity.id },
+          kind: 'profile_visit',
+          authorHandle: identity.handle,
+          post: { id: identity.id },
         });
       }
       const btn = target.closest('[data-testid="like"], [data-testid="retweet"], [data-testid="bookmark"]');
       if (!btn || btn.getAttribute('aria-pressed') === 'true') return;
       const testId = btn.getAttribute('data-testid');
       const kind = testId === 'like' ? 'like' : testId === 'retweet' ? 'repost' : 'bookmark';
-      const observing = kind === 'like' ? prefs.learning.observeLikes :
-        kind === 'repost' ? prefs.learning.observeReposts : prefs.learning.observeBookmarks;
+      const observing =
+        kind === 'like'
+          ? prefs.learning.observeLikes
+          : kind === 'repost'
+          ? prefs.learning.observeReposts
+          : prefs.learning.observeBookmarks;
       if (!observing) return;
       const text = article.querySelector('[data-testid="tweetText"]')?.textContent || '';
       void sendBg('xalg:observe_interaction', {
@@ -363,6 +322,6 @@ export function attachNativeInteractionObserver(
         },
       });
     },
-    { capture: true, passive: true }
+    { capture: true, passive: true },
   );
 }

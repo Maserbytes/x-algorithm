@@ -1,4 +1,5 @@
 import { preferredGeo } from '../geo/countries';
+import type { CompactL1Tuple } from '../geo/country-cache';
 import type {
   AccountProfile,
   AlgorithmPreset,
@@ -135,7 +136,14 @@ export function openDatabase(): Promise<IDBDatabase> {
   return dbPromise;
 }
 
+let idbTxCount = 0;
+
+export function getIdbTransactionCount(): number {
+  return idbTxCount;
+}
+
 function txDone(tx: IDBTransaction): Promise<void> {
+  idbTxCount++;
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
@@ -536,8 +544,10 @@ export async function updatePostViewerState(
   await txDone(tx);
 }
 
-const PREFS_KEY = 'x_algorithm_preferences_v1';
+export const PREFS_KEY = 'x_algorithm_preferences_v1';
 const CUSTOM_PRESETS_KEY = 'x_algorithm_custom_presets_v1';
+export const L1_GEO_STORAGE_KEY = 'x_algorithm_l1_geo_v1';
+export const RATE_LIMIT_STORAGE_KEY = 'x_algorithm_rate_limit_v1';
 
 function hasChromeStorage(): boolean {
   return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
@@ -605,5 +615,37 @@ export async function saveCustomPresets(customPresets: AlgorithmPreset[]): Promi
     await chrome.storage.local.set({ [CUSTOM_PRESETS_KEY]: filtered });
   } else if (typeof localStorage !== 'undefined') {
     localStorage.setItem(CUSTOM_PRESETS_KEY, JSON.stringify(filtered));
+  }
+}
+
+export async function loadL1GeoTuplesFromStorage(): Promise<{ revision: number; tuples: CompactL1Tuple[] }> {
+  if (hasChromeStorage()) {
+    const res = await chrome.storage.local.get(L1_GEO_STORAGE_KEY);
+    const data = res?.[L1_GEO_STORAGE_KEY] as { revision?: number; tuples?: CompactL1Tuple[] } | undefined;
+    return {
+      revision: Number(data?.revision) || 0,
+      tuples: Array.isArray(data?.tuples) ? data.tuples : [],
+    };
+  }
+  return { revision: 0, tuples: [] };
+}
+
+export async function saveL1GeoTuplesToStorage(revision: number, tuples: CompactL1Tuple[]): Promise<void> {
+  if (hasChromeStorage()) {
+    await chrome.storage.local.set({ [L1_GEO_STORAGE_KEY]: { revision, tuples } });
+  }
+}
+
+export async function loadRateLimitUntilFromStorage(): Promise<number> {
+  if (hasChromeStorage()) {
+    const res = await chrome.storage.local.get(RATE_LIMIT_STORAGE_KEY);
+    return Number(res?.[RATE_LIMIT_STORAGE_KEY]) || 0;
+  }
+  return 0;
+}
+
+export async function saveRateLimitUntilToStorage(until: number): Promise<void> {
+  if (hasChromeStorage()) {
+    await chrome.storage.local.set({ [RATE_LIMIT_STORAGE_KEY]: until });
   }
 }

@@ -7,7 +7,7 @@ import type {
   UserPreferences,
 } from '../types/domain';
 import { RAGEBAIT_CATEGORIES } from '../presets/defaults';
-import { MACRO_REGIONS, getCountryByCode, getCountryCodesInRegion, hasLocationExclusions, isCountryExcluded } from '../geo/countries';
+import { checkLocationRule } from '../geo/country-cache';
 
 export interface FilterEvaluation {
   passed: boolean;
@@ -21,28 +21,7 @@ function blocked(category: FilteredPostRecord['category'], reason: string): Filt
 }
 
 export function locationBlock(geo: GeoMetadata | null, prefs: UserPreferences): string | null {
-  const { country } = prefs;
-  const code = geo?.code && !geo.code.startsWith('RAW:') ? geo.code : null;
-  if (geo?.macroRegion && country.blockedRegions.includes(geo.macroRegion)) {
-    const region = MACRO_REGIONS.find(({ id }) => id === geo.macroRegion);
-    return 'Blocked region: ' + (region?.label || geo.macroRegion);
-  }
-  if (code && isCountryExcluded(country, code)) {
-    return 'Excluded country/region (' + (geo?.label || code) + ')';
-  }
-  if (!code && country.unknownPolicy === 'hide') return 'Unknown location hidden by preference';
-
-  if (!country.requireConfirmedLocation || !hasLocationExclusions(country)) return null;
-  const trusted = geo && geo.locationAccurate !== false &&
-    (geo.provenance === 'platform_inferred' ||
-      (!country.lookupPlatformMetadata && geo.provenance === 'profile_self_reported'));
-  if (trusted && code && getCountryByCode(code)) return null;
-  const region = code?.startsWith('REG:') && MACRO_REGIONS.find(({ id }) => id === geo?.macroRegion);
-  if (trusted && region &&
-      !getCountryCodesInRegion(region.id).some((countryCode) => isCountryExcluded(country, countryCode))) {
-    return null;
-  }
-  return 'Location could not be cleared against your country and region blocks';
+  return checkLocationRule(geo, prefs.country);
 }
 
 type RelatedLocation = { handle: string; geo: GeoMetadata | null };

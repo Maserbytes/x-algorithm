@@ -319,9 +319,30 @@ function PopupApp() {
                 <option value="hide">Hide</option>
               </select>
             </label>
+            <label class="xa-select-row">
+              Country filtering mode
+              <select
+                value={prefs.country.filteringMode ?? 'smooth'}
+                onChange={(e) =>
+                  void commit(
+                    {
+                      ...prefs,
+                      country: {
+                        ...prefs.country,
+                        filteringMode: (e.target as HTMLSelectElement).value as 'smooth' | 'strict',
+                      },
+                    },
+                    'Country mode updated'
+                  )
+                }
+              >
+                <option value="smooth">Smooth (fast, background verify)</option>
+                <option value="strict">Strict (withhold unverified)</option>
+              </select>
+            </label>
             <Check label="Require a confirmed location for country blocks" checked={prefs.country.requireConfirmedLocation} onClick={() => void commit({ ...prefs, country: { ...prefs.country, requireConfirmedLocation: !prefs.country.requireConfirmedLocation } })} />
             <Check label="Look up X Account Based In" checked={prefs.country.lookupPlatformMetadata} onClick={() => void commit({ ...prefs, country: { ...prefs.country, lookupPlatformMetadata: !prefs.country.lookupPlatformMetadata } })} />
-            <p class="xa-note">With confirmation on, posts stay hidden when a location is unavailable or a region overlaps a blocked country.</p>
+            <p class="xa-note">Smooth hides blocked countries pre-render while verifying unknowns in the background; Strict withholds unverified accounts until confirmed.</p>
           </div>
         ) : null}
 
@@ -450,6 +471,7 @@ function PopupApp() {
             <div class="xa-grid">
               <Check label="Prefer WebGPU" checked={prefs.engine.preferWebGPU} onClick={() => void commit({ ...prefs, engine: { ...prefs.engine, preferWebGPU: !prefs.engine.preferWebGPU } })} />
               <Check label="Search custom interests" checked={prefs.engine.enableActiveInterestSearch} onClick={() => void commit({ ...prefs, engine: { ...prefs.engine, enableActiveInterestSearch: !prefs.engine.enableActiveInterestSearch } })} />
+              <Check label="Developer diagnostics" checked={Boolean(prefs.engine.diagnosticsEnabled)} onClick={() => void commit({ ...prefs, engine: { ...prefs.engine, diagnosticsEnabled: !prefs.engine.diagnosticsEnabled } })} />
             </div>
             <Slider label="Retention days" value={prefs.engine.maxPoolAgeDays} onChange={(v) => void commit({ ...prefs, engine: { ...prefs.engine, maxPoolAgeDays: v } })} />
             <button type="button" class="xa-action" onClick={() => void sendBg('xalg:prune_now').then((r: any) => setStatus(`Pruned ${r?.removed ?? 0} old posts`))}>

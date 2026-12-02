@@ -2,6 +2,7 @@ import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type Fee
 import { disclosedAiReason, photosForAiDetection, textForAiDetection } from '../ml/ai-content';
 import type { AiDetectorKind } from '../ml/ai-content-worker';
 import {
+  PREFS_KEY,
   clearLearnedInterests,
   getAllPosts,
   getPostsById,
@@ -13,14 +14,19 @@ import {
   getFilteredLog,
   getGeoMetadataMap,
   getGeoMetadataForAccounts,
+  getIdbTransactionCount,
   getLearnedInterests,
   loadAllPresets,
+  loadL1GeoTuplesFromStorage,
   loadPreferences,
+  loadRateLimitUntilFromStorage,
   pruneStorage,
   saveClusters,
   saveCustomPresets,
   saveFilteredLog,
+  saveL1GeoTuplesToStorage,
   savePreferences,
+  saveRateLimitUntilToStorage,
   updatePostViewerState,
   upsertAccounts,
   upsertAnalyses,
@@ -32,6 +38,15 @@ import {
 } from '../storage/db';
 import { evaluateContentFilters, evaluateHardFilters, locationBlock } from '../filters/filter-engine';
 import { buildGeoMetadata, geoForPost, hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
+import {
+  L1CountryCache,
+  decodeL1Tuples,
+  encodeL1Tuples,
+  toL1GeoEntry,
+  type CompactL1Tuple,
+  type L1GeoEntry,
+} from '../geo/country-cache';
+import { GeoLookupScheduler, type LookupPriority } from '../geo/lookup-scheduler';
 import { analyzePostLocally, buildCustomInterestVectors } from '../ml/semantic-engine';
 import { discoverEmergingClusters } from '../ml/clustering';
 import { encodeLocalSemanticVector } from '../ml/local-encoder';
@@ -42,6 +57,8 @@ import { decodeAlgorithmCode, encodeAlgorithmCode } from '../presets/defaults';
 import type {
   AccountProfile,
   AlgorithmPreset,
+  FeedSource,
+  FilteredPostRecord,
   GeoMetadata,
   PostCandidate,
   SemanticAnalysis,
@@ -51,6 +68,211 @@ import type {
 let prefsCache: UserPreferences | null = null;
 let offscreenCreating: Promise<void> | null = null;
 let rateLimitedUntil = 0;
+const swL1Cache = new L1CountryCache(5000);
+let l1HydratePromise: Promise<void> | null = null;
+let l1Revision = 1;
+let l1PersistTimer: ReturnType<typeof setTimeout> | null = null;
+const ingestedPostSignatures = new Map<string, string>();
+const pendingGeoDbWrites = new Map<string, GeoMetadata>();
+let geoDbFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function flushGeoDbWrites(): Promise<void> {
+  if (geoDbFlushTimer) {
+    clearTimeout(geoDbFlushTimer);
+    geoDbFlushTimer = null;
+  }
+  if (!pendingGeoDbWrites.size) return;
+  const batch = Array.from(pendingGeoDbWrites.values());
+  pendingGeoDbWrites.clear();
+  await upsertGeoMetadata(batch).catch(() => {});
+}
+
+function enqueueGeoDbWrite(geo: GeoMetadata): void {
+  pendingGeoDbWrites.set(geo.accountId, geo);
+  if (pendingGeoDbWrites.size >= 12) {
+    void flushGeoDbWrites();
+    return;
+  }
+  if (!geoDbFlushTimer) {
+    geoDbFlushTimer = setTimeout(() => {
+      void flushGeoDbWrites();
+    }, 250);
+  }
+}
+
+async function readGeoMetadataMap(): Promise<Map<string, GeoMetadata>> {
+  await flushGeoDbWrites();
+  return getGeoMetadataMap();
+}
+
+async function ensureL1Hydrated(): Promise<void> {
+  if (l1HydratePromise) return l1HydratePromise;
+  l1HydratePromise = (async () => {
+    try {
+      const [storedL1, persistedRl] = await Promise.all([
+        loadL1GeoTuplesFromStorage().catch(() => ({ revision: 0, tuples: [] })),
+        loadRateLimitUntilFromStorage().catch(() => 0),
+      ]);
+      if (storedL1.tuples.length) {
+        swL1Cache.hydrate(decodeL1Tuples(storedL1.tuples));
+        l1Revision = Math.max(l1Revision, storedL1.revision || 1);
+      }
+      if (persistedRl > rateLimitedUntil) {
+        rateLimitedUntil = persistedRl;
+        scheduler.setExternalBackoff(rateLimitedUntil);
+      }
+      // Also hydrate from full IndexedDB geo store (in case storage cache was pruned or cold)
+      if (typeof indexedDB !== 'undefined') {
+        const geoMap = await getGeoMetadataMap().catch(() => new Map<string, GeoMetadata>());
+        for (const geo of geoMap.values()) {
+          swL1Cache.setFromGeoMetadata(geo);
+        }
+        if (geoMap.size > 0 && storedL1.tuples.length === 0) {
+          scheduleL1Persist();
+        }
+      }
+    } catch {
+      // ignore hydration failures in unit-test environments without IDB
+    }
+  })();
+  return l1HydratePromise;
+}
+
+async function flushL1Persist(): Promise<void> {
+  if (l1PersistTimer) {
+    clearTimeout(l1PersistTimer);
+    l1PersistTimer = null;
+  }
+  await saveL1GeoTuplesToStorage(l1Revision, encodeL1Tuples(swL1Cache.values())).catch(() => {});
+}
+
+function scheduleL1Persist(): void {
+  if (l1PersistTimer) return;
+  l1PersistTimer = setTimeout(() => {
+    void flushL1Persist();
+  }, 40);
+}
+
+async function publishGeoUpdates(entries: L1GeoEntry[]): Promise<void> {
+  if (!entries.length) return;
+  for (const e of entries) swL1Cache.set(e);
+  l1Revision++;
+  scheduleL1Persist();
+  const tuples: CompactL1Tuple[] = encodeL1Tuples(entries, entries.length);
+  await broadcastToXTabs('xalg:l1_delta', { tuples, revision: l1Revision });
+}
+
+const scheduler = new GeoLookupScheduler({
+  execute: async (handle, preferredTabIds) => {
+    if (typeof chrome === 'undefined' || !chrome.tabs?.query) {
+      return { ok: false, status: 0, error: 'Tabs API unavailable' };
+    }
+    const tabs = await chrome.tabs.query({ url: ['https://x.com/*', 'https://twitter.com/*'] });
+    if (!tabs.length) return { ok: false, status: 0, error: 'No open X tab' };
+    const preferred = new Set(preferredTabIds);
+    const ordered = [
+      ...tabs.filter((t) => t.id != null && preferred.has(t.id) && t.active),
+      ...tabs.filter((t) => t.id != null && preferred.has(t.id) && !t.active),
+      ...tabs.filter((t) => t.id != null && !preferred.has(t.id) && t.active),
+      ...tabs.filter((t) => t.id != null && !preferred.has(t.id) && !t.active),
+    ];
+    for (const tab of ordered) {
+      if (tab.id == null) continue;
+      try {
+        const res = await chrome.tabs.sendMessage(tab.id, { type: 'xalg:run_geo_lookup', handle });
+        if (res && typeof res.status === 'number') return res;
+      } catch {
+        // Tab navigated or closed; try next tab
+      }
+    }
+    return { ok: false, status: 0, error: 'Lookup tab unreachable' };
+  },
+  onOutcome: async (outcome) => {
+    const prefs = await getPrefs();
+    const now = Date.now();
+    const accId = outcome.accountId || `handle:${outcome.handle}`;
+    const existing = swL1Cache.get(accId, outcome.handle);
+
+    if (outcome.outcome === 'resolved' && outcome.about?.accountBasedIn) {
+      const geo = buildGeoMetadata({
+        accountId: outcome.about.accountId || accId,
+        handle: outcome.handle,
+        platformLocation: outcome.about.accountBasedIn,
+        locationAccurate: outcome.about.locationAccurate,
+        refreshDays: prefs.country.refreshDays,
+        previous: existing ? { ...existing, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null,
+      });
+      enqueueGeoDbWrite(geo);
+      await publishGeoUpdates([toL1GeoEntry(geo)]);
+      return;
+    }
+
+    if (outcome.outcome === 'unavailable') {
+      // Negative cache for 6 hours without overwriting confirmed platform_inferred unless stale
+      const existingPlatformFresh = existing?.provenance === 'platform_inferred' && existing.nextRefreshAt > now;
+      if (existingPlatformFresh) return;
+      const geo: GeoMetadata = {
+        accountId: accId,
+        handle: outcome.handle,
+        code: null,
+        label: null,
+        macroRegion: null,
+        provenance: 'unknown',
+        locationAccurate: null,
+        rawProfileLocation: null,
+        rawPlatformLocation: null,
+        updatedAt: now,
+        nextRefreshAt: now + 6 * 3600_000,
+        attempts: 1,
+        negativeUntil: now + 6 * 3600_000,
+        lastFailureAt: null,
+        consecutiveFailures: 0,
+      };
+      enqueueGeoDbWrite(geo);
+      await publishGeoUpdates([toL1GeoEntry(geo)]);
+      return;
+    }
+
+    if (outcome.outcome === 'temp_failure') {
+      const failures = (existing?.consecutiveFailures || 0) + (outcome.consecutiveFailures || 1);
+      const entry: L1GeoEntry = existing
+        ? { ...existing, lastFailureAt: now, consecutiveFailures: failures }
+        : {
+            accountId: accId,
+            handle: outcome.handle,
+            code: null,
+            label: null,
+            macroRegion: null,
+            provenance: 'unknown',
+            locationAccurate: null,
+            updatedAt: now,
+            nextRefreshAt: 0,
+            negativeUntil: null,
+            lastFailureAt: now,
+            consecutiveFailures: failures,
+          };
+      await publishGeoUpdates([entry]);
+    }
+  },
+  onRateLimit: (backoffUntil, status) => {
+    rateLimitedUntil = Math.max(rateLimitedUntil, backoffUntil);
+    void saveRateLimitUntilToStorage(rateLimitedUntil).catch(() => {});
+    void addTelemetry('warn', 'collector', `X rate limit (${status}) paused country lookups until ${new Date(rateLimitedUntil).toISOString()}`).catch(() => {});
+    void broadcastToXTabs('xalg:rate_limit_updated', { rateLimitedUntil });
+  },
+});
+
+if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => scheduler.cancelTab(tabId));
+}
+
+if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === 'local' && changes[PREFS_KEY]?.newValue) {
+      prefsCache = changes[PREFS_KEY].newValue as UserPreferences;
+    }
+  });
+}
 
 async function getPrefs(): Promise<UserPreferences> {
   if (!prefsCache) prefsCache = await loadPreferences();
@@ -245,7 +467,7 @@ async function computeFeedResponse(limit = 80, offset = 0) {
       getPrefs(),
       getAllPosts(1500),
       getAnalysesMap(),
-      getGeoMetadataMap(),
+      readGeoMetadataMap(),
       getLearnedInterests(),
       getFeedbackEvents(200),
       getClusters(),
@@ -375,12 +597,247 @@ async function planFeedCountries(posts: PostCandidate[], prefs: UserPreferences,
   return result;
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const type = message?.type;
   if (!type || message?.target === 'offscreen-ml') return false;
 
   (async () => {
     const prefs = await getPrefs();
+    const tabId = sender.tab?.id ?? 0;
+
+    if (type === 'xalg:get_bootstrap') {
+      await ensureL1Hydrated();
+      return {
+        ok: true,
+        prefs,
+        tuples: encodeL1Tuples(swL1Cache.values()),
+        l1Revision,
+        rateLimitedUntil,
+        schedulerStats: scheduler.stats(),
+      };
+    }
+
+    if (type === 'xalg:get_sw_diagnostics') {
+      return {
+        ok: true,
+        l1Size: swL1Cache.size,
+        l1Revision,
+        rateLimitedUntil,
+        scheduler: scheduler.stats(),
+        idbTransactions: getIdbTransactionCount(),
+      };
+    }
+
+    if (type === 'xalg:enqueue_geo_lookups') {
+      await ensureL1Hydrated();
+      if (!prefs.filterEnabled || !prefs.country.lookupPlatformMetadata) return { ok: true, queued: 0 };
+      const items = (message.payload?.items || []) as Array<{ handle: string; accountId?: string; priority?: LookupPriority }>;
+      const generation = Number(message.payload?.generation) || 1;
+      const now = Date.now();
+      const filtered: Array<{ handle: string; accountId?: string; priority: LookupPriority; tabId: number; generation: number }> = [];
+      for (const item of items) {
+        const handle = String(item.handle || '').toLowerCase();
+        if (!handle) continue;
+        const cls = swL1Cache.classify(item.accountId, handle, prefs.country, now);
+        if (cls.needsLookup) {
+          filtered.push({
+            handle,
+            accountId: item.accountId,
+            priority: item.priority === 'viewport' ? 'viewport' : 'batch',
+            tabId,
+            generation,
+          });
+        }
+      }
+      const queued = scheduler.enqueue(filtered);
+      return { ok: true, queued, stats: scheduler.stats() };
+    }
+
+    if (type === 'xalg:cancel_tab_lookups') {
+      const generation = message.payload?.generation !== undefined ? Number(message.payload.generation) : undefined;
+      scheduler.cancelTab(tabId, generation);
+      return { ok: true };
+    }
+
+    if (type === 'xalg:ingest_timeline_bg') {
+      await ensureL1Hydrated();
+      const {
+        posts = [],
+        accounts = [],
+        preBlocked = [],
+        unknownAuthors = [],
+        source = 'for_you',
+        generation = 1,
+      } = (message.payload || {}) as {
+        posts: PostCandidate[];
+        accounts: AccountProfile[];
+        preBlocked: Array<{ postId: string; authorHandle: string; reason: string; category: FilteredPostRecord['category'] }>;
+        unknownAuthors: Array<{ id: string; handle: string }>;
+        source?: FeedSource;
+        generation?: number;
+      };
+
+      // Deduplicate post DB writes by postId + content/engagement signature
+      const toUpsert: PostCandidate[] = [];
+      for (const post of posts) {
+        const sig = `${post.textHash}|${post.isFollowing}|${post.isMutual}|${post.isPromoted}|${post.metrics.likes}`;
+        if (ingestedPostSignatures.get(post.id) === sig) continue;
+        ingestedPostSignatures.set(post.id, sig);
+        while (ingestedPostSignatures.size > 2000) {
+          ingestedPostSignatures.delete(ingestedPostSignatures.keys().next().value!);
+        }
+        toUpsert.push(post);
+      }
+
+      const geoUpdates: GeoMetadata[] = [];
+      if (accounts.length) {
+        await upsertAccounts(accounts).catch(() => {});
+        for (const acc of accounts) {
+          const prev = swL1Cache.get(acc.id, acc.handle);
+          const prevGeo = prev ? { ...prev, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null;
+          const platformChanged = Boolean(
+            acc.platformLocation &&
+              (prev?.provenance !== 'platform_inferred' || prev.nextRefreshAt <= Date.now()),
+          );
+          const profileChanged = Boolean(
+            acc.selfReportedLocation &&
+              (!prev || prev.provenance === 'unknown') &&
+              !prev?.negativeUntil,
+          );
+          if (platformChanged || profileChanged) {
+            geoUpdates.push(
+              buildGeoMetadata({
+                accountId: acc.id,
+                handle: acc.handle,
+                platformLocation: acc.platformLocation,
+                locationAccurate: acc.locationAccurate,
+                profileLocation: acc.selfReportedLocation,
+                refreshDays: prefs.country.refreshDays,
+                previous: prevGeo,
+              }),
+            );
+          }
+        }
+      }
+
+      if (toUpsert.length) await upsertPosts(toUpsert).catch(() => {});
+      if (geoUpdates.length) {
+        await upsertGeoMetadata(geoUpdates).catch(() => {});
+        await publishGeoUpdates(geoUpdates.map(toL1GeoEntry));
+      }
+
+      if (preBlocked.length) {
+        const now = Date.now();
+        void saveFilteredLog(
+          preBlocked.map((b) => ({
+            postId: b.postId,
+            authorHandle: b.authorHandle,
+            reasons: [b.reason],
+            category: b.category,
+            sources: [source],
+            timestamp: now,
+          })),
+        ).catch(() => {});
+      }
+
+      if (prefs.filterEnabled && prefs.country.lookupPlatformMetadata && unknownAuthors.length) {
+        const now = Date.now();
+        const items = unknownAuthors
+          .filter((a) => swL1Cache.classify(a.id, a.handle, prefs.country, now).needsLookup)
+          .map((a) => ({
+            handle: a.handle,
+            accountId: a.id,
+            priority: 'batch' as const,
+            tabId,
+            generation,
+          }));
+        if (items.length) scheduler.enqueue(items);
+      }
+
+      return { ok: true, upserted: toUpsert.length };
+    }
+
+    if (type === 'xalg:evaluate_content_batch') {
+      await ensureL1Hydrated();
+      const incoming = ((message.payload?.posts || []) as PostCandidate[]).slice(0, 40);
+      const includeCountryFallback = Boolean(message.payload?.includeCountryFallback);
+      if (!incoming.length || !prefs.filterEnabled) return { ok: true, decisions: [] };
+
+      // Deduplicate post DB upserts
+      const toUpsert: PostCandidate[] = [];
+      for (const post of incoming) {
+        const sig = `${post.textHash}|${post.isFollowing}|${post.isMutual}|${post.isPromoted}|${post.metrics.likes}`;
+        if (ingestedPostSignatures.get(post.id) !== sig) {
+          ingestedPostSignatures.set(post.id, sig);
+          toUpsert.push(post);
+        }
+      }
+      if (toUpsert.length) {
+        void upsertPosts(toUpsert).catch(() => {});
+      }
+
+      const evaluateContent = batchContentFilter(incoming, prefs);
+      const decisions = [];
+      const filtered = [];
+      const now = Date.now();
+
+      for (const post of incoming) {
+        const handle = post.authorHandle;
+        let verdict: ReturnType<typeof evaluateHardFilters> | null = null;
+        if (includeCountryFallback) {
+          const subjects = [{ id: post.authorId, handle: post.authorHandle }, ...relatedLocationAuthors(post)].map((a) => {
+            const entry = swL1Cache.get(a.id, a.handle);
+            return {
+              handle: a.handle,
+              geo: entry ? { ...entry, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null,
+            };
+          });
+          verdict = evaluateHardFilters(post, subjects[0]?.geo ?? null, prefs, subjects.slice(1));
+        } else {
+          // Only ad/account hard rules when country was already evaluated via L1
+          if (prefs.filters.hideAdsPromotions && post.isPromoted) {
+            verdict = { passed: false, collapseReason: null, reasons: ['Paid ad on X'], primaryCategory: 'spam_safety' };
+          } else if (prefs.accountOverrides[handle]?.mode === 'block' || prefs.filters.blockedHandles.includes(handle)) {
+            verdict = { passed: false, collapseReason: null, reasons: ['Blocked account @' + handle], primaryCategory: 'account' };
+          }
+        }
+
+        if (!verdict) {
+          verdict = await evaluateContent(post);
+        }
+        const disclosure =
+          prefs.filters.hideAiGeneratedContent &&
+          verdict.passed &&
+          prefs.accountOverrides[handle]?.mode !== 'whitelist_bypass'
+            ? disclosedAiReason(post)
+            : null;
+        if (disclosure) {
+          verdict.passed = false;
+          verdict.collapseReason = null;
+          verdict.reasons = [disclosure];
+          verdict.primaryCategory = 'spam_safety';
+        }
+        decisions.push({
+          id: post.id,
+          keep: verdict.passed,
+          reasons: verdict.reasons,
+          collapseReason: verdict.collapseReason,
+          category: verdict.primaryCategory,
+        });
+        if (verdict.primaryCategory) {
+          filtered.push({
+            postId: post.id,
+            authorHandle: handle,
+            reasons: verdict.reasons,
+            category: verdict.primaryCategory,
+            sources: post.sources,
+            timestamp: now,
+          });
+        }
+      }
+      if (filtered.length) void saveFilteredLog(filtered).catch(() => {});
+      return { ok: true, decisions };
+    }
 
     if (type === 'xalg:ingest_timeline') {
       const { posts = [], accounts = [] } = message.payload as {
@@ -418,7 +875,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             );
           }
         }
-        if (geoUpdates.length) await upsertGeoMetadata(geoUpdates);
+        if (geoUpdates.length) {
+          await upsertGeoMetadata(geoUpdates);
+          for (const g of geoUpdates) swL1Cache.setFromGeoMetadata(g);
+          l1Revision++;
+          scheduleL1Persist();
+        }
       }
 
       const checked = new Set<string>(Array.isArray(message.payload.checkedHandles)
@@ -453,7 +915,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         refreshDays: prefs.country.refreshDays,
         previous: prev,
       });
-      await upsertGeoMetadata([geo]);
+      enqueueGeoDbWrite(geo);
+      await publishGeoUpdates([toL1GeoEntry(geo)]);
+      await flushL1Persist();
       return { ok: true, geo, changedHandles: prev?.code === geo.code && prev?.provenance === geo.provenance &&
         prev?.locationAccurate === geo.locationAccurate ? [] : [geo.handle] };
     }
@@ -471,12 +935,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         refreshDays: prefs.country.refreshDays,
         previous: prev,
       });
-      await upsertGeoMetadata([geo]);
+      enqueueGeoDbWrite(geo);
+      await publishGeoUpdates([toL1GeoEntry(geo)]);
       return { ok: true, geo, changedHandles: [acc.handle] };
     }
 
     if (type === 'xalg:rate_limit') {
       rateLimitedUntil = Math.max(rateLimitedUntil, Number(message.payload?.retryAt) || Date.now() + 600_000);
+      scheduler.setExternalBackoff(rateLimitedUntil);
+      void saveRateLimitUntilToStorage(rateLimitedUntil).catch(() => {});
       await addTelemetry('warn', 'collector', `X rate limit hit on ${message.payload?.opName || 'API'}`);
       return { ok: true, rateLimitedUntil };
     }
@@ -592,7 +1059,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         getClusters(),
         getLearnedInterests(),
         getAllPosts(500),
-        getGeoMetadataMap(),
+        readGeoMetadataMap(),
       ]);
       const data = await computeFeedResponse(40, 0);
       return {
@@ -612,6 +1079,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (type === 'xalg:set_filter_enabled') {
       const next = { ...prefs, filterEnabled: message.payload?.enabled === true };
       prefsCache = next;
+      if (!next.filterEnabled) scheduler.clear();
       await savePreferences(next);
       await broadcastToXTabs('xalg:prefs_updated', next);
       return { ok: true };
@@ -620,6 +1088,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (type === 'xalg:update_preferences') {
       const next = message.payload as UserPreferences;
       prefsCache = next;
+      if (!next.filterEnabled || !next.country.lookupPlatformMetadata) scheduler.clear();
       await savePreferences(next);
       await broadcastToXTabs('xalg:prefs_updated', next);
       return { ok: true };

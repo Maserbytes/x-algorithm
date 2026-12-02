@@ -23,6 +23,17 @@ export type PostKind = 'post' | 'reply' | 'quote' | 'repost';
 
 export type GeoProvenance = 'platform_inferred' | 'profile_self_reported' | 'unknown';
 
+export type CountryFilteringMode = 'smooth' | 'strict';
+
+export type GeoResolutionStatus =
+  | 'allowed'
+  | 'excluded'
+  | 'unknown'
+  | 'pending'
+  | 'unavailable'
+  | 'temp_failure'
+  | 'stale';
+
 export type UnknownLocationPolicy = 'neutral' | 'slight_boost' | 'slight_demote' | 'hide';
 
 export type RagebaitCategory =
@@ -126,6 +137,12 @@ export interface GeoMetadata {
   updatedAt: number;
   nextRefreshAt: number;
   attempts: number;
+  /** Timestamp until which an unavailable/empty lookup should not be retried */
+  negativeUntil?: number | null;
+  /** Timestamp of most recent transient lookup failure */
+  lastFailureAt?: number | null;
+  /** Number of consecutive transient lookup failures */
+  consecutiveFailures?: number;
 }
 
 export interface AccountProfile {
@@ -338,6 +355,7 @@ export interface CountrySettings {
   blockedRegions: string[];
   groups: GeoGroup[];
   unknownPolicy: UnknownLocationPolicy;
+  filteringMode?: CountryFilteringMode;
   requireConfirmedLocation: boolean;
   refreshDays: number;
   lookupPlatformMetadata: boolean;
@@ -365,6 +383,7 @@ export interface EngineSettings {
   enableActiveInterestSearch: boolean;
   enableSelectedAccountFetch: boolean;
   selectedAccounts: string[]; // handles
+  diagnosticsEnabled?: boolean;
 }
 
 export interface UserPreferences {

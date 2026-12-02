@@ -3,6 +3,19 @@ import {
   parseTimelinePayload,
   parseUserProfilePayload,
 } from '../collector/graphql-parser';
+import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
+import {
+  L1CountryCache,
+  decodeL1Tuples,
+  evaluatePostPreRender,
+  warmCountryRules,
+  type CompactL1Tuple,
+  type PreRenderFilterConfig,
+} from '../geo/country-cache';
+import {
+  transformTimelinePayload,
+  type BufferedStrictEntry,
+} from './timeline-transformer';
 import type { FeedSource } from '../types/domain';
 
 (() => {
@@ -22,7 +35,6 @@ import type { FeedSource } from '../types/domain';
     fieldToggles?: string[];
   }
 
-  // Fallback baseline hashes (auto-overridden dynamically by live webpack & network discovery)
   const FALLBACK_OPS: Record<string, string> = {
     HomeTimeline: 'c-CzHF1LboFilMpsx4ZCrQ',
     HomeLatestTimeline: 'BKB7oi212Fi7kQtCBGE4zA',
@@ -69,6 +81,32 @@ import type { FeedSource } from '../types/domain';
   let latestAuthBearer = DEFAULT_BEARER;
   let latestClientFeatures: Record<string, boolean> = { ...DEFAULT_FEATURES };
   let lastWebpackChunkCount = -1;
+
+  // v1.3.0 L1 cache, pre-render config, strict buffer, and diagnostics
+  const l1Cache = new L1CountryCache(5000);
+  let l1Hydrated = false;
+  let filterConfig: PreRenderFilterConfig | null = null;
+  const strictBuffer = new Map<string, BufferedStrictEntry>();
+  const MAX_STRICT_BUFFER = 120;
+  let pausedStrictCursor: { opName: string; cursor: string; source: FeedSource } | null = null;
+  const diagnostics = new PerfDiagnostics();
+  let networkFilteredTotal = 0;
+
+  function updateDiagnosticExposure(): void {
+    if (diagnostics.enabled) {
+      diagnostics.cacheSize = l1Cache.size;
+      (window as any).__xAlgorithmDiagnostics = {
+        snapshot: () => ({
+          ...diagnostics.snapshot(),
+          l1Hydrated,
+          strictBufferSize: strictBuffer.size,
+          networkFilteredTotal,
+        }),
+      };
+    } else if ((window as any).__xAlgorithmDiagnostics) {
+      delete (window as any).__xAlgorithmDiagnostics;
+    }
+  }
 
   function emit(type: string, payload: unknown): void {
     window.postMessage({ channel: CHANNEL, from: 'page', type, payload }, ORIGIN);
@@ -173,11 +211,25 @@ import type { FeedSource } from '../types/domain';
     return null;
   }
 
+  function parseGraphqlOp(urlStr: string): { queryId: string; opName: string; url: URL; source: FeedSource | null } | null {
+    try {
+      const url = new URL(urlStr, ORIGIN);
+      const match = url.pathname.match(/^\/(?:i\/api\/)?graphql\/([^/]+)\/([^/]+)$/);
+      if (!match) return null;
+      const [, queryId, opName] = match;
+      if (!queryId || !opName) return null;
+      return { queryId, opName, url, source: mapOpToSource(opName, url.pathname) };
+    } catch {
+      return null;
+    }
+  }
+
   function needsGraphQLBody(urlStr: string): boolean {
-    const path = urlStr.split('?')[0] ?? '';
-    const name = path.slice(path.lastIndexOf('/') + 1);
+    const info = parseGraphqlOp(urlStr);
+    if (!info) return false;
+    const name = info.opName;
     return name === 'AboutAccountQuery' || name === 'UserByScreenName' ||
-      name === 'UserByRestId' || name === 'CreateTweet' || mapOpToSource(name, path) !== null;
+      name === 'UserByRestId' || name === 'CreateTweet' || info.source !== null;
   }
 
   function extractHeaders(rawHeaders: HeadersInit | undefined): Record<string, string> {
@@ -195,72 +247,265 @@ import type { FeedSource } from '../types/domain';
     return out;
   }
 
-  function handleGraphQLResponse(
-    urlStr: string,
-    method: string,
-    reqHeaders: Record<string, string>,
-    status: number,
-    resHeadersGet: (name: string) => string | null,
-    payload: any
-  ): void {
+  function recordOpMetadata(info: { queryId: string; opName: string; url: URL }, method: string, reqHeaders: Record<string, string>, status: number): void {
+    let parsedFeatures: Record<string, boolean> | undefined;
     try {
-      const url = new URL(urlStr, ORIGIN);
-      const match = url.pathname.match(/^\/(?:i\/api\/)?graphql\/([^/]+)\/([^/]+)$/);
-      if (!match) return;
-      const [, queryId, opName] = match;
-      if (!queryId || !opName) return;
+      const fParam = info.url.searchParams.get('features');
+      if (fParam) {
+        parsedFeatures = JSON.parse(fParam);
+        latestClientFeatures = { ...latestClientFeatures, ...parsedFeatures };
+      }
+    } catch {
+      // ignore
+    }
+    if (status >= 200 && status < 300) {
+      opRegistry.set(info.opName, {
+        queryId: info.queryId,
+        operationName: info.opName,
+        featureSwitches: parsedFeatures ? Object.keys(parsedFeatures) : [],
+      });
+    }
+    if (method.toUpperCase() === 'GET') {
+      capturedTemplates.set(info.opName, {
+        url: info.url.href,
+        headers: reqHeaders,
+        features: parsedFeatures,
+      });
+    }
+  }
 
-      // Record live template & features from X's own requests
-      let parsedFeatures: Record<string, boolean> | undefined;
+  function getReadyStrictBufferSupply(source: FeedSource): BufferedStrictEntry[] {
+    if (!filterConfig || !l1Hydrated) return [];
+    const now = Date.now();
+    const ready: BufferedStrictEntry[] = [];
+    for (const [id, item] of strictBuffer) {
+      if (item.source !== source) continue;
+      const res = evaluatePostPreRender(item.meta, filterConfig, l1Cache, now);
+      if (res.verdict === 'allow') {
+        ready.push(item);
+      } else if (res.verdict !== 'withhold_strict') {
+        strictBuffer.delete(id);
+      }
+    }
+    return ready;
+  }
+
+  function emitStrictBufferStatus(): void {
+    if (!filterConfig || (filterConfig.country.filteringMode ?? 'smooth') !== 'strict') return;
+    const now = Date.now();
+    let readyCount = 0;
+    let pendingCount = 0;
+    for (const [id, item] of strictBuffer) {
+      const res = evaluatePostPreRender(item.meta, filterConfig, l1Cache, now);
+      if (res.verdict === 'allow') readyCount++;
+      else if (res.verdict === 'withhold_strict') pendingCount++;
+      else strictBuffer.delete(id);
+    }
+    emit('strict_buffer_status', {
+      readyCount,
+      pendingCount,
+      pausedCursor: Boolean(pausedStrictCursor),
+    });
+  }
+
+  function scheduleAsyncTimelineIngest(
+    source: FeedSource,
+    opName: string,
+    payload: any,
+    rawText: string | null,
+    transformResult: ReturnType<typeof transformTimelinePayload> | null,
+    fallbackNeeded: boolean,
+  ): void {
+    setTimeout(() => {
       try {
-        const fParam = url.searchParams.get('features');
-        if (fParam) {
-          parsedFeatures = JSON.parse(fParam);
-          latestClientFeatures = { ...latestClientFeatures, ...parsedFeatures };
+        const obj = payload ?? (rawText !== null ? JSON.parse(rawText) : null);
+        if (!obj) return;
+        const parsed = parseTimelinePayload(obj, source);
+        const preBlocked = transformResult?.blocked ?? [];
+        const unknownAuthors = transformResult?.unknownAuthors ?? [];
+        if (
+          parsed.posts.length ||
+          parsed.accounts.length ||
+          parsed.bottomCursor ||
+          preBlocked.length ||
+          unknownAuthors.length ||
+          transformResult?.pausedForStrictBuffer
+        ) {
+          emit('timeline_captured', {
+            source,
+            opName,
+            posts: parsed.posts,
+            accounts: parsed.accounts,
+            bottomCursor: parsed.bottomCursor || transformResult?.bottomCursor || null,
+            topCursor: parsed.topCursor || transformResult?.topCursor || null,
+            preBlocked,
+            unknownAuthors,
+            fallbackNeeded,
+            pausedForStrictBuffer: Boolean(transformResult?.pausedForStrictBuffer),
+            withheldCount: transformResult?.withheld.length ?? 0,
+          });
         }
       } catch {
-        // ignore
+        // ignore async background ingestion errors
       }
+    }, 0);
+  }
 
-      if (status >= 200 && status < 300) {
-        opRegistry.set(opName, {
-          queryId,
-          operationName: opName,
-          featureSwitches: parsedFeatures ? Object.keys(parsedFeatures) : [],
-        });
+  function runPreRenderTransform(
+    rawPayload: any,
+    rawText: string | null,
+    source: FeedSource,
+    opName: string,
+    nativeMs: number,
+  ): {
+    text: string | null;
+    payload: any;
+    modified: boolean;
+    fallbackNeeded: boolean;
+    result: ReturnType<typeof transformTimelinePayload> | null;
+  } {
+    // Fast-path bypass when filtering is explicitly disabled: zero synchronous JSON.parse on critical path
+    if (l1Hydrated && filterConfig && !filterConfig.filterEnabled) {
+      if (diagnostics.enabled) {
+        diagnostics.recordTransform(0, 0, 0, nativeMs);
+        diagnostics.paginationBatches++;
+        updateDiagnosticExposure();
       }
-      if (method.toUpperCase() === 'GET') {
-        capturedTemplates.set(opName, {
-          url: url.href,
-          headers: reqHeaders,
-          features: parsedFeatures,
-        });
-      }
+      return {
+        text: rawText,
+        payload: rawPayload,
+        modified: false,
+        fallbackNeeded: false,
+        result: null,
+      };
+    }
 
+    const canPreFilter = Boolean(l1Hydrated && filterConfig && filterConfig.filterEnabled);
+    let parsedObj = rawPayload;
+    let parseMs = 0;
+    if (!parsedObj && rawText !== null) {
+      const tp0 = performance.now();
+      parsedObj = JSON.parse(rawText);
+      parseMs = performance.now() - tp0;
+    }
+
+    if (!canPreFilter || !filterConfig) {
+      if (diagnostics.enabled) {
+        diagnostics.recordTransform(parseMs, 0, 0, nativeMs);
+        diagnostics.paginationBatches++;
+        updateDiagnosticExposure();
+      }
+      return {
+        text: rawText,
+        payload: parsedObj,
+        modified: false,
+        fallbackNeeded: !l1Hydrated || Boolean(filterConfig?.filterEnabled),
+        result: null,
+      };
+    }
+
+    const tt0 = performance.now();
+    const strictSupply =
+      (filterConfig.country.filteringMode ?? 'smooth') === 'strict'
+        ? getReadyStrictBufferSupply(source)
+        : undefined;
+    const res = transformTimelinePayload({
+      payload: parsedObj,
+      source,
+      opName,
+      config: filterConfig,
+      cache: l1Cache,
+      strictBufferSupply: strictSupply,
+    });
+    const transformMs = performance.now() - tt0;
+
+    if (!res.supported) {
+      if (diagnostics.enabled) {
+        diagnostics.fallbackBatches++;
+        diagnostics.recordTransform(parseMs, transformMs, 0, nativeMs);
+        updateDiagnosticExposure();
+      }
+      return { text: rawText, payload: parsedObj, modified: false, fallbackNeeded: true, result: res };
+    }
+
+    for (const id of res.consumedStrictIds) strictBuffer.delete(id);
+    for (const item of res.withheld) {
+      strictBuffer.set(item.id, item);
+      while (strictBuffer.size > MAX_STRICT_BUFFER) {
+        strictBuffer.delete(strictBuffer.keys().next().value!);
+      }
+    }
+    if (res.pausedForStrictBuffer && res.bottomCursor) {
+      pausedStrictCursor = { opName, cursor: res.bottomCursor, source };
+    } else if (res.emittedTweetCount > 0 && pausedStrictCursor?.opName === opName) {
+      pausedStrictCursor = null;
+    }
+    if (res.blocked.length) {
+      networkFilteredTotal += res.blocked.length;
+    }
+
+    let outText = rawText;
+    let stringifyMs = 0;
+    if (res.modified && rawText !== null) {
+      const ts0 = performance.now();
+      outText = JSON.stringify(res.payload);
+      stringifyMs = performance.now() - ts0;
+    }
+
+    if (diagnostics.enabled) {
+      diagnostics.cacheHits += res.cacheHits;
+      diagnostics.cacheMisses += res.cacheMisses;
+      diagnostics.preRenderBlocked += res.blocked.length;
+      diagnostics.preRenderAllowed += res.allowedCount;
+      diagnostics.strictWithheld += res.withheld.length;
+      diagnostics.paginationBatches++;
+      diagnostics.recordTransform(parseMs, transformMs, stringifyMs, nativeMs);
+      updateDiagnosticExposure();
+    }
+
+    return {
+      text: outText,
+      payload: res.payload,
+      modified: res.modified,
+      fallbackNeeded: false,
+      result: res,
+    };
+  }
+
+  function handleNonTimelineGraphQL(
+    info: { queryId: string; opName: string; url: URL },
+    status: number,
+    resHeadersGet: (name: string) => string | null,
+    payload: any,
+  ): void {
+    try {
       if (status === 429) {
         const resetSec = Number(resHeadersGet('x-rate-limit-reset')) || 0;
         const retryAfter = Number(resHeadersGet('retry-after')) || 0;
         const retryAt = Math.max(
           resetSec > 0 ? resetSec * 1000 : 0,
           retryAfter > 0 ? Date.now() + retryAfter * 1000 : 0,
-          Date.now() + 10 * 60_000
+          Date.now() + 10 * 60_000,
         );
-        emit('rate_limit', { opName, retryAt });
+        if (diagnostics.enabled) {
+          diagnostics.rateLimitEvents++;
+          updateDiagnosticExposure();
+        }
+        emit('rate_limit', { opName: info.opName, retryAt });
         return;
       }
-
       if (status < 200 || status >= 300 || !payload) return;
 
-      if (opName === 'CreateTweet') {
+      if (info.opName === 'CreateTweet') {
         const replyTo = payload?.data?.create_tweet?.tweet_results?.result?.legacy?.in_reply_to_status_id_str;
         if (typeof replyTo === 'string' && /^\d+$/.test(replyTo)) emit('reply_created', replyTo);
         return;
       }
 
-      if (opName === 'AboutAccountQuery') {
+      if (info.opName === 'AboutAccountQuery') {
         let fallbackHandle = '';
         try {
-          const vars = JSON.parse(url.searchParams.get('variables') || '{}');
+          const vars = JSON.parse(info.url.searchParams.get('variables') || '{}');
           fallbackHandle = String(vars.screenName || '');
         } catch {
           // ignore
@@ -270,54 +515,219 @@ import type { FeedSource } from '../types/domain';
         return;
       }
 
-      if (opName === 'UserByScreenName' || opName === 'UserByRestId') {
+      if (info.opName === 'UserByScreenName' || info.opName === 'UserByRestId') {
         const acc = parseUserProfilePayload(payload);
         if (acc) emit('account_profile', acc);
-        return;
-      }
-
-      const source = mapOpToSource(opName, url.pathname);
-      if (source) {
-        const parsed = parseTimelinePayload(payload, source);
-        if (parsed.posts.length || parsed.accounts.length || parsed.bottomCursor) {
-          emit('timeline_captured', {
-            source,
-            opName,
-            posts: parsed.posts,
-            accounts: parsed.accounts,
-            bottomCursor: parsed.bottomCursor,
-            topCursor: parsed.topCursor,
-          });
-        }
       }
     } catch {
       // never disrupt host X network handling
     }
   }
 
-  // Intercept window.fetch
+  // Intercept window.fetch with genuine pre-render response transformation
   window.fetch = function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (!urlStr.includes('/graphql/')) return nativeFetch(input, init);
+    const info = parseGraphqlOp(urlStr);
+    if (!info) return nativeFetch(input, init);
+
     const method = init?.method || (input instanceof Request ? input.method : 'GET');
     const reqHeaders = extractHeaders(init?.headers || (input instanceof Request ? input.headers : undefined));
-    const promise = nativeFetch(input, init);
-    void promise.then(async (res) => {
-      const payload = res.ok && needsGraphQLBody(urlStr) ? await res.clone().json() : null;
-      handleGraphQLResponse(urlStr, method, reqHeaders, res.status, (name) => res.headers.get(name), payload);
-    }).catch(() => {});
-    return promise;
+    const tNet0 = performance.now();
+    const fetchPromise = nativeFetch(input, init);
+
+    // Supported timeline response: transform synchronously before X parses/renders it
+    if (info.source !== null) {
+      return fetchPromise.then(async (res) => {
+        const nativeMs = performance.now() - tNet0;
+        recordOpMetadata(info, method, reqHeaders, res.status);
+        if (res.status === 429) {
+          handleNonTimelineGraphQL(info, res.status, (n) => res.headers.get(n), null);
+          return res;
+        }
+        if (!res.ok) return res;
+
+        // Zero-overhead pass-through when filtering is explicitly disabled
+        if (l1Hydrated && filterConfig && !filterConfig.filterEnabled) {
+          if (diagnostics.enabled) {
+            diagnostics.recordTransform(0, 0, 0, nativeMs);
+            diagnostics.paginationBatches++;
+            updateDiagnosticExposure();
+          }
+          try {
+            const clone = res.clone();
+            void clone
+              .text()
+              .then((rawText) => {
+                scheduleAsyncTimelineIngest(info.source!, info.opName, null, rawText, null, false);
+              })
+              .catch(() => {});
+          } catch {
+            // ignore clone failures
+          }
+          return res;
+        }
+
+        try {
+          const rawText = await res.text();
+          const outcome = runPreRenderTransform(null, rawText, info.source!, info.opName, nativeMs);
+          scheduleAsyncTimelineIngest(info.source!, info.opName, outcome.payload, null, outcome.result, outcome.fallbackNeeded);
+
+          if (!outcome.modified && outcome.text === rawText) {
+            return new Response(rawText, {
+              status: res.status,
+              statusText: res.statusText,
+              headers: res.headers,
+            });
+          }
+
+          const outHeaders = new Headers(res.headers);
+          outHeaders.delete('content-length');
+          outHeaders.delete('content-encoding');
+          return new Response(outcome.text ?? rawText, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: outHeaders,
+          });
+        } catch {
+          // Malformed JSON or unexpected payload: preserve untouched response and trigger fallback
+          emit('timeline_fallback', { source: info.source, opName: info.opName });
+          return res;
+        }
+      });
+    }
+
+    // Non-timeline GraphQL (AboutAccountQuery, UserByScreenName, CreateTweet, etc.)
+    void fetchPromise
+      .then(async (res) => {
+        recordOpMetadata(info, method, reqHeaders, res.status);
+        if (res.status === 429) {
+          handleNonTimelineGraphQL(info, res.status, (n) => res.headers.get(n), null);
+          return;
+        }
+        const payload = res.ok && needsGraphQLBody(urlStr) ? await res.clone().json() : null;
+        handleNonTimelineGraphQL(info, res.status, (n) => res.headers.get(n), payload);
+      })
+      .catch(() => {});
+
+    return fetchPromise;
   };
 
-  // Intercept XMLHttpRequest
+  // Intercept XMLHttpRequest using lazy getters so X's listeners always read filtered responses
   const xhrProto = XMLHttpRequest.prototype;
   const origOpen = xhrProto.open;
   const origSend = xhrProto.send;
   const origSetHeader = xhrProto.setRequestHeader;
-  const xhrMeta = new WeakMap<XMLHttpRequest, { method: string; url: string; headers: Record<string, string> }>();
+  const descResponseText = Object.getOwnPropertyDescriptor(xhrProto, 'responseText');
+  const descResponse = Object.getOwnPropertyDescriptor(xhrProto, 'response');
+  const descStatus = Object.getOwnPropertyDescriptor(xhrProto, 'status');
+  const descReadyState = Object.getOwnPropertyDescriptor(xhrProto, 'readyState');
+
+  interface XhrMeta {
+    method: string;
+    url: string;
+    headers: Record<string, string>;
+    info: ReturnType<typeof parseGraphqlOp>;
+    startedAt: number;
+    transformed?: { text: string | null; json: any; finalized: boolean };
+  }
+  const xhrMeta = new WeakMap<XMLHttpRequest, XhrMeta>();
+
+  function getNativeReadyState(xhr: XMLHttpRequest): number {
+    return descReadyState?.get ? descReadyState.get.call(xhr) : xhr.readyState;
+  }
+
+  function getNativeStatus(xhr: XMLHttpRequest): number {
+    return descStatus?.get ? descStatus.get.call(xhr) : xhr.status;
+  }
+
+  function ensureXhrTransformed(xhr: XMLHttpRequest, meta: XhrMeta): NonNullable<XhrMeta['transformed']> {
+    if (meta.transformed) return meta.transformed;
+
+    const rType = xhr.responseType;
+    const status = getNativeStatus(xhr);
+    const nativeMs = performance.now() - meta.startedAt;
+    if (meta.info) recordOpMetadata(meta.info, meta.method, meta.headers, status);
+
+    if (status < 200 || status >= 300 || !meta.info?.source) {
+      const rawText = rType === '' || rType === 'text' ? descResponseText?.get?.call(xhr) ?? null : null;
+      const rawVal = descResponse?.get?.call(xhr);
+      meta.transformed = { text: rawText, json: rawVal, finalized: true };
+      return meta.transformed;
+    }
+
+    if (rType === 'json') {
+      const rawJson = descResponse?.get?.call(xhr);
+      try {
+        // Clone top-level structure safely inside transformTimelinePayload when modifying
+        const outcome = runPreRenderTransform(rawJson, null, meta.info.source, meta.info.opName, nativeMs);
+        scheduleAsyncTimelineIngest(meta.info.source, meta.info.opName, outcome.payload, null, outcome.result, outcome.fallbackNeeded);
+        meta.transformed = { text: null, json: outcome.payload, finalized: true };
+        return meta.transformed;
+      } catch {
+        meta.transformed = { text: null, json: rawJson, finalized: true };
+        return meta.transformed;
+      }
+    }
+
+    if (rType === '' || rType === 'text') {
+      const rawText = descResponseText?.get?.call(xhr) ?? '';
+      try {
+        const outcome = runPreRenderTransform(null, rawText, meta.info.source, meta.info.opName, nativeMs);
+        scheduleAsyncTimelineIngest(
+          meta.info.source,
+          meta.info.opName,
+          outcome.payload,
+          outcome.payload ? null : rawText,
+          outcome.result,
+          outcome.fallbackNeeded,
+        );
+        const finalText = outcome.text ?? rawText;
+        meta.transformed = { text: finalText, json: finalText, finalized: true };
+        return meta.transformed;
+      } catch {
+        emit('timeline_fallback', { source: meta.info.source, opName: meta.info.opName });
+        meta.transformed = { text: rawText, json: rawText, finalized: true };
+        return meta.transformed;
+      }
+    }
+
+    meta.transformed = { text: null, json: descResponse?.get?.call(xhr), finalized: true };
+    return meta.transformed;
+  }
 
   xhrProto.open = function (method: string, url: string | URL, ...rest: any[]) {
-    xhrMeta.set(this, { method: method || 'GET', url: String(url), headers: {} });
+    const urlStr = String(url);
+    const info = urlStr.includes('/graphql/') ? parseGraphqlOp(urlStr) : null;
+    const meta: XhrMeta = {
+      method: method || 'GET',
+      url: urlStr,
+      headers: {},
+      info,
+      startedAt: 0,
+    };
+    xhrMeta.set(this, meta);
+
+    if (info?.source && descResponseText?.get && descResponse?.get) {
+      const self = this;
+      Object.defineProperty(this, 'responseText', {
+        configurable: true,
+        get() {
+          if (getNativeReadyState(self) < 4) return descResponseText.get!.call(self);
+          const res = ensureXhrTransformed(self, meta);
+          return res.text ?? descResponseText.get!.call(self);
+        },
+      });
+      Object.defineProperty(this, 'response', {
+        configurable: true,
+        get() {
+          if (getNativeReadyState(self) < 4) return descResponse.get!.call(self);
+          const res = ensureXhrTransformed(self, meta);
+          return res.json !== undefined ? res.json : descResponse.get!.call(self);
+        },
+      });
+    }
+
     return origOpen.apply(this, [method, url, ...rest] as any);
   };
 
@@ -332,33 +742,47 @@ import type { FeedSource } from '../types/domain';
 
   xhrProto.send = function (body?: Document | XMLHttpRequestBodyInit | null) {
     const meta = xhrMeta.get(this);
-    if (meta && meta.url.includes('/graphql/')) {
-      this.addEventListener(
-        'load',
-        () => {
-          try {
-            const data = this.status >= 200 && this.status < 300 && needsGraphQLBody(meta.url)
-              ? this.responseType === 'json' ? this.response : this.responseText ? JSON.parse(this.responseText) : null
-              : null;
-            handleGraphQLResponse(
-              meta.url,
-              meta.method,
-              meta.headers,
-              this.status,
-              (n) => this.getResponseHeader(n),
-              data
-            );
-          } catch {
-            // ignore
-          }
-        },
-        { once: true }
-      );
+    if (meta) {
+      meta.startedAt = performance.now();
+      if (meta.info) {
+        const info = meta.info;
+        this.addEventListener(
+          'load',
+          () => {
+            try {
+              const status = getNativeStatus(this);
+              recordOpMetadata(info, meta.method, meta.headers, status);
+              if (info.source) {
+                // Ensure async ingest triggers even if page only listened without reading getter yet
+                if (!meta.transformed && status >= 200 && status < 300) {
+                  ensureXhrTransformed(this, meta);
+                }
+                return;
+              }
+              if (status === 429) {
+                handleNonTimelineGraphQL(info, status, (n) => this.getResponseHeader(n), null);
+                return;
+              }
+              const data =
+                status >= 200 && status < 300 && needsGraphQLBody(meta.url)
+                  ? this.responseType === 'json'
+                    ? descResponse?.get?.call(this)
+                    : descResponseText?.get?.call(this)
+                    ? JSON.parse(descResponseText.get.call(this))
+                    : null
+                  : null;
+              handleNonTimelineGraphQL(info, status, (n) => this.getResponseHeader(n), data);
+            } catch {
+              // ignore
+            }
+          },
+          { once: true },
+        );
+      }
     }
     return origSend.call(this, body as any);
   };
 
-  // Compute compact features object matching operation metadata when available
   function buildFeaturesForOp(opName: string): Record<string, boolean> {
     if (!opRegistry.has(opName)) scanWebpackOperations();
     readClientFeatureSwitches();
@@ -383,7 +807,7 @@ import type { FeedSource } from '../types/domain';
   async function executeGraphQLGet(
     opName: string,
     variables: Record<string, unknown>,
-    fieldToggles?: Record<string, boolean>
+    fieldToggles?: Record<string, boolean>,
   ): Promise<{ ok: boolean; status: number; data?: any; retryAt?: number }> {
     const queryId = resolveQueryId(opName);
     if (!queryId) return { ok: false, status: 0 };
@@ -418,7 +842,12 @@ import type { FeedSource } from '../types/domain';
 
     if (res.status === 429) {
       const resetSec = Number(res.headers.get('x-rate-limit-reset')) || 0;
-      const retryAt = resetSec > 0 ? resetSec * 1000 : Date.now() + 12 * 60_000;
+      const retryAfter = Number(res.headers.get('retry-after')) || 0;
+      const retryAt = Math.max(
+        resetSec > 0 ? resetSec * 1000 : 0,
+        retryAfter > 0 ? Date.now() + retryAfter * 1000 : 0,
+        Date.now() + 5 * 60_000,
+      );
       emit('rate_limit', { opName, retryAt });
       return { ok: false, status: 429, retryAt };
     }
@@ -428,20 +857,80 @@ import type { FeedSource } from '../types/domain';
     return { ok: true, status: res.status, data };
   }
 
-  // Command listener from ISOLATED content script
+  // Command & L1 cache listener from ISOLATED content script
   window.addEventListener('message', async (event) => {
     if (event.source !== window || event.origin !== ORIGIN) return;
     const msg = event.data;
     if (!msg || msg.channel !== CHANNEL || msg.from !== 'extension') return;
 
+    if (msg.type === 'l1_hydrate') {
+      const { tuples, config, diagnosticsEnabled } = msg.payload as {
+        tuples?: CompactL1Tuple[];
+        config?: PreRenderFilterConfig;
+        diagnosticsEnabled?: boolean;
+      };
+      if (Array.isArray(tuples)) l1Cache.hydrate(decodeL1Tuples(tuples));
+      if (config) {
+        filterConfig = config;
+        warmCountryRules(config.country);
+      }
+      l1Hydrated = true;
+      diagnostics.setEnabled(Boolean(diagnosticsEnabled));
+      updateDiagnosticExposure();
+      emitStrictBufferStatus();
+      return;
+    }
+
+    if (msg.type === 'l1_delta') {
+      const { tuples } = msg.payload as { tuples?: CompactL1Tuple[] };
+      if (Array.isArray(tuples) && tuples.length) {
+        l1Cache.hydrate(decodeL1Tuples(tuples));
+        updateDiagnosticExposure();
+        emitStrictBufferStatus();
+      }
+      return;
+    }
+
+    if (msg.type === 'update_config') {
+      const { config, diagnosticsEnabled } = msg.payload as {
+        config: PreRenderFilterConfig;
+        diagnosticsEnabled?: boolean;
+      };
+      filterConfig = config;
+      warmCountryRules(config.country);
+      if ((config.country.filteringMode ?? 'smooth') !== 'strict') {
+        strictBuffer.clear();
+        pausedStrictCursor = null;
+      } else {
+        emitStrictBufferStatus();
+      }
+      if (typeof diagnosticsEnabled === 'boolean') {
+        diagnostics.setEnabled(diagnosticsEnabled);
+      }
+      updateDiagnosticExposure();
+      return;
+    }
+
     const reply = (payload: unknown) => {
       window.postMessage(
         { channel: CHANNEL, from: 'page', replyTo: msg.requestId, type: 'rpc_reply', payload },
-        ORIGIN
+        ORIGIN,
       );
     };
 
     try {
+      if (msg.type === 'get_diagnostics') {
+        reply({
+          ok: true,
+          snapshot: diagnostics.snapshot(),
+          l1Size: l1Cache.size,
+          l1Hydrated,
+          strictBufferSize: strictBuffer.size,
+          networkFilteredTotal,
+        });
+        return;
+      }
+
       if (msg.type === 'fetch_timeline_source') {
         const { source, cursor, query, userId } = msg.payload as {
           source: FeedSource;
@@ -505,7 +994,7 @@ import type { FeedSource } from '../types/domain';
         const res = await executeGraphQLGet(
           'UserByScreenName',
           { screen_name: screenName, withSafetyModeUserFields: true },
-          { withAuxiliaryUserLabels: false }
+          { withAuxiliaryUserLabels: false },
         );
         const acc = res.ok && res.data ? parseUserProfilePayload(res.data) : null;
         reply({ ok: Boolean(acc), status: res.status, account: acc });
@@ -515,16 +1004,27 @@ import type { FeedSource } from '../types/domain';
       if (msg.type === 'fetch_about_account') {
         const { screenName } = msg.payload as { screenName: string };
         if (!/^[a-zA-Z0-9_]{1,15}$/.test(screenName)) return reply({ ok: false, status: 400 });
+        const tLookup0 = diagnostics.enabled ? performance.now() : 0;
         await discoverAboutOperation();
         const res = await executeGraphQLGet('AboutAccountQuery', { screenName });
+        if (diagnostics.enabled) {
+          diagnostics.recordLookup(performance.now() - tLookup0);
+          updateDiagnosticExposure();
+        }
+        const rawUser =
+          res.data?.data?.user_result_by_screen_name?.result ||
+          res.data?.data?.user_result?.result ||
+          res.data?.data?.user?.result;
+        const unavailable = Boolean(
+          res.ok &&
+            (!rawUser || rawUser.__typename === 'UserUnavailable' || rawUser.__typename === 'UserTombstone'),
+        );
         const about = res.ok && res.data ? parseAboutAccountPayload(res.data, screenName) : null;
-        reply({ ok: Boolean(about), status: res.status, retryAt: res.retryAt, about });
+        reply({ ok: Boolean(about), status: res.status, retryAt: res.retryAt, about, unavailable });
         return;
       }
-
     } catch (err: any) {
       reply({ ok: false, error: err?.message || String(err) });
     }
   });
-
 })();

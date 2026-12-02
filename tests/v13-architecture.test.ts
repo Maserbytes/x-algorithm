@@ -1,0 +1,313 @@
+import { describe, expect, it, vi } from 'vitest';
+import { PerfDiagnostics } from '../src/diagnostics/perf-diagnostics';
+import {
+  L1CountryCache,
+  decodeL1Tuples,
+  encodeL1Tuples,
+  extractPreRenderConfig,
+  toL1GeoEntry,
+} from '../src/geo/country-cache';
+import { buildGeoMetadata } from '../src/geo/countries';
+import { GeoLookupScheduler } from '../src/geo/lookup-scheduler';
+import { transformTimelinePayload } from '../src/injected/timeline-transformer';
+import { createDefaultPreferences } from '../src/presets/defaults';
+import { buildGraphqlEntry, buildTimelinePayload } from './browser/x-harness';
+
+describe('v1.3.0 L1 Country Cache', () => {
+  it('distinguishes all 7 metadata states, handles handle-rebinds, and recomputes on pref change without network', () => {
+    const now = 1_700_000_000_000;
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = ['IN'];
+    prefs.country.requireConfirmedLocation = true;
+
+    const cache = new L1CountryCache(100);
+    cache.set(toL1GeoEntry(buildGeoMetadata({ accountId: '1', handle: 'jp_user', platformLocation: 'Japan', locationAccurate: true })));
+    cache.set(toL1GeoEntry(buildGeoMetadata({ accountId: '2', handle: 'in_user', platformLocation: 'India', locationAccurate: true })));
+    cache.set(toL1GeoEntry(buildGeoMetadata({ accountId: '3', handle: 'kaizen_sama__', platformLocation: 'South Asia', locationAccurate: true })));
+    cache.set({
+      accountId: '4',
+      handle: 'unavail_user',
+      code: null,
+      label: null,
+      macroRegion: null,
+      provenance: 'unknown',
+      locationAccurate: null,
+      updatedAt: now,
+      nextRefreshAt: now + 3600_000,
+      negativeUntil: now + 3600_000,
+      lastFailureAt: null,
+      consecutiveFailures: 0,
+    });
+    cache.set({
+      accountId: '5',
+      handle: 'temp_fail',
+      code: null,
+      label: null,
+      macroRegion: null,
+      provenance: 'unknown',
+      locationAccurate: null,
+      updatedAt: now,
+      nextRefreshAt: 0,
+      negativeUntil: null,
+      lastFailureAt: now,
+      consecutiveFailures: 1,
+    });
+    cache.set({
+      accountId: '6',
+      handle: 'stale_jp',
+      code: 'JP',
+      label: 'Japan',
+      macroRegion: 'east_asia',
+      provenance: 'platform_inferred',
+      locationAccurate: true,
+      updatedAt: now - 10 * 86400_000,
+      nextRefreshAt: now - 1000,
+      negativeUntil: null,
+      lastFailureAt: null,
+      consecutiveFailures: 0,
+    });
+    cache.markPending('pending_user', now);
+
+    // Ensure future refresh window
+    cache.set({ ...cache.get('1', 'jp_user')!, updatedAt: now, nextRefreshAt: now + 86400_000 });
+    cache.set({ ...cache.get('2', 'in_user')!, updatedAt: now, nextRefreshAt: now + 86400_000 });
+    cache.set({ ...cache.get('3', 'kaizen_sama__')!, updatedAt: now, nextRefreshAt: now + 86400_000 });
+
+    expect(cache.classify('1', 'jp_user', prefs.country, now).status).toBe('allowed');
+    expect(cache.classify('2', 'in_user', prefs.country, now).status).toBe('excluded');
+    expect(cache.classify('3', 'kaizen_sama__', prefs.country, now).status).toBe('excluded');
+    expect(cache.classify('4', 'unavail_user', prefs.country, now).status).toBe('unavailable');
+    expect(cache.classify('5', 'temp_fail', prefs.country, now).status).toBe('temp_failure');
+    expect(cache.classify('6', 'stale_jp', prefs.country, now).status).toBe('stale');
+    expect(cache.classify('7', 'pending_user', prefs.country, now).status).toBe('pending');
+    expect(cache.classify('8', 'brand_new', prefs.country, now).status).toBe('unknown');
+
+    // Handle rebind removes old handle alias and preserves numeric accountId metadata
+    cache.set({ ...cache.get('2', 'in_user')!, handle: 'in_renamed' });
+    expect(cache.get('2', 'in_renamed')?.code).toBe('IN');
+    expect(cache.get(null, 'in_user')).toBeNull();
+
+    // Tuple round-trip preserves everything compactly
+    const tuples = encodeL1Tuples(cache.values());
+    const rehydrated = new L1CountryCache(100);
+    rehydrated.hydrate(decodeL1Tuples(tuples));
+    expect(rehydrated.classify('3', 'kaizen_sama__', prefs.country, now).status).toBe('excluded');
+
+    // Changing country preference recomputes immediately from cached metadata
+    const jpBlocked = { ...prefs.country, excludedCodes: ['JP'] };
+    expect(rehydrated.classify('1', 'jp_user', jpBlocked, now).status).toBe('excluded');
+    expect(rehydrated.classify('2', 'in_renamed', jpBlocked, now).status).toBe('allowed');
+  });
+
+  it('enforces bounded LRU limit without throwing', () => {
+    const cache = new L1CountryCache(10);
+    for (let i = 0; i < 25; i++) {
+      cache.set(toL1GeoEntry(buildGeoMetadata({ accountId: String(i), handle: `u_${i}`, platformLocation: 'Japan' })));
+    }
+    expect(cache.size).toBeLessThanOrEqual(10);
+  });
+});
+
+describe('v1.3.0 Pre-Render Network Transformer', () => {
+  it('filters TimelineAddEntries, modules, reposts, quotes, pins, replacements, and preserves cursors', () => {
+    const now = Date.now();
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = ['IN'];
+    prefs.country.filteringMode = 'smooth';
+    const config = extractPreRenderConfig(prefs, 1);
+
+    const cache = new L1CountryCache(100);
+    const seed = (id: string, handle: string, loc: string) => {
+      const e = toL1GeoEntry(buildGeoMetadata({ accountId: id, handle, platformLocation: loc, locationAccurate: true }));
+      e.updatedAt = now;
+      e.nextRefreshAt = now + 86400_000;
+      cache.set(e);
+    };
+    seed('10', 'jp_ok', 'Japan');
+    seed('11', 'in_bad', 'India');
+    seed('12', 'us_ok', 'United States');
+    seed('13', 'kaizen_sama__', 'South Asia');
+
+    const basePayload = buildTimelinePayload({
+      cursor: 'c1',
+      nextCursor: 'c2',
+      terminated: true,
+      tweets: [
+        { id: '1001', authorId: '10', handle: 'jp_ok', text: 'Allowed post' },
+        { id: '1002', authorId: '11', handle: 'in_bad', text: 'Blocked post' },
+        { id: '1003', authorId: '12', handle: 'us_ok', text: 'Promo', isPromoted: true },
+        {
+          id: '1004',
+          authorId: '12',
+          handle: 'us_ok',
+          text: 'Repost of allowed',
+          repostedBy: { id: '11', handle: 'in_bad' }, // Blocked reposter
+        },
+        {
+          id: '1005',
+          authorId: '10',
+          handle: 'jp_ok',
+          text: 'Quote of overlapping South Asia',
+          quoted: { id: '901', authorId: '13', handle: 'kaizen_sama__', text: 'Quoted' },
+        },
+        { id: '1006', authorId: '10', handle: 'jp_ok', text: 'Module allowed', moduleGroupId: 'mod1' },
+        { id: '1007', authorId: '11', handle: 'in_bad', text: 'Module blocked', moduleGroupId: 'mod1' },
+        { id: '1008', authorId: '99', handle: 'cold_author', text: 'Unknown passes smoothly' },
+      ],
+    });
+
+    // Also add TimelinePinEntry & TimelineReplaceEntry to test those instruction types
+    basePayload.data.home.home_timeline_urt.instructions.push(
+      {
+        type: 'TimelinePinEntry',
+        entry: buildGraphqlEntry({ id: '1009', authorId: '11', handle: 'in_bad', text: 'Pinned blocked' }),
+      },
+      {
+        type: 'TimelineReplaceEntry',
+        entry_id_to_replace: 'cursor-bottom-c2',
+        entry: { entryId: 'cursor-bottom-c3', content: { entryType: 'TimelineTimelineCursor', cursorType: 'Bottom', value: 'c3' } },
+      },
+    );
+
+    const res = transformTimelinePayload({
+      payload: basePayload,
+      source: 'for_you',
+      opName: 'HomeTimeline',
+      config,
+      cache,
+      now,
+    });
+
+    expect(res.supported).toBe(true);
+    expect(res.modified).toBe(true);
+    expect(res.blocked.map((b) => b.postId).sort()).toEqual(['1002', '1003', '100499', '1005', '1007', '1009']);
+    expect(res.emittedTweetCount).toBe(3); // 1001, 1006, 1008
+    expect(res.unknownAuthors.map((u) => u.handle)).toEqual(['cold_author']);
+
+    const instrs = res.payload.data.home.home_timeline_urt.instructions;
+    expect(instrs.some((i: any) => i.type === 'TimelinePinEntry')).toBe(false);
+    expect(instrs.some((i: any) => i.type === 'TimelineReplaceEntry')).toBe(true);
+    expect(instrs.some((i: any) => i.type === 'TimelineTerminateTimeline')).toBe(true);
+    const addEntries = instrs.find((i: any) => i.type === 'TimelineAddEntries').entries;
+    // Cursors preserved and blocked tweets removed from TimelineAddEntries
+    expect(addEntries[0].content.cursorType).toBe('Top');
+    expect(addEntries[addEntries.length - 1].content.cursorType).toBe('Bottom');
+    // 1001, mod1 (only 1006 kept), 1008, plus Top & Bottom cursors = 5 entries
+    expect(addEntries).toHaveLength(5);
+    const modEntry = addEntries.find((e: any) => e.entryId === 'home-conversation-mod1');
+    expect(modEntry.content.items).toHaveLength(1);
+  });
+
+  it('withholds unverified posts in Strict mode and pauses empty cold Bottom cursor without uncontrolled pagination', () => {
+    const now = Date.now();
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = ['IN'];
+    prefs.country.filteringMode = 'strict';
+    const config = extractPreRenderConfig(prefs, 1);
+    const cache = new L1CountryCache(100);
+
+    const coldBatch = buildTimelinePayload({
+      cursor: null,
+      nextCursor: 'next_page',
+      tweets: [
+        { id: '2001', authorId: '501', handle: 'cold1', text: 'Unverified 1' },
+        { id: '2002', authorId: '502', handle: 'cold2', text: 'Unverified 2' },
+      ],
+    });
+
+    const res = transformTimelinePayload({
+      payload: coldBatch,
+      source: 'for_you',
+      opName: 'HomeTimeline',
+      config,
+      cache,
+      now,
+    });
+
+    expect(res.supported).toBe(true);
+    expect(res.emittedTweetCount).toBe(0);
+    expect(res.withheld).toHaveLength(2);
+    expect(res.pausedForStrictBuffer).toBe(true);
+    const entries = res.payload.data.home.home_timeline_urt.instructions[0].entries;
+    expect(entries).toHaveLength(0); // Bottom cursor withheld so X does not spin pagination loops
+  });
+
+  it('preserves unsupported payloads cleanly', () => {
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    const res = transformTimelinePayload({
+      payload: { data: { unexpected_schema: [1, 2, 3] } },
+      source: 'for_you',
+      opName: 'HomeTimeline',
+      config: extractPreRenderConfig(prefs, 1),
+      cache: new L1CountryCache(10),
+    });
+    expect(res.supported).toBe(false);
+    expect(res.modified).toBe(false);
+  });
+});
+
+describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
+  it('deduplicates across tabs, prioritizes viewport, retries with backoff, negative caches, and cancels obsolete tabs', async () => {
+    const executed: string[] = [];
+    const outcomes: Array<{ handle: string; outcome: string }> = [];
+
+    const scheduler = new GeoLookupScheduler({
+      minIntervalMs: 0,
+      baseRetryMs: 10,
+      maxTransientRetries: 1,
+      rateLimitFallbackMs: 5000,
+      random: () => 0.5,
+      execute: async (handle) => {
+        executed.push(handle);
+        if (handle === 'empty_user') {
+          return { ok: true, status: 200, about: { accountId: '99', handle, accountBasedIn: null, locationAccurate: null } };
+        }
+        if (handle === 'flaky_user' && executed.filter((h) => h === 'flaky_user').length === 1) {
+          return { ok: false, status: 503 };
+        }
+        return { ok: true, status: 200, about: { accountId: '50', handle, accountBasedIn: 'Japan', locationAccurate: true } };
+      },
+      onOutcome: (o) => {
+        outcomes.push({ handle: o.handle, outcome: o.outcome });
+      },
+    });
+
+    // Two tabs request the same handle + different priority
+    scheduler.enqueue([
+      { handle: 'batch_user', priority: 'batch', tabId: 1, generation: 1 },
+      { handle: 'batch_user', priority: 'batch', tabId: 2, generation: 1 },
+      { handle: 'empty_user', priority: 'viewport', tabId: 1, generation: 1 },
+      { handle: 'cancel_me', priority: 'batch', tabId: 3, generation: 1 },
+    ]);
+    scheduler.cancelTab(3, 1);
+
+    await vi.waitFor(() => expect(outcomes.length).toBe(2), { timeout: 3000 });
+    expect(executed).toEqual(['empty_user', 'batch_user']); // Viewport priority ran first, batch_user deduped, cancel_me skipped
+    expect(outcomes).toEqual([
+      { handle: 'empty_user', outcome: 'unavailable' },
+      { handle: 'batch_user', outcome: 'resolved' },
+    ]);
+
+    // Flaky transient 503 retries and resolves
+    scheduler.enqueue([{ handle: 'flaky_user', priority: 'viewport', tabId: 1, generation: 1 }]);
+    await vi.waitFor(() => expect(outcomes.some((o) => o.handle === 'flaky_user' && o.outcome === 'resolved')), {
+      timeout: 3000,
+    });
+    scheduler.dispose();
+  });
+
+  it('tracks diagnostics only when enabled', () => {
+    const diag = new PerfDiagnostics();
+    diag.recordTransform(1.2, 2.4, 0.5, 50);
+    expect(diag.snapshot().networkTransform.count).toBe(0);
+    diag.setEnabled(true);
+    diag.recordTransform(1.2, 2.4, 0.5, 50);
+    expect(diag.snapshot().networkTransform.count).toBe(1);
+    expect(diag.snapshot().networkTransform.lastMs).toBe(2.4);
+    diag.setEnabled(false);
+  });
+});

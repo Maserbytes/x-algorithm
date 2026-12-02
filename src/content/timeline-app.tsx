@@ -1,65 +1,111 @@
-import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
 /**
- * X Algorithm — lightweight in-place feed filter.
+ * X Algorithm v1.3.0 — Lightweight DOM companion layer.
  *
- * This content script deliberately does NOT render a second timeline. It filters
- * the posts X already shows in For You / Following, and exposes one control:
- * an On/Off switch. All classification and ranking stays in the background
- * service worker; the page only parses visible cards and applies hide/show.
+ * Country filtering happens pre-render in x-bridge.ts using the hydrated L1 cache.
+ * This content script hydrates L1 at document_start, scopes a minimal observer to the
+ * timeline column, handles Smooth-mode late exclusions & unsupported fallbacks via O(1)
+ * handle-to-article indexes, manages AI/content checks asynchronously, and renders the
+ * single On/Off toggle + honest status controls.
  */
+import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
+import { relatedLocationAuthors } from '../geo/countries';
+import {
+  L1CountryCache,
+  decodeL1Tuples,
+  evaluatePostPreRender,
+  extractPreRenderConfig,
+  type CompactL1Tuple,
+  type PreRenderFilterConfig,
+} from '../geo/country-cache';
+import { liveFilterSettings } from '../geo/feed-country-plan';
+import { L1_GEO_STORAGE_KEY, PREFS_KEY } from '../storage/db';
 import type { FeedSource, PostCandidate, PostFormat, PostMedia, UserPreferences } from '../types/domain';
+import { isNativeAd } from './native-ads';
 import {
   attachNativeInteractionObserver,
-  clearGeoLookupQueue,
+  callPageBridge,
   collectExtraSources,
-  enqueueGeoLookups,
-  needsGeoLookup,
   registerBridgeCallbacks,
   sendBg,
+  sendConfigUpdateToPage,
+  sendL1DeltaToPage,
+  sendL1Hydrate,
   setupPageBridgeListeners,
+  type StrictBufferStatus,
+  type TimelineCapturedPayload,
 } from './page-bridge';
-import { isNativeAd } from './native-ads';
-import { hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
 import './timeline.css';
 
 const TOGGLE_ID = 'x-algorithm-filter-toggle';
+const STATUS_PILL_ID = 'x-algorithm-status-pill';
 const ARTICLE = '[data-testid="tweet"]';
 const COLUMN = ':is([data-testid="primaryColumn"], main, [role="main"])';
 const AD_WIDGET = '[data-testid="trend"], [data-testid="eventHero"], [data-testid="UserCell"]';
+const HIDDEN_ATTR = 'data-xa-hidden';
+const LOCATION_HIDDEN = 'data-xa-location-blocked';
+const FROZEN_ATTR = 'data-xa-frozen';
+const MAX_CONTENT_BATCH = 20;
+const MAX_CARDS_PER_FRAME = 20;
+
+const l1Cache = new L1CountryCache(5000);
+const diagnostics = new PerfDiagnostics();
 const paidPostIds = new Set<string>();
 const dirtyAdCards = new Set<HTMLElement>();
 const dirtyCards = new Set<HTMLElement>();
-const preparedBlocks = new Map<string, FeedCountryPlan['blocked'][number]>();
-const preparedReady = new Map<string, FeedCountryPlan['ready'][number]>();
-let filterRules = '';
-let preparedRules = '';
-const initialCountryPlans: FeedCountryPlan[] = [];
-const GEO_GATE = 'data-xa-country-gate';
-const GEO_CLEAR = 'data-xa-country-cleared';
-const HIDDEN_ATTR = 'data-xa-hidden';
-const LOCATION_PENDING = 'data-xa-location-pending';
-const PENDING_COLLAPSE = 'data-xa-pending-collapse';
-const LOCATION_HIDDEN = 'data-xa-location-blocked';
-const FROZEN_ATTR = 'data-xa-frozen';
-const MAX_BATCH = 20;
+const articlesByHandle = new Map<string, Set<HTMLElement>>();
+const seenBatchPostKeys = new Map<string, string>();
 
 let prefs: UserPreferences | null = null;
+let filterConfig: PreRenderFilterConfig | null = null;
 let enabled = false;
-let revision = 0;
-type TimelineCard = { post: PostCandidate; key: string; settled?: boolean; awaitingAuthors?: string[] };
-let cards = new WeakMap<HTMLElement, TimelineCard>();
-const pending = new Map<HTMLElement, TimelineCard>();
-let flushTimer: number | null = null;
-let evaluating = false;
+let prefsRevision = 1;
+let geoRevision = 1;
+let lookupGeneration = 1;
+let filterRuleKey = '';
+let l1SentToPage = false;
+
+let networkBlockedCount = 0;
+let domHiddenCount = 0;
+let strictStatus: StrictBufferStatus = { readyCount: 0, pendingCount: 0, pausedCursor: false };
+let showedReloadHintForNetworkFilter = false;
+let fallbackActive = false;
+
+interface CardState {
+  post: PostCandidate;
+  sig: string;
+  prefsRev: number;
+  geoRev: number;
+  settledContent: boolean;
+  authors: string[];
+}
+
+interface Decision {
+  id: string;
+  keep: boolean;
+  reasons: string[];
+  collapseReason?: string | null;
+  category?: string | null;
+}
+
+let cardStates = new WeakMap<HTMLElement, CardState>();
+const contentPending = new Map<HTMLElement, CardState>();
+let contentFlushTimer: number | null = null;
+let evaluatingContent = false;
 let scanScheduled = false;
 let frozenIds: string[] | null = null;
 let frozenScrollY = 0;
 let onFeed = false;
-let feedRoute = "";
+let feedRoute = '';
+
 const dwellIds = new WeakMap<HTMLElement, string>();
 const dwellTimers = new Map<HTMLElement, number>();
 const dwellSeen = new Set<string>();
 let dwellObserver: IntersectionObserver | null = null;
+const viewportVisible = new WeakSet<HTMLElement>();
+const viewportPendingAuthors = new WeakMap<HTMLElement, Array<{ handle: string; accountId?: string }>>();
+let viewportObserver: IntersectionObserver | null = null;
+let activeObserver: MutationObserver | null = null;
+let observedRoot: Node | null = null;
 
 function hashText(text: string): string {
   let h = 2166136261;
@@ -67,7 +113,7 @@ function hashText(text: string): string {
   return (h >>> 0).toString(36);
 }
 
-function identityOf(article: HTMLElement) {
+function identityOf(article: HTMLElement): { id: string; handle: string } | null {
   const header = Array.from(article.querySelectorAll('[data-testid="User-Name"]')).find((candidate) => {
     const wrapper = candidate.closest('[role="link"]');
     return !wrapper || !article.contains(wrapper);
@@ -76,7 +122,8 @@ function identityOf(article: HTMLElement) {
   const profileHandle = profile?.pathname.match(/^\/([a-z0-9_]{1,15})$/i)?.[1];
   const timestamp = article.querySelector('time');
   const quote = timestamp?.closest('[role="link"]');
-  const link = header?.querySelector<HTMLAnchorElement>('a[href*="/status/"]') ??
+  const link =
+    header?.querySelector<HTMLAnchorElement>('a[href*="/status/"]') ??
     (!quote || !article.contains(quote) ? timestamp?.closest<HTMLAnchorElement>('a[href*="/status/"]') : null);
   const id = link?.pathname.match(/\/status\/(\d+)(?:\/|$)/)?.[1];
   const pathHandle = link?.pathname.match(/^\/([a-z0-9_]{1,15})\/status\//i)?.[1];
@@ -116,10 +163,12 @@ function activeSource(): FeedSource {
 }
 
 function hasAiLabel(article: HTMLElement): boolean {
-  return Array.from(article.querySelectorAll<HTMLElement>('[aria-label], span')).some((element) =>
-    !element.closest('[data-testid="tweetText"]') &&
-    /^made with ai$/i.test((element.getAttribute('aria-label') ||
-      (element.childElementCount === 0 ? element.textContent : '') || '').trim())
+  return Array.from(article.querySelectorAll<HTMLElement>('[aria-label], span')).some(
+    (element) =>
+      !element.closest('[data-testid="tweetText"]') &&
+      /^made with ai$/i.test(
+        (element.getAttribute('aria-label') || (element.childElementCount === 0 ? element.textContent : '') || '').trim(),
+      ),
   );
 }
 
@@ -130,12 +179,25 @@ function quoteAuthorOf(article: HTMLElement) {
   return match ? { handle: match[1]!.toLowerCase(), id: match[2]! } : null;
 }
 
-function repostAuthorOf(article: HTMLElement) {
-  return article.querySelector<HTMLAnchorElement>('[data-testid="socialContext"] a[href^="/"]')
-    ?.pathname.match(/^\/([a-z0-9_]{1,15})$/i)?.[1]?.toLowerCase() ?? null;
+function repostAuthorOf(article: HTMLElement): string | null {
+  return (
+    article
+      .querySelector<HTMLAnchorElement>('[data-testid="socialContext"] a[href^="/"]')
+      ?.pathname.match(/^\/([a-z0-9_]{1,15})$/i)?.[1]
+      ?.toLowerCase() ?? null
+  );
 }
 
-function parseArticle(article: HTMLElement, source: FeedSource, id: string, handle: string, promoted: boolean, aiLabel: boolean, quote: ReturnType<typeof quoteAuthorOf>): PostCandidate {
+function parseArticle(
+  article: HTMLElement,
+  source: FeedSource,
+  id: string,
+  handle: string,
+  promoted: boolean,
+  aiLabel: boolean,
+  quote: ReturnType<typeof quoteAuthorOf>,
+  repostHandle: string | null,
+): PostCandidate {
   const text = article.querySelector<HTMLElement>('[data-testid="tweetText"]')?.textContent?.trim() || '';
   const nameEl = article.querySelector<HTMLElement>('[data-testid="User-Name"]');
   const headerText = nameEl?.textContent || '';
@@ -144,8 +206,9 @@ function parseArticle(article: HTMLElement, source: FeedSource, id: string, hand
   const timeEl = article.querySelector<HTMLTimeElement>('time[datetime]');
   const createdAt = timeEl ? Date.parse(timeEl.getAttribute('datetime') || '') || Date.now() : Date.now();
 
-  const media: PostMedia[] = Array.from(article.querySelectorAll<HTMLImageElement>('img[src*="pbs.twimg.com/media/"]'))
-    .map((image) => ({ id: image.src, type: 'photo' as const, url: image.currentSrc || image.src }));
+  const media: PostMedia[] = Array.from(article.querySelectorAll<HTMLImageElement>('img[src*="pbs.twimg.com/media/"]')).map(
+    (image) => ({ id: image.src, type: 'photo' as const, url: image.currentSrc || image.src }),
+  );
   const formats: PostFormat[] = [];
   if (article.querySelector('video, [data-testid="videoPlayer"]')) formats.push('video');
   else if (article.querySelector('[data-testid="gif"]')) formats.push('gif');
@@ -164,7 +227,7 @@ function parseArticle(article: HTMLElement, source: FeedSource, id: string, hand
     : 'post';
   const now = Date.now();
 
-  const post: PostCandidate = {
+  return {
     id,
     canonicalId: id,
     authorId: `handle:${handle}`,
@@ -185,7 +248,7 @@ function parseArticle(article: HTMLElement, source: FeedSource, id: string, hand
     isThread: false,
     inReplyToId: null,
     inReplyToHandle: null,
-    repostedByHandle: kind === 'repost' ? repostAuthorOf(article) : null,
+    repostedByHandle: kind === 'repost' ? repostHandle : null,
     repostedByName: null,
     text,
     isLongForm: text.length > 600,
@@ -194,10 +257,18 @@ function parseArticle(article: HTMLElement, source: FeedSource, id: string, hand
     media,
     poll: null,
     card: null,
-    quotedPost: quote ? {
-      id: quote.id, authorId: 'handle:' + quote.handle, authorHandle: quote.handle, authorName: quote.handle,
-      isVerified: false, createdAt: 0, text: '', media: [],
-    } : null,
+    quotedPost: quote
+      ? {
+          id: quote.id,
+          authorId: 'handle:' + quote.handle,
+          authorHandle: quote.handle,
+          authorName: quote.handle,
+          isVerified: false,
+          createdAt: 0,
+          text: '',
+          media: [],
+        }
+      : null,
     urls: [],
     hashtags: Array.from(text.matchAll(/#([\p{L}\p{N}_]+)/gu)).map((m) => m[1]!),
     mentions: Array.from(text.matchAll(/@([a-zA-Z0-9_]{1,15})/g)).map((m) => m[1]!),
@@ -217,22 +288,39 @@ function parseArticle(article: HTMLElement, source: FeedSource, id: string, hand
     textHash: hashText(text),
     isPromoted: promoted,
   };
-  return post;
 }
 
-function restoreArticle(article: HTMLElement) {
+function indexArticleAuthors(article: HTMLElement, newAuthors: string[], oldAuthors?: string[]): void {
+  if (oldAuthors) {
+    for (const h of oldAuthors) {
+      const set = articlesByHandle.get(h);
+      if (set) {
+        set.delete(article);
+        if (set.size === 0) articlesByHandle.delete(h);
+      }
+    }
+  }
+  for (const h of newAuthors) {
+    if (!h) continue;
+    let set = articlesByHandle.get(h);
+    if (!set) {
+      set = new Set();
+      articlesByHandle.set(h, set);
+    }
+    set.add(article);
+  }
+}
+
+function restoreArticle(article: HTMLElement): void {
   article.removeAttribute(HIDDEN_ATTR);
   article.removeAttribute(LOCATION_HIDDEN);
-  article.removeAttribute(LOCATION_PENDING);
-  article.removeAttribute(PENDING_COLLAPSE);
   article.removeAttribute('data-xa-reason');
   article.removeAttribute('data-xa-user-revealed');
   const reveal = article.previousElementSibling;
   if (reveal?.matches('.xa-reveal')) reveal.remove();
 }
 
-function applyDecision(article: HTMLElement, verdict: Decision) {
-  article.removeAttribute(LOCATION_PENDING);
+function applyDecision(article: HTMLElement, verdict: Decision): void {
   const reason = verdict.collapseReason || verdict.reasons.join(' · ');
   if (verdict.keep && !verdict.collapseReason) {
     restoreArticle(article);
@@ -242,6 +330,7 @@ function applyDecision(article: HTMLElement, verdict: Decision) {
   if (!verdict.collapseReason && previous?.matches('.xa-reveal')) previous.remove();
   if (!verdict.collapseReason) article.removeAttribute('data-xa-user-revealed');
   if (verdict.collapseReason && article.hasAttribute('data-xa-user-revealed')) return;
+
   article.setAttribute(HIDDEN_ATTR, '1');
   article.toggleAttribute(LOCATION_HIDDEN, verdict.category === 'country');
   article.setAttribute('data-xa-reason', reason || 'Hidden by X Algorithm');
@@ -253,272 +342,438 @@ function applyDecision(article: HTMLElement, verdict: Decision) {
     reveal.addEventListener('click', () => {
       restoreArticle(article);
       article.setAttribute('data-xa-user-revealed', '1');
-      applyHiddenCount();
+      updateStatusControls();
     });
     article.before(reveal);
   }
 }
 
-function stopDwellTimer(article: HTMLElement) {
+function stopDwellTimer(article: HTMLElement): void {
   window.clearTimeout(dwellTimers.get(article));
   dwellTimers.delete(article);
 }
 
-function observeDwell(article: HTMLElement, id: string) {
-  if (!prefs?.learning.enabled || !prefs.learning.observeDwellTime ||
-      dwellSeen.has(id) || typeof IntersectionObserver === 'undefined' || dwellIds.get(article) === id) return;
+function observeDwell(article: HTMLElement, id: string): void {
+  if (
+    !prefs?.learning.enabled ||
+    !prefs.learning.observeDwellTime ||
+    dwellSeen.has(id) ||
+    typeof IntersectionObserver === 'undefined' ||
+    dwellIds.get(article) === id
+  ) {
+    return;
+  }
   stopDwellTimer(article);
-  dwellObserver ??= new IntersectionObserver((entries) => {
-    for (const entry of entries) {
-      const card = entry.target as HTMLElement;
-      stopDwellTimer(card);
-      const post = cards.get(card)?.post;
-      if (!post || dwellSeen.has(post.id) || !entry.isIntersecting || entry.intersectionRatio < 0.4) continue;
-      const timer = window.setTimeout(() => {
-        dwellTimers.delete(card);
-        if (document.hidden || !card.isConnected || cards.get(card)?.post.id !== post.id ||
-            !card.hasAttribute(GEO_CLEAR) || card.hasAttribute(HIDDEN_ATTR) ||
-            card.hasAttribute(FROZEN_ATTR) || (prefs?.filters.hideAdsPromotions && card.hasAttribute('data-xa-native-ad')) ||
-            !prefs?.learning.enabled || !prefs.learning.observeDwellTime) return;
-        dwellSeen.add(post.id);
-        if (dwellSeen.size > 1000) dwellSeen.delete(dwellSeen.values().next().value!);
-        void sendBg('xalg:observe_interaction', { kind: 'dwell', post: { id: post.id }, dwellMs: 4000 });
-      }, 4000);
-      dwellTimers.set(card, timer);
-    }
-  }, { threshold: 0.4 });
+  dwellObserver ??= new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const card = entry.target as HTMLElement;
+        stopDwellTimer(card);
+        const post = cardStates.get(card)?.post;
+        if (!post || dwellSeen.has(post.id) || !entry.isIntersecting || entry.intersectionRatio < 0.4) continue;
+        const timer = window.setTimeout(() => {
+          dwellTimers.delete(card);
+          if (
+            document.hidden ||
+            !card.isConnected ||
+            cardStates.get(card)?.post.id !== post.id ||
+            card.hasAttribute(HIDDEN_ATTR) ||
+            card.hasAttribute(FROZEN_ATTR) ||
+            (prefs?.filters.hideAdsPromotions && card.hasAttribute('data-xa-native-ad')) ||
+            !prefs?.learning.enabled ||
+            !prefs.learning.observeDwellTime
+          ) {
+            return;
+          }
+          dwellSeen.add(post.id);
+          if (dwellSeen.size > 1000) dwellSeen.delete(dwellSeen.values().next().value!);
+          void sendBg('xalg:observe_interaction', { kind: 'dwell', post: { id: post.id }, dwellMs: 4000 });
+        }, 4000);
+        dwellTimers.set(card, timer);
+      }
+    },
+    { threshold: 0.4 },
+  );
   dwellIds.set(article, id);
   dwellObserver.unobserve(article);
   dwellObserver.observe(article);
 }
 
-function applyHiddenCount() {
-  const gateActive = enabled && document.documentElement.hasAttribute(GEO_GATE);
-  const articles = visibleTimelineArticles();
-  let seenClearedBelow = false;
-  for (let i = articles.length - 1; i >= 0; i--) {
-    const article = articles[i]!;
-    const isClearedVisible = article.hasAttribute(GEO_CLEAR) &&
-      !article.hasAttribute(HIDDEN_ATTR) &&
-      !article.hasAttribute(FROZEN_ATTR) &&
-      !article.hasAttribute('data-xa-native-ad');
-    const isPending = gateActive &&
-      article.hasAttribute(LOCATION_PENDING) &&
-      !article.hasAttribute(GEO_CLEAR) &&
-      !article.hasAttribute(HIDDEN_ATTR);
-    article.toggleAttribute(PENDING_COLLAPSE, isPending && seenClearedBelow);
-    if (isClearedVisible) seenClearedBelow = true;
+function observeViewportPriority(article: HTMLElement, authors: Array<{ handle: string; id?: string }>): void {
+  viewportPendingAuthors.set(
+    article,
+    authors.map((a) => ({ handle: a.handle, accountId: a.id })),
+  );
+  if (typeof IntersectionObserver !== 'function') {
+    viewportVisible.add(article);
+    return;
   }
-  document.documentElement.toggleAttribute('data-xa-feed-ready', gateActive && seenClearedBelow);
+  viewportObserver ??= new IntersectionObserver(
+    (entries) => {
+      const promote: Array<{ handle: string; accountId?: string; priority: 'viewport' }> = [];
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const card = entry.target as HTMLElement;
+        viewportVisible.add(card);
+        viewportObserver?.unobserve(card);
+        const pending = viewportPendingAuthors.get(card);
+        if (pending && filterConfig && enabled) {
+          const now = Date.now();
+          for (const author of pending) {
+            if (l1Cache.classify(author.accountId, author.handle, filterConfig.country, now).needsLookup) {
+              promote.push({ handle: author.handle, accountId: author.accountId, priority: 'viewport' });
+            }
+          }
+          viewportPendingAuthors.delete(card);
+        }
+      }
+      if (promote.length) enqueueUnknownAuthors(promote);
+    },
+    { rootMargin: '500px 0px' },
+  );
+  viewportObserver.unobserve(article);
+  viewportObserver.observe(article);
+}
+
+function updateStatusControls(): void {
+  domHiddenCount = document.querySelectorAll(ARTICLE + '[' + HIDDEN_ATTR + ']').length;
+  const totalHidden = networkBlockedCount + domHiddenCount;
   const toggle = document.getElementById(TOGGLE_ID);
-  if (!toggle) return;
-  const hiddenCount = document.querySelectorAll(ARTICLE + '[' + HIDDEN_ATTR + ']').length;
-  const accessibleLabel = enabled
-    ? 'X Algorithm is on. ' + hiddenCount + ' posts hidden from your feed. Click to turn off.'
-    : 'X Algorithm is off. Click to turn on feed filtering.';
-  if (toggle.getAttribute('aria-label') !== accessibleLabel) toggle.setAttribute('aria-label', accessibleLabel);
-  const label = toggle.querySelector<HTMLElement>('.xa-filter-label');
-  const text = enabled ? (hiddenCount ? 'On · ' + hiddenCount + ' hidden' : 'On') : 'Off';
-  if (label && label.textContent !== text) label.textContent = text;
-}
-
-interface Decision {
-  id: string;
-  keep: boolean;
-  reasons: string[];
-  collapseReason?: string | null;
-  geoLookups?: string[];
-  category?: string | null;
-}
-
-function scheduleFlush(delay = 120) {
-  if (!evaluating && pending.size && flushTimer == null) {
-    flushTimer = window.setTimeout(() => void flushPending(), delay);
+  if (toggle) {
+    const accessibleLabel = enabled
+      ? 'X Algorithm is on. ' + totalHidden + ' posts hidden from your feed. Click to turn off.'
+      : 'X Algorithm is off. Click to turn on feed filtering.';
+    if (toggle.getAttribute('aria-label') !== accessibleLabel) toggle.setAttribute('aria-label', accessibleLabel);
+    const label = toggle.querySelector<HTMLElement>('.xa-filter-label');
+    const text = enabled ? (totalHidden ? 'On · ' + totalHidden + ' hidden' : 'On') : 'Off';
+    if (label && label.textContent !== text) label.textContent = text;
+    toggle.classList.toggle('is-on', enabled);
   }
-}
 
-async function flushPending() {
-  flushTimer = null;
-  if (!enabled || !onFeed || evaluating || !pending.size) return;
-  const currentRevision = revision;
-  for (const article of pending.keys()) {
-    if (!article.isConnected) pending.delete(article);
-  }
-  if (!pending.size) return;
-  const batch = Array.from(pending).slice(0, MAX_BATCH);
-  for (const [article] of batch) pending.delete(article);
-  const posts = Array.from(new Map(batch.map(([, { post }]) => [post.id, post])).values());
-  const applies = (article: HTMLElement, entry: TimelineCard) => {
-    if (currentRevision !== revision || !enabled || !onFeed || !article.isConnected || cards.get(article) !== entry) return false;
-    const identity = identityOf(article);
-    return identity?.id === entry.post.id && identity.handle === entry.post.authorHandle;
-  };
-  evaluating = true;
-  let failed = false;
-  try {
-    const res = await sendBg<{ ok: boolean; decisions?: Decision[]; geoRetryAt?: number }>(
-      'xalg:evaluate_posts', {
-        posts, checkedHandles: [...new Set(batch.flatMap(([, { post, awaitingAuthors }]) =>
-          [post.authorHandle, ...relatedLocationAuthors(post).map(({ handle }) => handle), ...(awaitingAuthors ?? [])]
-        ))].filter((handle) => !needsGeoLookup(handle)),
-      }
-    );
-    if (currentRevision !== revision) return;
-    if (!res.ok) {
-      failed = true;
-      for (const [article, entry] of batch) {
-        if (applies(article, entry)) pending.set(article, entry);
-      }
-      return;
-    }
-    const decisions = new Map(res.decisions?.map((decision) => [decision.id, decision]));
-    const visibleLookups = new Set<string>();
-    const offscreenLookups = new Set<string>();
-    const awaitingGeo = new Set<string>();
-    const viewBottom = (window.innerHeight || 900) + 600;
-    for (const [article, entry] of batch) {
-      const verdict = decisions.get(entry.post.id);
-      if (!verdict || !applies(article, entry)) continue;
-      if (verdict.geoLookups?.length) {
-        entry.awaitingAuthors = verdict.geoLookups;
-        const rect = article.getBoundingClientRect();
-        const inOrNearViewport = (rect.width === 0 && rect.height === 0) ||
-          (rect.bottom >= -400 && rect.top <= viewBottom);
-        const target = inOrNearViewport ? visibleLookups : offscreenLookups;
-        for (const handle of verdict.geoLookups) {
-          if (needsGeoLookup(handle)) target.add(handle);
-        }
-        awaitingGeo.add(entry.post.id);
-        article.setAttribute(LOCATION_PENDING, "");
-        article.removeAttribute(GEO_CLEAR);
-        if (verdict.geoLookups.every((handle) => !needsGeoLookup(handle))) {
-          pending.set(article, entry);
-        }
-        continue;
-      }
-      entry.awaitingAuthors = undefined;
-      entry.settled = true;
-      applyDecision(article, verdict);
-      article.setAttribute(GEO_CLEAR, '');
-      if (verdict.keep && !verdict.collapseReason) observeDwell(article, entry.post.id);
-    }
-    applyHiddenCount();
-    if (visibleLookups.size) enqueueGeoLookups(visibleLookups, res.geoRetryAt, true);
-    if (offscreenLookups.size) enqueueGeoLookups(offscreenLookups, res.geoRetryAt, false);
-    checkAiContent(batch, posts.filter((post) => {
-      const decision = decisions.get(post.id);
-      return decision?.keep && !decision.collapseReason && !awaitingGeo.has(post.id);
-    }), applies);
-  } finally {
-    evaluating = false;
-    scheduleFlush(failed ? 1500 : 0);
-  }
-}
+  let pill = document.getElementById(STATUS_PILL_ID) as HTMLButtonElement | null;
+  let pillText = '';
+  let onPillClick: (() => void) | null = null;
 
-function checkAiContent(batch: [HTMLElement, TimelineCard][], candidates: PostCandidate[], applies: (article: HTMLElement, entry: TimelineCard) => boolean) {
-  if (!prefs?.filters.hideAiGeneratedContent || !candidates.length) return;
-  for (const detector of ['text', 'image']) {
-    void sendBg<{ matches?: Array<{ id: string; reason: string }> }>(
-      'xalg:evaluate_ai_content', { posts: candidates, detector }
-    ).then((result) => {
-      const matches = new Map(result.matches?.map((match) => [match.id, match.reason]));
-      for (const [article, entry] of batch) {
-        const reason = matches.get(entry.post.id);
-        if (reason && applies(article, entry)) {
-          applyDecision(article, { id: entry.post.id, keep: false, reasons: [reason] });
-        }
-      }
-      applyHiddenCount();
-    });
-  }
-}
-
-function queueVisiblePosts(articles: Iterable<HTMLElement>) {
-  if (!enabled || !onFeed) return;
-  const source = activeSource();
-  const readyBatch: [HTMLElement, TimelineCard][] = [];
-  for (const article of articles) {
-    if (!article.isConnected || !article.closest(COLUMN)) continue;
-    const identity = identityOf(article);
-    if (!identity) continue;
-    const { id, handle } = identity;
-    const promoted = article.hasAttribute('data-xa-native-ad');
-    const aiLabel = Boolean(prefs?.filters.hideAiGeneratedContent && hasAiLabel(article));
-    const quote = quoteAuthorOf(article);
-    const key = JSON.stringify([id, handle, quote?.id, quote?.handle, repostAuthorOf(article), source, article.querySelector('[data-testid="tweetText"]')?.textContent,
-      Array.from(article.querySelectorAll('img[src*="pbs.twimg.com/media/"]'), (image) => image.getAttribute('src')),
-      Boolean(article.querySelector('video, [data-testid="videoPlayer"]')), aiLabel, promoted]);
-    const previous = cards.get(article);
-    const blocked = preparedBlocks.get(id);
-    const candidate = previous?.key === key ? previous : {
-      post: parseArticle(article, source, id, handle, promoted, aiLabel, quote), key,
-      awaitingAuthors: previous?.post.id === id ? previous.awaitingAuthors : undefined,
+  if (!enabled && showedReloadHintForNetworkFilter && networkBlockedCount > 0) {
+    pillText = `Reload feed to restore ${networkBlockedCount} pre-filtered`;
+    onPillClick = () => {
+      showedReloadHintForNetworkFilter = false;
+      networkBlockedCount = 0;
+      window.location.reload();
     };
-    if (blocked && blocked.validUntil > Date.now() && feedCountryIdentity(candidate.post) === blocked.identity) {
-      if (candidate !== previous || pending.has(article) || article.getAttribute('data-xa-reason') !== blocked.reason) {
-        const entry = { ...candidate, awaitingAuthors: undefined };
-        cards.set(article, entry);
-        pending.delete(article);
-        applyDecision(article, { id, keep: false, reasons: [blocked.reason], category: 'country' });
-        article.setAttribute(GEO_CLEAR, '');
-      }
-      continue;
+  } else if (enabled && prefs?.country.filteringMode === 'strict') {
+    if (strictStatus.readyCount > 0) {
+      pillText = `${strictStatus.readyCount} verified ready · Refresh`;
+      onPillClick = () => window.location.reload();
+    } else if (strictStatus.pausedCursor || strictStatus.pendingCount > 0) {
+      pillText = `Strict: verifying ${strictStatus.pendingCount || 'authors'}…`;
+      onPillClick = () => {
+        if (prefs) {
+          void sendBg('xalg:update_preferences', {
+            ...prefs,
+            country: { ...prefs.country, filteringMode: 'smooth' },
+          });
+        }
+      };
     }
-    const ready = preparedReady.get(id);
-    if ((candidate !== previous || !candidate.settled) && ready && ready.validUntil > Date.now() &&
-        ready.signature === feedContentSignature(candidate.post)) {
-      const entry = { ...candidate, settled: true, awaitingAuthors: undefined };
-      cards.set(article, entry);
-      pending.delete(article);
-      restoreArticle(article);
-      article.setAttribute(GEO_CLEAR, '');
-      observeDwell(article, id);
-      readyBatch.push([article, entry]);
-      continue;
-    }
-    if (previous?.key === key) continue;
-    if (previous?.post.id !== id || previous.post.authorHandle !== handle) {
-      article.removeAttribute(GEO_CLEAR);
-      restoreArticle(article);
-    }
-    cards.set(article, candidate);
-    pending.set(article, candidate);
   }
-  for (let offset = 0; offset < readyBatch.length; offset += MAX_BATCH) {
-    const batch = readyBatch.slice(offset, offset + MAX_BATCH);
-    checkAiContent(batch, batch.map(([, entry]) => entry.post),
-      (article, entry) => enabled && article.isConnected && cards.get(article) === entry && identityOf(article)?.id === entry.post.id);
+
+  if (!pillText) {
+    if (pill) pill.remove();
+    return;
   }
-  scheduleFlush(0);
+
+  if (!pill && toggle) {
+    pill = document.createElement('button');
+    pill.id = STATUS_PILL_ID;
+    pill.type = 'button';
+    pill.className = 'xa-status-pill';
+    toggle.insertAdjacentElement('afterend', pill);
+  }
+  if (pill) {
+    if (pill.textContent !== pillText) pill.textContent = pillText;
+    pill.onclick = onPillClick;
+  }
 }
 
-function unhideAll() {
-  document.querySelectorAll<HTMLElement>(ARTICLE + '[' + HIDDEN_ATTR + '], ' + ARTICLE + '[data-xa-user-revealed]').forEach(restoreArticle);
-  document.querySelectorAll(ARTICLE + '[' + GEO_CLEAR + '], ' + ARTICLE + '[' + LOCATION_PENDING + '], ' + ARTICLE + '[' + PENDING_COLLAPSE + ']')
-    .forEach((article) => {
-      article.removeAttribute(GEO_CLEAR);
-      article.removeAttribute(LOCATION_PENDING);
-      article.removeAttribute(PENDING_COLLAPSE);
-    });
-  applyHiddenCount();
-}
-
-function refreshCards() {
-  revision += 1;
-  cards = new WeakMap();
-  pending.clear();
-  unhideAll();
-  dirtyCards.clear();
-  queueVisiblePosts(visibleTimelineArticles());
-}
-
-function visibleTimelineArticles(): HTMLElement[] {
-  return Array.from(
-    document.querySelectorAll<HTMLElement>(COLUMN + ' ' + ARTICLE)
+function needsBackgroundContentCheck(p: UserPreferences | null): boolean {
+  if (!p || !p.filterEnabled) return false;
+  const f = p.filters;
+  return Boolean(
+    f.blockedLanguages.length > 0 ||
+      f.allowedLanguages.length > 0 ||
+      p.strictExcludedTopics.length > 0 ||
+      f.blockedCustomCategoryIds.length > 0 ||
+      Object.values(p.topicPreferences).some((v) => v === 0) ||
+      p.customInterests.some((c) => c.strictExclude && c.preference === 0) ||
+      !f.includeReposts ||
+      !f.includeQuotes ||
+      !f.includeReplies ||
+      !f.includeImages ||
+      !f.includeVideos ||
+      !f.includeGifs ||
+      !f.includePolls ||
+      !f.includeTextOnly ||
+      !f.includeLongForm ||
+      f.verifiedFilter !== 'all' ||
+      f.relationshipFilter !== 'all' ||
+      f.hideSpoilers ||
+      f.hideGiveaways ||
+      f.hideRepetitiveMemes ||
+      f.hideSuspectedAiSpam ||
+      f.hideAiGeneratedContent ||
+      (p.ragebait.enabled && (p.ragebait.globalSensitivity > 0 || Object.values(p.ragebait.categories).some((c) => c.action === 'hide' || c.action === 'collapse'))),
   );
 }
 
-function applyFreeze(articles: Iterable<HTMLElement> = visibleTimelineArticles()) {
+function scheduleContentFlush(delay = 80): void {
+  if (!evaluatingContent && contentPending.size && contentFlushTimer == null) {
+    contentFlushTimer = window.setTimeout(() => void flushContentPending(), delay);
+  }
+}
+
+async function flushContentPending(): Promise<void> {
+  contentFlushTimer = null;
+  if (!enabled || !onFeed || evaluatingContent || !contentPending.size) return;
+  const currentPrefsRev = prefsRevision;
+  for (const article of contentPending.keys()) {
+    if (!article.isConnected) contentPending.delete(article);
+  }
+  if (!contentPending.size) return;
+  const batch = Array.from(contentPending).slice(0, MAX_CONTENT_BATCH);
+  for (const [article] of batch) contentPending.delete(article);
+  const posts = Array.from(new Map(batch.map(([, state]) => [state.post.id, state.post])).values());
+
+  const applies = (article: HTMLElement, state: CardState) =>
+    currentPrefsRev === prefsRevision &&
+    enabled &&
+    onFeed &&
+    article.isConnected &&
+    cardStates.get(article) === state &&
+    identityOf(article)?.id === state.post.id;
+
+  evaluatingContent = true;
+  try {
+    const res = await sendBg<{ ok: boolean; decisions?: Decision[] }>('xalg:evaluate_content_batch', {
+      posts,
+      includeCountryFallback: fallbackActive,
+    });
+    if (currentPrefsRev !== prefsRevision || !res.ok) return;
+
+    const decisions = new Map(res.decisions?.map((d) => [d.id, d]));
+    const aiCandidates: PostCandidate[] = [];
+    for (const [article, state] of batch) {
+      const verdict = decisions.get(state.post.id);
+      if (!verdict || !applies(article, state)) continue;
+      state.settledContent = true;
+      if (!verdict.keep || verdict.collapseReason) {
+        applyDecision(article, verdict);
+      } else {
+        aiCandidates.push(state.post);
+      }
+    }
+    updateStatusControls();
+    if (prefs?.filters.hideAiGeneratedContent && aiCandidates.length) {
+      checkAiContent(batch, aiCandidates, applies);
+    }
+  } finally {
+    evaluatingContent = false;
+    scheduleContentFlush(0);
+  }
+}
+
+function checkAiContent(
+  batch: [HTMLElement, CardState][],
+  candidates: PostCandidate[],
+  applies: (article: HTMLElement, state: CardState) => boolean,
+): void {
+  if (!prefs?.filters.hideAiGeneratedContent || !candidates.length) return;
+  for (const detector of ['text', 'image'] as const) {
+    void sendBg<{ matches?: Array<{ id: string; reason: string }> }>('xalg:evaluate_ai_content', {
+      posts: candidates,
+      detector,
+    }).then((result) => {
+      const matches = new Map(result.matches?.map((match) => [match.id, match.reason]));
+      for (const [article, state] of batch) {
+        const reason = matches.get(state.post.id);
+        if (reason && applies(article, state)) {
+          applyDecision(article, { id: state.post.id, keep: false, reasons: [reason], category: 'spam_safety' });
+        }
+      }
+      updateStatusControls();
+    });
+  }
+}
+
+function enqueueUnknownAuthors(
+  authorsByPriority: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }>,
+): void {
+  if (!authorsByPriority.length || !enabled || !prefs?.country.lookupPlatformMetadata) return;
+  const now = Date.now();
+  const deduped = new Map<string, { handle: string; accountId?: string; priority: 'viewport' | 'batch' }>();
+  for (const item of authorsByPriority) {
+    const h = item.handle.toLowerCase();
+    if (!h || h === 'unknown') continue;
+    const prev = deduped.get(h);
+    if (!prev || item.priority === 'viewport') {
+      deduped.set(h, { handle: h, accountId: item.accountId, priority: item.priority });
+    }
+    l1Cache.markPending(h, now);
+  }
+  if (!deduped.size) return;
+  void sendBg('xalg:enqueue_geo_lookups', {
+    items: Array.from(deduped.values()),
+    generation: lookupGeneration,
+  });
+}
+
+function evaluateSingleArticle(
+  article: HTMLElement,
+  source: FeedSource,
+  now: number,
+  pendingWrites?: Array<() => void>,
+  precomputedAd?: boolean,
+): Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }> {
+  const queueWrite = (fn: () => void) => {
+    if (pendingWrites) pendingWrites.push(fn);
+    else fn();
+  };
+  if (!article.isConnected || !article.closest(COLUMN)) return [];
+  const identity = identityOf(article);
+  if (!identity) return [];
+
+  const { id, handle } = identity;
+  const promoted = precomputedAd ?? article.hasAttribute('data-xa-native-ad');
+  const aiLabel = Boolean(prefs?.filters.hideAiGeneratedContent && hasAiLabel(article));
+  const quote = quoteAuthorOf(article);
+  const repostHandle = repostAuthorOf(article);
+  const textSample = article.querySelector('[data-testid="tweetText"]')?.textContent || '';
+  const sig = `${id}|${handle}|${quote?.id ?? ''}|${quote?.handle ?? ''}|${repostHandle ?? ''}|${source}|${hashText(textSample)}|${aiLabel ? 1 : 0}|${promoted ? 1 : 0}`;
+
+  const prev = cardStates.get(article);
+  if (
+    prev &&
+    prev.sig === sig &&
+    prev.prefsRev === prefsRevision &&
+    prev.geoRev === geoRevision &&
+    prev.settledContent
+  ) {
+    if (diagnostics.enabled) diagnostics.duplicateEvaluationsAvoided++;
+    return [];
+  }
+
+  // Recycled DOM element detection
+  if (prev && (prev.post.id !== id || prev.post.authorHandle !== handle || prev.post.quotedPost?.id !== quote?.id)) {
+    queueWrite(() => restoreArticle(article));
+    indexArticleAuthors(article, [], prev.authors);
+  }
+
+  const post =
+    prev?.sig === sig
+      ? prev.post
+      : parseArticle(article, source, id, handle, promoted, aiLabel, quote, repostHandle);
+  const related = relatedLocationAuthors(post);
+  const authors = [
+    { id: post.authorId, handle: post.authorHandle },
+    ...related,
+  ];
+  const authorHandles = authors.map((a) => a.handle);
+  indexArticleAuthors(article, authorHandles, prev?.authors);
+
+  const shouldRunContent = needsBackgroundContentCheck(prefs);
+  const state: CardState = {
+    post,
+    sig,
+    prefsRev: prefsRevision,
+    geoRev: geoRevision,
+    settledContent: !shouldRunContent,
+    authors: authorHandles,
+  };
+  cardStates.set(article, state);
+
+  // Critical path: synchronous L1 + hard-filter evaluation (reads precede deferred DOM writes)
+  const unknownToQueue: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }> = [];
+  if (filterConfig && enabled) {
+    const hardRes = evaluatePostPreRender(
+      { id: post.id, isPromoted: post.isPromoted, authors },
+      filterConfig,
+      l1Cache,
+      now,
+    );
+
+    if (hardRes.unknownAuthors.length) {
+      const inView = viewportVisible.has(article);
+      for (const u of hardRes.unknownAuthors) {
+        unknownToQueue.push({ handle: u.handle, accountId: u.id, priority: inView ? 'viewport' : 'batch' });
+      }
+      if (!inView) {
+        const missing = hardRes.unknownAuthors;
+        queueWrite(() => observeViewportPriority(article, missing));
+      }
+    }
+
+    if (hardRes.verdict === 'block_ad' || hardRes.verdict === 'block_account' || hardRes.verdict === 'block_country') {
+      state.settledContent = true;
+      contentPending.delete(article);
+      const decision: Decision = {
+        id: post.id,
+        keep: false,
+        reasons: [hardRes.reason || 'Blocked'],
+        category: hardRes.verdict === 'block_country' ? 'country' : hardRes.verdict === 'block_account' ? 'account' : 'spam_safety',
+      };
+      queueWrite(() => applyDecision(article, decision));
+      return unknownToQueue;
+    }
+
+    if (hardRes.verdict === 'withhold_strict') {
+      state.settledContent = true;
+      contentPending.delete(article);
+      const decision: Decision = {
+        id: post.id,
+        keep: false,
+        reasons: [hardRes.reason || 'Awaiting country verification'],
+        category: 'country',
+      };
+      queueWrite(() => applyDecision(article, decision));
+      return unknownToQueue;
+    }
+
+    // Passed hard filters: clear any prior country/ad hide
+    if (article.hasAttribute(LOCATION_HIDDEN) || article.hasAttribute(HIDDEN_ATTR)) {
+      queueWrite(() => restoreArticle(article));
+    }
+  }
+
+  queueWrite(() => observeDwell(article, id));
+  if (shouldRunContent && !state.settledContent) {
+    contentPending.set(article, state);
+  }
+  return unknownToQueue;
+}
+
+function visibleTimelineArticles(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>(COLUMN + ' ' + ARTICLE));
+}
+
+function unhideAll(): void {
+  document
+    .querySelectorAll<HTMLElement>(ARTICLE + '[' + HIDDEN_ATTR + '], ' + ARTICLE + '[data-xa-user-revealed]')
+    .forEach(restoreArticle);
+  updateStatusControls();
+}
+
+function refreshCards(): void {
+  prefsRevision++;
+  cardStates = new WeakMap();
+  contentPending.clear();
+  articlesByHandle.clear();
+  unhideAll();
+  dirtyCards.clear();
+  for (const card of visibleTimelineArticles()) dirtyCards.add(card);
+  scheduleScan();
+}
+
+function applyFreeze(articles: Iterable<HTMLElement> = visibleTimelineArticles()): void {
   if (!enabled || !prefs?.freezeTimeline) return;
   if (!frozenIds) {
     const snapshot = visibleTimelineArticles().map(articleIdOf).filter((id): id is string => Boolean(id));
@@ -534,43 +789,44 @@ function applyFreeze(articles: Iterable<HTMLElement> = visibleTimelineArticles()
   }
 }
 
-function clearFrozenArticles() {
+function clearFrozenArticles(): void {
   document.querySelectorAll<HTMLElement>(ARTICLE + '[' + FROZEN_ATTR + ']').forEach((article) => {
     article.removeAttribute(FROZEN_ATTR);
   });
   frozenIds = null;
 }
 
-function restoreFrozenTimeline() {
+function restoreFrozenTimeline(): boolean {
   if (!enabled || !frozenIds) return false;
   const allowed = new Set(frozenIds);
   const articles = visibleTimelineArticles();
-  if (!articles.some((article) => {
-    const id = articleIdOf(article);
-    return id && allowed.has(id);
-  })) return false;
+  if (
+    !articles.some((article) => {
+      const id = articleIdOf(article);
+      return id && allowed.has(id);
+    })
+  ) {
+    return false;
+  }
   for (const article of articles) {
     const id = articleIdOf(article);
     if (!id) continue;
-    if (allowed.has(id)) {
-      article.removeAttribute(FROZEN_ATTR);
-    } else if (!article.hasAttribute(FROZEN_ATTR)) {
-      article.setAttribute(FROZEN_ATTR, '1');
-    }
+    if (allowed.has(id)) article.removeAttribute(FROZEN_ATTR);
+    else if (!article.hasAttribute(FROZEN_ATTR)) article.setAttribute(FROZEN_ATTR, '1');
   }
   window.scrollTo({ top: frozenScrollY, behavior: 'instant' });
   return true;
 }
 
-function syncTheme() {
+function syncTheme(): void {
   const theme = prefs?.themeOverride && prefs.themeOverride !== 'auto' ? prefs.themeOverride : 'dark';
   document.documentElement.setAttribute('data-xa-theme', theme);
 }
 
-function ensureToggle() {
+function ensureToggle(): void {
   if (document.getElementById(TOGGLE_ID)) return;
   const tabList = Array.from(document.querySelectorAll<HTMLElement>('[role="tablist"]')).find(
-    (list) => list.querySelectorAll('[role="tab"]').length >= 2
+    (list) => list.querySelectorAll('[role="tab"]').length >= 2,
   );
   if (!tabList || !/^\/home\/?$/i.test(window.location.pathname)) return;
 
@@ -590,15 +846,15 @@ function ensureToggle() {
     void setEnabled(!enabled);
   });
   tabList.insertAdjacentElement('afterend', toggle);
-  applyHiddenCount();
-
-  toggle.classList.toggle('is-on', enabled);
+  updateStatusControls();
 }
 
-async function setEnabled(next: boolean) {
+async function setEnabled(next: boolean): Promise<void> {
   if (!prefs || enabled === next) return;
   const result = await sendBg<{ ok: boolean }>('xalg:set_filter_enabled', { enabled: next });
-  if (result.ok && prefs.filterEnabled !== next) applyPreferences({ ...prefs, filterEnabled: next });
+  if (result.ok && prefs.filterEnabled !== next) {
+    applyPreferences({ ...prefs, filterEnabled: next });
+  }
 }
 
 function isFeedRoute(): boolean {
@@ -606,105 +862,213 @@ function isFeedRoute(): boolean {
   return /^\/(?:home|search|explore|i\/lists\/\d+)(?:\/|$)/.test(path);
 }
 
-function markNativeAd(card: HTMLElement, postId?: string) {
+function markNativeAd(card: HTMLElement, postId?: string): void {
   card.toggleAttribute('data-xa-native-ad', Boolean(postId && paidPostIds.has(postId)) || isNativeAd(card));
 }
 
-function syncCountryGate() {
-  const country = prefs?.country;
-  const restrictions = country && (hasLocationExclusions(country) || country.unknownPolicy === 'hide');
-  const gate = isFeedRoute() && (!prefs || Boolean(enabled && restrictions));
-  document.documentElement?.toggleAttribute(GEO_GATE, gate);
-  if (!gate || (country && !country.lookupPlatformMetadata)) clearGeoLookupQueue();
-}
-
-function applyPreferences(next: UserPreferences) {
-  const refilter = !prefs || liveFilterSettings(prefs) !== liveFilterSettings(next);
-  const adSettingChanged = !prefs || prefs.filterEnabled !== next.filterEnabled ||
-    prefs.filters.hideAdsPromotions !== next.filters.hideAdsPromotions;
+function applyPreferences(next: UserPreferences): void {
+  const nextFilterRuleKey = liveFilterSettings(next);
+  const refilter = !prefs || nextFilterRuleKey !== filterRuleKey;
+  const adSettingChanged =
+    !prefs || prefs.filterEnabled !== next.filterEnabled || prefs.filters.hideAdsPromotions !== next.filters.hideAdsPromotions;
+  const wasEnabled = enabled;
   const wasFrozen = Boolean(prefs?.freezeTimeline);
-  const rules = JSON.stringify(next.country);
-  if (preparedRules !== rules) {
-    preparedBlocks.clear();
-    preparedRules = rules;
-  }
-  filterRules = liveFilterSettings(next);
-  if (refilter) preparedReady.clear();
+
+  filterRuleKey = nextFilterRuleKey;
   prefs = next;
   enabled = next.filterEnabled;
-  syncCountryGate();
+  prefsRevision++;
+  filterConfig = extractPreRenderConfig(next, prefsRevision);
+  diagnostics.setEnabled(Boolean(next.engine?.diagnosticsEnabled));
+
+  if (wasEnabled && !enabled) {
+    lookupGeneration++;
+    void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration });
+    showedReloadHintForNetworkFilter = networkBlockedCount > 0;
+    strictStatus = { readyCount: 0, pendingCount: 0, pausedCursor: false };
+  } else if (!wasEnabled && enabled) {
+    showedReloadHintForNetworkFilter = false;
+  }
+
+  sendConfigUpdateToPage(filterConfig, Boolean(next.engine?.diagnosticsEnabled));
+
   document.documentElement?.toggleAttribute('data-xa-ads-off', !enabled || !next.filters.hideAdsPromotions);
   if (adSettingChanged && enabled && next.filters.hideAdsPromotions) {
-    document.querySelectorAll<HTMLElement>(ARTICLE + ', ' + AD_WIDGET).forEach((card) => markNativeAd(card, articleIdOf(card) ?? undefined));
+    document
+      .querySelectorAll<HTMLElement>(ARTICLE + ', ' + AD_WIDGET)
+      .forEach((card) => markNativeAd(card, articleIdOf(card) ?? undefined));
   }
-  document.getElementById(TOGGLE_ID)?.classList.toggle('is-on', enabled);
   if (wasFrozen && (!enabled || !next.freezeTimeline)) clearFrozenArticles();
   if (onFeed && next.freezeTimeline) applyFreeze();
   syncTheme();
-  if (refilter) refreshCards();
-  for (const plan of initialCountryPlans.splice(0)) acceptCountryPlan(plan);
+  if (refilter) {
+    if (!enabled) {
+      contentPending.clear();
+      unhideAll();
+    } else {
+      refreshCards();
+    }
+  }
+  updateStatusControls();
 }
 
-function scheduleScan() {
-  syncCountryGate();
+function scheduleScan(): void {
   if (scanScheduled) return;
   scanScheduled = true;
   window.requestAnimationFrame(() => {
     scanScheduled = false;
+    attachTimelineObserver();
+    const t0 = diagnostics.enabled ? performance.now() : 0;
+    const pendingWrites: Array<() => void> = [];
+    const adCardMap = new Map<HTMLElement, boolean>();
+
+    // Phase 1: Pure Read / Evaluation pass (collect all viewport rects before ANY DOM writes)
     if (!prefs || (enabled && prefs.filters.hideAdsPromotions)) {
       for (const card of dirtyAdCards) {
-        if (card.isConnected) markNativeAd(card, card.matches(ARTICLE) ? articleIdOf(card) ?? undefined : undefined);
+        if (!card.isConnected) continue;
+        const id = card.matches(ARTICLE) ? articleIdOf(card) ?? undefined : undefined;
+        const isAd = Boolean(id && paidPostIds.has(id)) || isNativeAd(card);
+        adCardMap.set(card, isAd);
+        pendingWrites.push(() => card.toggleAttribute('data-xa-native-ad', isAd));
       }
     }
     dirtyAdCards.clear();
+
     const feed = isFeedRoute();
     const path = feed ? location.pathname + location.search : '';
-    if (feed !== onFeed || path !== feedRoute) {
+    const routeChanged = feed !== onFeed || path !== feedRoute;
+    if (routeChanged) {
       onFeed = feed;
       feedRoute = path;
+      lookupGeneration++;
+      void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration - 1 });
       clearFrozenArticles();
-      refreshCards();
+      if (enabled) refreshCards();
     }
-    if (!onFeed) return;
+    if (!onFeed) {
+      for (const write of pendingWrites) write();
+      return;
+    }
+
+    const toLookup: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }> = [];
+    let evaluatedCards: HTMLElement[] = [];
+    if (enabled && dirtyCards.size > 0) {
+      const source = activeSource();
+      const now = Date.now();
+      let processed = 0;
+
+      for (const card of dirtyCards) {
+        if (processed >= MAX_CARDS_PER_FRAME) break;
+        dirtyCards.delete(card);
+        if (!card.isConnected) continue;
+        const unknown = evaluateSingleArticle(card, source, now, pendingWrites, adCardMap.get(card));
+        if (unknown.length) toLookup.push(...unknown);
+        evaluatedCards.push(card);
+        processed++;
+      }
+    } else if (!enabled) {
+      dirtyCards.clear();
+    }
+
+    // Phase 2: Batched DOM Write pass (zero layout reads after mutations)
+    for (const write of pendingWrites) write();
     ensureToggle();
-    queueVisiblePosts(dirtyCards);
-    if (prefs?.freezeTimeline) applyFreeze(dirtyCards);
-    dirtyCards.clear();
-    applyHiddenCount();
+    if (enabled && prefs?.freezeTimeline && evaluatedCards.length) {
+      applyFreeze(evaluatedCards);
+    }
+    if (toLookup.length) enqueueUnknownAuthors(toLookup);
+    if (contentPending.size) scheduleContentFlush(40);
+    if (enabled && dirtyCards.size > 0) scheduleScan();
+
+    updateStatusControls();
+    if (diagnostics.enabled) diagnostics.recordDomBatch(performance.now() - t0);
   });
 }
 
-function acceptCountryPlan(plan: FeedCountryPlan) {
-  if (!prefs) {
-    initialCountryPlans.push(plan);
-    if (initialCountryPlans.length > 4) initialCountryPlans.shift();
-    return;
+function handleL1Updates(tuples: CompactL1Tuple[]): void {
+  if (!tuples.length) return;
+  const decoded = decodeL1Tuples(tuples);
+  l1Cache.hydrate(decoded);
+  geoRevision++;
+
+  if (!enabled || !onFeed || !filterConfig) return;
+  const source = activeSource();
+  const now = Date.now();
+  const impacted = new Set<HTMLElement>();
+  for (const entry of decoded) {
+    const set = articlesByHandle.get(entry.handle);
+    if (set) {
+      for (const article of set) {
+        if (article.isConnected) impacted.add(article);
+      }
+    }
   }
-  if (!enabled || !isFeedRoute() || plan.rules !== preparedRules) return;
-  enqueueGeoLookups(plan.lookupHandles, plan.retryAt, false);
-  const ready = plan.filterRules === filterRules ? plan.ready : [];
-  if (!plan.blocked.length && !ready.length) return;
-  for (const item of ready) {
-    preparedBlocks.delete(item.id);
-    preparedReady.set(item.id, item);
+  if (!impacted.size) return;
+  const pendingWrites: Array<() => void> = [];
+  const toLookup: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }> = [];
+  for (const article of impacted) {
+    const unknown = evaluateSingleArticle(article, source, now, pendingWrites);
+    if (unknown.length) toLookup.push(...unknown);
   }
-  while (preparedReady.size > 1500) preparedReady.delete(preparedReady.keys().next().value!);
-  for (const block of plan.blocked) {
-    preparedReady.delete(block.id);
-    preparedBlocks.set(block.id, block);
+  for (const write of pendingWrites) write();
+  if (toLookup.length) enqueueUnknownAuthors(toLookup);
+  if (contentPending.size) scheduleContentFlush(40);
+  updateStatusControls();
+}
+
+function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
+  if (payload.preBlocked?.length) {
+    networkBlockedCount += payload.preBlocked.length;
+    updateStatusControls();
   }
-  while (preparedBlocks.size > 2000) preparedBlocks.delete(preparedBlocks.keys().next().value!);
-  const planned = new Set([...plan.blocked, ...ready].map(({ id }) => id));
-  for (const card of visibleTimelineArticles()) {
-    const id = articleIdOf(card);
-    if (id && planned.has(id)) dirtyCards.add(card);
+  if (payload.fallbackNeeded) {
+    fallbackActive = true;
+    for (const card of visibleTimelineArticles()) dirtyCards.add(card);
+    scheduleScan();
   }
-  scheduleScan();
+
+  // Deduplicate background DB ingestion of identical post payloads across route/tab scans
+  const unsentPosts: PostCandidate[] = [];
+  for (const post of payload.posts) {
+    const key = `${post.textHash}|${post.isFollowing}|${post.isMutual}|${post.isPromoted}|${post.metrics.likes}`;
+    if (seenBatchPostKeys.get(post.id) === key) continue;
+    seenBatchPostKeys.set(post.id, key);
+    while (seenBatchPostKeys.size > 1500) seenBatchPostKeys.delete(seenBatchPostKeys.keys().next().value!);
+    unsentPosts.push(post);
+  }
+
+  const unknownToSend =
+    enabled && prefs?.country.lookupPlatformMetadata
+      ? payload.unknownAuthors.filter((a) => l1Cache.classify(a.id, a.handle, prefs!.country).needsLookup)
+      : [];
+
+  if (unsentPosts.length || payload.accounts.length || payload.preBlocked.length || unknownToSend.length) {
+    for (const u of unknownToSend) l1Cache.markPending(u.handle);
+    void sendBg('xalg:ingest_timeline_bg', {
+      posts: unsentPosts,
+      accounts: payload.accounts,
+      preBlocked: payload.preBlocked,
+      unknownAuthors: unknownToSend,
+      source: payload.source,
+      generation: lookupGeneration,
+    });
+  }
 }
 
 setupPageBridgeListeners();
 registerBridgeCallbacks({
   onPrefsUpdated: applyPreferences,
+  onL1Delta: (tuples) => handleL1Updates(tuples),
+  onStrictBufferStatus: (status) => {
+    strictStatus = status;
+    updateStatusControls();
+  },
+  onTimelineFallback: () => {
+    fallbackActive = true;
+    for (const card of visibleTimelineArticles()) dirtyCards.add(card);
+    scheduleScan();
+  },
+  onTimelineCaptured: handleTimelineCaptured,
   onPromotedPosts: (ids) => {
     for (const id of ids) paidPostIds.add(id);
     while (paidPostIds.size > 4000) paidPostIds.delete(paidPostIds.values().next().value!);
@@ -719,52 +1083,165 @@ registerBridgeCallbacks({
     }
     scheduleScan();
   },
-  onFeedCountryPlan: acceptCountryPlan,
-  onMetadataUpdated: (handles, postIds = [], locationPostIds = []) => {
-    const changed = new Set(handles);
-    const updatedPosts = new Set(postIds);
-    const locationUpdates = new Set(locationPostIds);
-    for (const [id, item] of preparedReady) {
-      if (updatedPosts.has(id) || item.identity.split('|').some((handle) => changed.has(handle))) preparedReady.delete(id);
-    }
-    for (const [id, block] of preparedBlocks) {
-      if (updatedPosts.has(id) || block.identity.split('|').some((handle) => changed.has(handle))) preparedBlocks.delete(id);
-    }
-    for (const article of visibleTimelineArticles()) {
-      const entry = cards.get(article);
-      if (!entry) continue;
-      const { post, awaitingAuthors } = entry;
-      const locationChanged = locationUpdates.has(post.id) || changed.has(post.authorHandle) ||
-        (awaitingAuthors ?? []).some((handle) => changed.has(handle)) ||
-        relatedLocationAuthors(post).some(({ handle }) => changed.has(handle));
-      if (locationChanged) article.removeAttribute(GEO_CLEAR);
-      if (locationChanged || updatedPosts.has(post.id)) {
-        // A running evaluation may have read old location data. Its result must not clear this card.
-        const updated = { ...entry, settled: false };
-        cards.set(article, updated);
-        pending.set(article, updated);
-      }
-    }
-    scheduleFlush(20);
-    scheduleScan();
-  },
 });
 
-function bootstrapPreferences() {
-  void sendBg<{ ok: boolean; prefs?: UserPreferences }>('xalg:get_prefs').then((res) => {
-    if (res.ok && res.prefs && !prefs) applyPreferences(res.prefs);
-    if (!prefs && !res.ok) {
-      if (chrome.runtime?.id) window.setTimeout(bootstrapPreferences, 1500);
+function hydrateFastFromLocalStorage(): void {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      chrome.storage.local.get([PREFS_KEY, L1_GEO_STORAGE_KEY], (res) => {
+        const storedL1 = res?.[L1_GEO_STORAGE_KEY] as { tuples?: CompactL1Tuple[] } | undefined;
+        const storedPrefs = res?.[PREFS_KEY] as UserPreferences | undefined;
+        const hasStoredTuples = Array.isArray(storedL1?.tuples) && storedL1.tuples.length > 0;
+        if (hasStoredTuples) {
+          l1Cache.hydrate(decodeL1Tuples(storedL1!.tuples!));
+        }
+        if (storedPrefs && !prefs) {
+          const cfg = extractPreRenderConfig(storedPrefs, prefsRevision);
+          if (hasStoredTuples) {
+            l1SentToPage = true;
+            sendL1Hydrate(storedL1!.tuples!, cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled));
+          } else {
+            sendConfigUpdateToPage(cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled));
+          }
+          applyPreferences(storedPrefs);
+        }
+      });
+    }
+  } catch {
+    // ignore storage access errors in test stubs
+  }
+}
+
+function bootstrapFromBackground(): void {
+  void sendBg<{
+    ok: boolean;
+    prefs?: UserPreferences;
+    tuples?: CompactL1Tuple[];
+    rateLimitedUntil?: number;
+  }>('xalg:get_bootstrap').then((res) => {
+    if (res.ok && res.tuples?.length) {
+      l1Cache.hydrate(decodeL1Tuples(res.tuples));
+    }
+    if (res.ok && res.prefs) {
+      const cfg = extractPreRenderConfig(res.prefs, prefsRevision);
+      l1SentToPage = true;
+      sendL1Hydrate(res.tuples ?? [], cfg, Boolean(res.prefs.engine?.diagnosticsEnabled));
+      applyPreferences(res.prefs);
+      scheduleScan();
       return;
     }
-    scheduleScan();
+    // Fallback for test mocks that only handle xalg:get_prefs
+    void sendBg<{ ok: boolean; prefs?: UserPreferences }>('xalg:get_prefs').then((prefRes) => {
+      if (prefRes.ok && prefRes.prefs && !prefs) {
+        const cfg = extractPreRenderConfig(prefRes.prefs, prefsRevision);
+        if (!l1SentToPage) {
+          l1SentToPage = true;
+          sendL1Hydrate([], cfg, Boolean(prefRes.prefs.engine?.diagnosticsEnabled));
+        }
+        applyPreferences(prefRes.prefs);
+      } else if (!prefs && chrome.runtime?.id) {
+        window.setTimeout(bootstrapFromBackground, 1500);
+        return;
+      }
+      scheduleScan();
+    });
   });
 }
 
-function bootstrap() {
+function attachTimelineObserver(): void {
+  const root = document.body || document.documentElement;
+  if (!root || observedRoot === root) return;
+
+  activeObserver?.disconnect();
+  observedRoot = root;
+
+  activeObserver = new MutationObserver((records) => {
+
+    const changed = new Set<HTMLElement>();
+    const targets = ARTICLE + ', ' + AD_WIDGET;
+    const collect = (node: Node, includeChildren: boolean) => {
+      const element = node instanceof Element ? node : node.parentElement;
+      if (!element) return;
+      const owner = element.closest<HTMLElement>(targets);
+      if (owner) changed.add(owner);
+      if (includeChildren) element.querySelectorAll<HTMLElement>(targets).forEach((card) => changed.add(card));
+    };
+
+    let tabSwitched = false;
+    for (const record of records) {
+      if (record.type === 'attributes') {
+        if (record.attributeName === 'aria-selected' && record.target instanceof Element && record.target.matches('[role="tab"]')) {
+          tabSwitched = true;
+        } else if (record.attributeName === 'href') {
+          collect(record.target, false);
+        }
+        continue;
+      }
+      collect(record.target, false);
+      for (const node of record.removedNodes) {
+        if (!(node instanceof Element) || node.isConnected) continue;
+        const detached = node.matches(ARTICLE) ? [node as HTMLElement] : node.querySelectorAll<HTMLElement>(ARTICLE);
+        for (const card of detached) {
+          const prev = cardStates.get(card);
+          if (prev) indexArticleAuthors(card, [], prev.authors);
+          if (dwellObserver) {
+            dwellObserver.unobserve(card);
+            dwellIds.delete(card);
+            stopDwellTimer(card);
+          }
+        }
+      }
+      for (const node of record.addedNodes) {
+        if (node instanceof Element) collect(node, true);
+      }
+    }
+
+    if (tabSwitched) {
+      visibleTimelineArticles().forEach((card) => changed.add(card));
+    }
+
+    const checkAds = !prefs || (enabled && prefs.filters.hideAdsPromotions);
+    for (const card of changed) {
+      if (checkAds) dirtyAdCards.add(card);
+      if (!card.matches(ARTICLE) || !card.closest(COLUMN)) continue;
+      dirtyCards.add(card);
+    }
+
+    if (changed.size || tabSwitched || (!document.getElementById(TOGGLE_ID) && isFeedRoute())) {
+      scheduleScan();
+    }
+  });
+
+  activeObserver.observe(root, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['aria-selected', 'href'],
+  });
+}
+
+function bootstrap(): void {
   attachNativeInteractionObserver(() => prefs, identityOf);
   window.addEventListener('popstate', scheduleScan);
   window.addEventListener('pageshow', scheduleScan);
+  window.addEventListener('beforeunload', () => {
+    void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration });
+  });
+
+  if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+      if (changes[PREFS_KEY]?.newValue) {
+        applyPreferences(changes[PREFS_KEY].newValue as UserPreferences);
+      }
+      const l1Change = changes[L1_GEO_STORAGE_KEY]?.newValue as { tuples?: CompactL1Tuple[] } | undefined;
+      if (Array.isArray(l1Change?.tuples)) {
+        sendL1DeltaToPage(l1Change.tuples);
+        handleL1Updates(l1Change.tuples);
+      }
+    });
+  }
+
   let collecting: ReturnType<typeof collectExtraSources> | null = null;
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     if (message?.type === 'xalg:restore_timeline') {
@@ -772,71 +1249,33 @@ function bootstrap() {
       reply({ ok, error: ok ? undefined : 'Open a frozen X timeline to restore it' });
       return;
     }
+    if (message?.type === 'xalg:get_diagnostics') {
+      void Promise.all([
+        callPageBridge('get_diagnostics', {}, 3000),
+        sendBg('xalg:get_sw_diagnostics'),
+      ]).then(([pageDiag, swDiag]) => {
+        reply({ ok: true, page: pageDiag, content: diagnostics.snapshot(), sw: swDiag });
+      });
+      return true;
+    }
     if (message?.type !== 'xalg:collect_sources' || !prefs) return;
-    collecting ??= collectExtraSources(prefs).finally(() => { collecting = null; });
-    void collecting.then((result) => reply({ ok: true, ...result }), () => reply({ ok: false, error: 'X sources could not be refreshed' }));
+    collecting ??= collectExtraSources(prefs).finally(() => {
+      collecting = null;
+    });
+    void collecting.then(
+      (result) => reply({ ok: true, ...result }),
+      () => reply({ ok: false, error: 'X sources could not be refreshed' }),
+    );
     return true;
   });
+
+  attachTimelineObserver();
   scheduleScan();
 }
 
-syncCountryGate();
-bootstrapPreferences();
-new MutationObserver((records) => {
-  const changed = new Set<HTMLElement>();
-  const targets = ARTICLE + ', ' + AD_WIDGET;
-  const collect = (node: Node, includeChildren: boolean) => {
-    const element = node instanceof Element ? node : node.parentElement;
-    if (!element) return;
-    const owner = element.closest<HTMLElement>(targets);
-    if (owner) changed.add(owner);
-    if (includeChildren) element.querySelectorAll<HTMLElement>(targets).forEach((card) => changed.add(card));
-  };
-  let removed = false;
-  for (const record of records) {
-    collect(record.target, false);
-    removed ||= record.removedNodes.length > 0;
-    if (dwellObserver) {
-      for (const node of record.removedNodes) {
-        if (!(node instanceof Element) || node.isConnected) continue;
-        const detached = node.matches(ARTICLE) ? [node as HTMLElement] : node.querySelectorAll<HTMLElement>(ARTICLE);
-        for (const card of detached) {
-          dwellObserver.unobserve(card);
-          dwellIds.delete(card);
-          stopDwellTimer(card);
-        }
-      }
-    }
-    if (record.attributeName === 'aria-selected' && record.target instanceof Element &&
-        record.target.matches('[role="tab"]')) {
-      visibleTimelineArticles().forEach((card) => changed.add(card));
-    }
-    for (const node of record.addedNodes) {
-      if (node instanceof Element) collect(node, true);
-    }
-  }
-  const checkAds = !prefs || (enabled && prefs.filters.hideAdsPromotions);
-  for (const card of changed) {
-    if (checkAds) dirtyAdCards.add(card);
-    if (!card.matches(ARTICLE)) continue;
-    if (!card.closest(COLUMN)) continue;
-    dirtyCards.add(card);
-    // X can recycle an approved DOM element for a different post.
-    if (!card.hasAttribute(GEO_CLEAR)) continue;
-    const identity = identityOf(card);
-    const previous = cards.get(card)?.post;
-    if (!previous || identity?.id !== previous.id ||
-        identity.handle !== previous.authorHandle || quoteAuthorOf(card)?.id !== previous.quotedPost?.id ||
-        (previous.kind === 'repost' && repostAuthorOf(card) !== previous.repostedByHandle) ||
-        (previous.kind !== 'repost' && repostAuthorOf(card) !== null && /reposted/i.test(card.querySelector('[data-testid="socialContext"]')?.textContent ?? ''))) {
-      card.removeAttribute(GEO_CLEAR);
-    }
-  }
-  if (!changed.size && !removed && document.getElementById(TOGGLE_ID) && isFeedRoute() === onFeed) return;
-  scheduleScan();
-}).observe(document, {
-  childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href', 'src', 'data-testid', 'aria-selected', 'aria-label'],
-});
+hydrateFastFromLocalStorage();
+bootstrapFromBackground();
+attachTimelineObserver();
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', bootstrap, { once: true });

@@ -1,0 +1,389 @@
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { launchExtensionHarness, type FixtureTweetSpec, type TimelinePageBatch } from './x-harness.ts';
+
+const DIST_DIR = path.resolve(import.meta.dirname, '../../dist');
+
+function makeMixedDataset(pages = 4): {
+  batches: TimelinePageBatch[];
+  aboutResponses: Record<string, any>;
+} {
+  const batches: TimelinePageBatch[] = [];
+  const aboutResponses: Record<string, any> = {};
+  for (let p = 0; p < pages; p++) {
+    const tweets: FixtureTweetSpec[] = [];
+    for (let i = 0; i < 16; i++) {
+      const idx = p * 16 + i;
+      const id = String(500000 + idx);
+      const isIndia = i % 4 === 0;
+      const isSouthAsia = i === 1;
+      const isAd = i === 2;
+      const handle = isSouthAsia ? `kaizen_sama__` : isIndia ? `in_user_${idx}` : `jp_user_${idx}`;
+      const country = isSouthAsia ? 'South Asia' : isIndia ? 'India' : 'Japan';
+      aboutResponses[handle] = {
+        status: 200,
+        accountId: isSouthAsia ? '777001' : String(600000 + idx),
+        accountBasedIn: country,
+        locationAccurate: true,
+        delayMs: 15,
+      };
+      tweets.push({
+        id,
+        authorId: isSouthAsia ? '777001' : String(600000 + idx),
+        handle,
+        text: `Feed item ${idx} by ${handle}`,
+        country,
+        isPromoted: isAd,
+        isFollowing: isSouthAsia,
+        isMutual: isSouthAsia,
+        hasMedia: i % 3 === 0 ? 'photo' : i % 5 === 0 ? 'video' : undefined,
+      });
+    }
+    batches.push({
+      cursor: p === 0 ? null : `cur_${p}`,
+      nextCursor: p < pages - 1 ? `cur_${p + 1}` : null,
+      terminated: p === pages - 1,
+      tweets,
+    });
+  }
+  return { batches, aboutResponses };
+}
+
+async function runTest(name: string, fn: () => Promise<void>) {
+  const t0 = performance.now();
+  try {
+    await fn();
+    console.log(`PASS [${Math.round(performance.now() - t0)}ms] ${name}`);
+  } catch (err) {
+    console.error(`FAIL [${Math.round(performance.now() - t0)}ms] ${name}`);
+    throw err;
+  }
+}
+
+await runTest('1. Warm startup & pre-render filtering + sustained infinite scroll + recycled DOM + diagnostics', async () => {
+  const { batches, aboutResponses } = makeMixedDataset(4);
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: { HomeTimeline: batches },
+    aboutResponses,
+    htmlOptions: { transport: 'fetch', recycleDom: true, pageDelayMs: 10, engagementTicks: true },
+  });
+  try {
+    await h.setPreferences({
+      filterEnabled: true,
+      engine: { diagnosticsEnabled: true },
+      country: { excludedCodes: ['IN'], filteringMode: 'smooth', requireConfirmedLocation: true },
+      filters: { hideAdsPromotions: true },
+    });
+    const seed = batches.flatMap((b) =>
+      b.tweets.map((t) => ({ accountId: t.authorId, handle: t.handle, accountBasedIn: t.country! })),
+    );
+    await h.seedGeoCache(seed);
+
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+    await h.page.waitForTimeout(350);
+
+    // Zero blocked/ads/SouthAsia rendered into DOM at all (removed pre-render!)
+    const initial = await h.page.evaluate(() => {
+      const s = (window as any).__xMockStats;
+      return {
+        renderedIds: s.renderedIds,
+        visibleAtFirstPaint: s.visibleIdsAtFirstPaint,
+        loadingLoops: s.loadingLoops,
+        timelineRequests: s.timelineRequests,
+      };
+    });
+    assert.equal(initial.loadingLoops, 0);
+    assert.equal(initial.timelineRequests, 1);
+    assert.ok(!initial.renderedIds.some((id: string) => {
+      const t = batches[0]!.tweets.find((x) => x.id === id);
+      return t && (t.country === 'India' || t.country === 'South Asia' || t.isPromoted);
+    }), 'Blocked/ad posts must not enter X renderer on warm cache');
+
+    // Scroll through all 4 consecutive batches
+    for (let s = 0; s < 6; s++) {
+      await h.page.evaluate(() => window.scrollBy(0, 1400));
+      await h.page.waitForTimeout(220);
+    }
+
+    const after = await h.page.evaluate(() => ({
+      stats: (window as any).__xMockStats,
+      diag: (window as any).__xAlgorithmDiagnostics?.snapshot?.(),
+    }));
+    assert.equal(after.stats.loadingLoops, 0);
+    assert.equal(after.stats.terminated, true);
+    assert.ok(after.diag, 'Diagnostics snapshot should be exposed when enabled');
+    assert.ok(after.diag.networkTransform.avgMs < 10, `Expected <10ms transform avg, got ${after.diag.networkTransform.avgMs}ms`);
+    assert.equal(h.aboutCallLog.length, 0, 'Warm cache must trigger 0 AboutAccountQuery calls');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await runTest('2. Cold startup Smooth mode + slow/503/429 backoff + live DOM hiding on late exclusion', async () => {
+  const tweets: FixtureTweetSpec[] = Array.from({ length: 10 }, (_, i) => ({
+    id: String(7000 + i),
+    authorId: String(8000 + i),
+    handle: `cold_s_${i}`,
+    text: `Cold post ${i}`,
+  }));
+  const batches: TimelinePageBatch[] = [
+    { cursor: null, nextCursor: 'p2', tweets: tweets.slice(0, 5) },
+    { cursor: 'p2', nextCursor: null, terminated: true, tweets: tweets.slice(5) },
+  ];
+  const aboutResponses: Record<string, any> = {
+    cold_s_0: { status: 200, accountId: '8000', accountBasedIn: 'India', delayMs: 25 },
+    cold_s_1: { status: 200, accountId: '8001', accountBasedIn: 'Japan', delayMs: 40 },
+    cold_s_2: { status: 503 },
+    cold_s_3: { status: 200, accountId: '8003', accountBasedIn: null }, // unavailable
+    cold_s_4: { status: 429, retryAfterSec: 120 },
+  };
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: { HomeTimeline: batches },
+    aboutResponses,
+    htmlOptions: { transport: 'fetch', pageDelayMs: 10 },
+  });
+  try {
+    await h.setPreferences({
+      filterEnabled: true,
+      country: { excludedCodes: ['IN'], filteringMode: 'smooth', lookupPlatformMetadata: true },
+    });
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+    // Smooth mode renders immediately without blank stalls, then async L3 hides cold_s_0 (India)
+    await h.page.waitForFunction(() => {
+      const el = document.querySelector('[data-fixture-handle="cold_s_0"]');
+      return el && el.getAttribute('data-xa-hidden') === '1';
+    }, null, { timeout: 8000 });
+    const jpVisible = await h.page.evaluate(() => {
+      const el = document.querySelector('[data-fixture-handle="cold_s_1"]');
+      return el && getComputedStyle(el).display !== 'none';
+    });
+    assert.equal(jpVisible, true);
+    const loops = await h.page.evaluate(() => (window as any).__xMockStats.loadingLoops);
+    assert.equal(loops, 0, 'Cold/429 lookups must never freeze or loop pagination');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await runTest('3. Strict mode withholds unknown batch without pagination loop + shows honest status', async () => {
+  const coldTweets: FixtureTweetSpec[] = Array.from({ length: 6 }, (_, i) => ({
+    id: String(7500 + i),
+    authorId: String(8500 + i),
+    handle: `strict_u_${i}`,
+    text: `Strict unknown ${i}`,
+  }));
+  const aboutResponses: Record<string, any> = {};
+  for (const t of coldTweets) {
+    aboutResponses[t.handle] = { status: 200, accountId: t.authorId, accountBasedIn: 'Japan', delayMs: 25 };
+  }
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: {
+      HomeTimeline: [
+        { cursor: null, nextCursor: 'page2', tweets: coldTweets },
+        { cursor: 'page2', nextCursor: null, terminated: true, tweets: [] },
+      ],
+    },
+    aboutResponses,
+    htmlOptions: { transport: 'fetch', pageDelayMs: 10 },
+  });
+  try {
+    await h.setPreferences({
+      filterEnabled: true,
+      country: { excludedCodes: ['IN'], filteringMode: 'strict', requireConfirmedLocation: true },
+    });
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForTimeout(700);
+    const state = await h.page.evaluate(() => ({
+      rendered: (window as any).__xMockStats.renderedIds.length,
+      requests: (window as any).__xMockStats.timelineRequests,
+      loops: (window as any).__xMockStats.loadingLoops,
+      pill: document.getElementById('x-algorithm-status-pill')?.textContent || '',
+    }));
+    assert.equal(state.rendered, 0, 'Unverified posts must not visibly render in Strict mode');
+    assert.equal(state.requests, 1, 'Strict mode must pause Bottom cursor on empty batch instead of looping');
+    assert.equal(state.loops, 0);
+    assert.ok(state.pill.includes('Strict') || state.pill.includes('verified'), `Expected strict status pill, got "${state.pill}"`);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await runTest('4. XHR transport + modules + reposts + quotes + unsupported fallback + For You/Following switch', async () => {
+  const forYou: TimelinePageBatch[] = [
+    {
+      cursor: null,
+      nextCursor: 'p2',
+      tweets: [
+        { id: '9101', authorId: '1', handle: 'jp_a', text: 'Allowed XHR 1', country: 'Japan' },
+        { id: '9102', authorId: '2', handle: 'in_b', text: 'Blocked XHR', country: 'India' },
+        { id: '9103', authorId: '1', handle: 'jp_a', text: 'Quote blocked', quoted: { id: '99', authorId: '2', handle: 'in_b', text: 'Q' } },
+        { id: '9104', authorId: '1', handle: 'jp_a', text: 'Mod ok', moduleGroupId: 'm1' },
+        { id: '9105', authorId: '2', handle: 'in_b', text: 'Mod bad', moduleGroupId: 'm1' },
+        { id: '9107', authorId: '1', handle: 'jp_a', text: 'Allowed XHR 2', country: 'Japan' },
+        { id: '9108', authorId: '1', handle: 'jp_a', text: 'Allowed XHR 3', country: 'Japan' },
+        { id: '9109', authorId: '1', handle: 'jp_a', text: 'Allowed XHR 4', country: 'Japan' },
+        { id: '9110', authorId: '1', handle: 'jp_a', text: 'Allowed XHR 5', country: 'Japan' },
+      ],
+    },
+    { cursor: 'p2', nextCursor: null, unsupported: true, tweets: [{ id: '9106', authorId: '2', handle: 'in_b', text: 'Fallback blocked' }] },
+  ];
+  const following: TimelinePageBatch[] = [
+    {
+      cursor: null,
+      nextCursor: null,
+      terminated: true,
+      tweets: [
+        { id: '9201', authorId: '1', handle: 'jp_a', text: 'Following allowed', country: 'Japan' },
+        { id: '9202', authorId: '2', handle: 'in_b', text: 'Following blocked', country: 'India' },
+      ],
+    },
+  ];
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: { HomeTimeline: forYou, HomeLatestTimeline: following },
+    aboutResponses: {
+      jp_a: { status: 200, accountId: '1', accountBasedIn: 'Japan' },
+      in_b: { status: 200, accountId: '2', accountBasedIn: 'India' },
+    },
+    htmlOptions: { transport: 'xhr', pageDelayMs: 10 },
+  });
+  try {
+    await h.setPreferences({ filterEnabled: true, country: { excludedCodes: ['IN'], filteringMode: 'smooth' } });
+    await h.seedGeoCache([
+      { accountId: '1', handle: 'jp_a', accountBasedIn: 'Japan' },
+      { accountId: '2', handle: 'in_b', accountBasedIn: 'India' },
+    ]);
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+    await h.page.waitForTimeout(300);
+
+    const renderedForYou = await h.page.evaluate(() => (window as any).__xMockStats.renderedIds);
+    assert.deepEqual(
+      renderedForYou,
+      ['9101', '9104', '9107', '9108', '9109', '9110'],
+      'XHR must strip 9102, 9103 (quote), and 9105 (module) pre-render',
+    );
+
+    // Scroll to page 2 (unsupported schema) -> DOM fallback hides 9106
+    await h.page.evaluate(() => window.scrollBy(0, 2000));
+    await h.page.waitForFunction(() => document.querySelector('[data-fixture-id="9106"]')?.getAttribute('data-xa-hidden') === '1', null, { timeout: 5000 });
+
+    // Switch to Following tab -> HomeLatestTimeline pre-render strips 9202
+    await h.page.click('#tab-following');
+    await h.page.waitForTimeout(300);
+    const renderedFollowing = await h.page.evaluate(() =>
+      Array.from(document.querySelectorAll('article[data-testid="tweet"]')).map((a) => a.getAttribute('data-fixture-id')),
+    );
+    assert.deepEqual(renderedFollowing, ['9201']);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await runTest('5. Multi-tab shared lookups + pref switch without refetch + On/Off toggle restore + SW storage hydration', async () => {
+  const sharedBatch: TimelinePageBatch[] = [
+    {
+      cursor: null,
+      nextCursor: null,
+      terminated: true,
+      tweets: [
+        { id: '9301', authorId: '301', handle: 'shared_cold', text: 'Shared unknown' },
+        { id: '9302', authorId: '302', handle: 'warm_in', text: 'Warm India' },
+      ],
+    },
+  ];
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: { HomeTimeline: sharedBatch },
+    aboutResponses: {
+      shared_cold: { status: 200, accountId: '301', accountBasedIn: 'Japan', delayMs: 40 },
+      warm_in: { status: 200, accountId: '302', accountBasedIn: 'India' },
+    },
+    htmlOptions: { transport: 'fetch', pageDelayMs: 15 },
+  });
+  try {
+    await h.setPreferences({ filterEnabled: true, country: { excludedCodes: ['IN'], filteringMode: 'smooth' } });
+    await h.seedGeoCache([{ accountId: '302', handle: 'warm_in', accountBasedIn: 'India' }]);
+
+    const tab2 = await h.context.newPage();
+    await Promise.all([
+      h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' }),
+      tab2.goto('https://x.com/home', { waitUntil: 'domcontentloaded' }),
+    ]);
+    await h.page.waitForTimeout(600);
+
+    const sharedCalls = h.aboutCallLog.filter((c) => c.handle === 'shared_cold').length;
+    assert.equal(sharedCalls, 1, `Multi-tab coordination must issue only 1 lookup for shared_cold, got ${sharedCalls}`);
+
+    // Change country exclusion from India -> Japan; shared_cold (Japan) must hide without new network lookup!
+    const callsBeforePrefChange = h.aboutCallLog.length;
+    await h.setPreferences({ filterEnabled: true, country: { excludedCodes: ['JP'], filteringMode: 'smooth' } });
+    await h.page.waitForFunction(
+      () => document.querySelector('[data-fixture-id="9301"]')?.getAttribute('data-xa-hidden') === '1',
+      null,
+      { timeout: 5000 },
+    );
+    assert.equal(h.aboutCallLog.length, callsBeforePrefChange, 'Pref change must recompute from cached metadata without refetching');
+
+    // Toggle Off via page pill -> restores DOM-hidden 9301 and shows reload hint for network-blocked 9302
+    await h.page.click('#x-algorithm-filter-toggle');
+    await h.page.waitForTimeout(150);
+    const afterOff = await h.page.evaluate(() => ({
+      hiddenCount: document.querySelectorAll('article[data-xa-hidden]').length,
+      pill: document.getElementById('x-algorithm-status-pill')?.textContent || '',
+    }));
+    assert.equal(afterOff.hiddenCount, 0);
+    assert.ok(afterOff.pill.includes('Reload feed'), `Expected reload restore prompt, got "${afterOff.pill}"`);
+    await tab2.close();
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await runTest('6. Mobile viewport + 4x CPU throttling + slow network', async () => {
+  const { batches, aboutResponses } = makeMixedDataset(2);
+  const h = await launchExtensionHarness(
+    DIST_DIR,
+    {
+      batchesByOp: { HomeTimeline: batches },
+      aboutResponses,
+      htmlOptions: { transport: 'fetch', recycleDom: true, pageDelayMs: 40 },
+    },
+    { width: 390, height: 844 },
+  );
+  try {
+    await h.setPreferences({
+      filterEnabled: true,
+      engine: { diagnosticsEnabled: true },
+      country: { excludedCodes: ['IN'], filteringMode: 'smooth' },
+    });
+    await h.seedGeoCache(
+      batches.flatMap((b) => b.tweets.map((t) => ({ accountId: t.authorId, handle: t.handle, accountBasedIn: t.country! }))),
+    );
+    const cdp = await h.context.newCDPSession(h.page);
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+    await cdp.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 80,
+      downloadThroughput: 400 * 1024,
+      uploadThroughput: 200 * 1024,
+    });
+
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 15000 });
+    await h.page.waitForTimeout(400);
+    await h.page.evaluate(() => window.scrollBy(0, 1200));
+    await h.page.waitForTimeout(500);
+
+    const res = await h.page.evaluate(() => ({
+      loops: (window as any).__xMockStats.loadingLoops,
+      diag: (window as any).__xAlgorithmDiagnostics?.snapshot?.(),
+    }));
+    assert.equal(res.loops, 0);
+    assert.ok(res.diag.networkTransform.avgMs < 40, `Even under 4x CPU throttle, transform avg was ${res.diag.networkTransform.avgMs}ms`);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+console.log('ALL BROWSER E2E TESTS PASSED');

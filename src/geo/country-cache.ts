@@ -1,0 +1,660 @@
+import {
+  MACRO_REGIONS,
+  getCountryByCode,
+  getCountryCodesInRegion,
+  hasLocationExclusions,
+  isCountryExcluded,
+} from './countries';
+import type {
+  AccountOverride,
+  CountryFilteringMode,
+  CountrySettings,
+  GeoMetadata,
+  GeoProvenance,
+  GeoResolutionStatus,
+  UserPreferences,
+} from '../types/domain';
+
+export interface L1GeoEntry {
+  accountId: string;
+  handle: string;
+  code: string | null;
+  label: string | null;
+  macroRegion: string | null;
+  provenance: GeoProvenance;
+  locationAccurate: boolean | null;
+  updatedAt: number;
+  nextRefreshAt: number;
+  negativeUntil: number | null;
+  lastFailureAt: number | null;
+  consecutiveFailures: number;
+}
+
+export type CompactL1Tuple = [
+  accountId: string,
+  handle: string,
+  code: string | null,
+  label: string | null,
+  macroRegion: string | null,
+  provenanceChar: 'p' | 's' | 'u',
+  locationAccurateBit: 1 | 0 | -1,
+  updatedAt: number,
+  nextRefreshAt: number,
+  negativeUntil: number,
+  lastFailureAt: number,
+  consecutiveFailures: number,
+];
+
+export interface PreRenderFilterConfig {
+  filterEnabled: boolean;
+  hideAdsPromotions: boolean;
+  blockedHandles: string[];
+  blockedOverrideHandles: string[];
+  country: CountrySettings;
+  revision: number;
+}
+
+export interface CountryClassification {
+  status: GeoResolutionStatus;
+  entry: L1GeoEntry | null;
+  reason: string | null;
+  needsLookup: boolean;
+}
+
+const VALID_HANDLE_RE = /^[a-z0-9_]{1,15}$/;
+const NUMERIC_ID_RE = /^\d+$/;
+
+function provenanceToChar(p: GeoProvenance): 'p' | 's' | 'u' {
+  return p === 'platform_inferred' ? 'p' : p === 'profile_self_reported' ? 's' : 'u';
+}
+
+function charToProvenance(c: 'p' | 's' | 'u'): GeoProvenance {
+  return c === 'p' ? 'platform_inferred' : c === 's' ? 'profile_self_reported' : 'unknown';
+}
+
+export function extractPreRenderConfig(prefs: UserPreferences, revision = 1): PreRenderFilterConfig {
+  const blockedOverrideHandles = Object.values(prefs.accountOverrides || {})
+    .filter((o: AccountOverride) => o.mode === 'block')
+    .map((o) => o.handle.toLowerCase());
+  return {
+    filterEnabled: Boolean(prefs.filterEnabled),
+    hideAdsPromotions: Boolean(prefs.filters?.hideAdsPromotions),
+    blockedHandles: (prefs.filters?.blockedHandles || []).map((h) => h.toLowerCase()),
+    blockedOverrideHandles,
+    country: {
+      ...prefs.country,
+      filteringMode: prefs.country.filteringMode ?? 'smooth',
+    },
+    revision,
+  };
+}
+
+export function toL1GeoEntry(geo: GeoMetadata): L1GeoEntry {
+  return {
+    accountId: String(geo.accountId || ''),
+    handle: String(geo.handle || '').toLowerCase(),
+    code: geo.code ?? null,
+    label: geo.label ?? null,
+    macroRegion: geo.macroRegion ?? null,
+    provenance: geo.provenance,
+    locationAccurate: geo.locationAccurate ?? null,
+    updatedAt: geo.updatedAt || 0,
+    nextRefreshAt: geo.nextRefreshAt || 0,
+    negativeUntil: geo.negativeUntil ?? null,
+    lastFailureAt: geo.lastFailureAt ?? null,
+    consecutiveFailures: geo.consecutiveFailures ?? 0,
+  };
+}
+
+export function fromL1GeoEntry(entry: L1GeoEntry): GeoMetadata {
+  return {
+    accountId: entry.accountId,
+    handle: entry.handle,
+    code: entry.code,
+    label: entry.label,
+    macroRegion: entry.macroRegion,
+    provenance: entry.provenance,
+    locationAccurate: entry.locationAccurate,
+    rawProfileLocation: null,
+    rawPlatformLocation: null,
+    updatedAt: entry.updatedAt,
+    nextRefreshAt: entry.nextRefreshAt,
+    attempts: 1,
+    negativeUntil: entry.negativeUntil,
+    lastFailureAt: entry.lastFailureAt,
+    consecutiveFailures: entry.consecutiveFailures,
+  };
+}
+
+export function encodeL1Tuples(entries: Iterable<L1GeoEntry>, maxCount = 4000): CompactL1Tuple[] {
+  const sorted = Array.from(entries)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, maxCount);
+  return sorted.map((e) => [
+    e.accountId,
+    e.handle,
+    e.code,
+    e.label,
+    e.macroRegion,
+    provenanceToChar(e.provenance),
+    e.locationAccurate === true ? 1 : e.locationAccurate === false ? 0 : -1,
+    e.updatedAt,
+    e.nextRefreshAt,
+    e.negativeUntil ?? 0,
+    e.lastFailureAt ?? 0,
+    e.consecutiveFailures ?? 0,
+  ]);
+}
+
+export function decodeL1Tuples(tuples: CompactL1Tuple[]): L1GeoEntry[] {
+  if (!Array.isArray(tuples)) return [];
+  const out: L1GeoEntry[] = [];
+  for (const t of tuples) {
+    if (!Array.isArray(t) || t.length < 9) continue;
+    out.push({
+      accountId: String(t[0] || ''),
+      handle: String(t[1] || '').toLowerCase(),
+      code: t[2] ?? null,
+      label: t[3] ?? null,
+      macroRegion: t[4] ?? null,
+      provenance: charToProvenance(t[5] || 'u'),
+      locationAccurate: t[6] === 1 ? true : t[6] === 0 ? false : null,
+      updatedAt: Number(t[7]) || 0,
+      nextRefreshAt: Number(t[8]) || 0,
+      negativeUntil: t[9] ? Number(t[9]) : null,
+      lastFailureAt: t[10] ? Number(t[10]) : null,
+      consecutiveFailures: Number(t[11]) || 0,
+    });
+  }
+  return out;
+}
+
+export function hasActiveCountryRules(country: CountrySettings): boolean {
+  return hasLocationExclusions(country) || country.unknownPolicy === 'hide';
+}
+
+interface CompiledCountryRules {
+  hasExclusions: boolean;
+  rulesActive: boolean;
+  excludedSet: Set<string>;
+  blockedRegionsSet: Set<string>;
+  overlappingRegionsSet: Set<string>;
+  requireConfirmed: boolean;
+  lookupPlatform: boolean;
+  hideUnknown: boolean;
+}
+
+const compiledRulesCache = new WeakMap<CountrySettings, { sig: string; compiled: CompiledCountryRules }>();
+const REGION_LABEL_MAP = new Map(MACRO_REGIONS.map((r) => [r.id, r.label]));
+const REGION_CODES_MAP = new Map(MACRO_REGIONS.map((r) => [r.id, getCountryCodesInRegion(r.id)]));
+
+export function warmCountryRules(country: CountrySettings): void {
+  compileCountryRules(country);
+}
+
+function compileCountryRules(country: CountrySettings): CompiledCountryRules {
+  const sig = JSON.stringify([
+    country.excludedCodes,
+    country.blockedRegions,
+    country.preferences,
+    country.groups,
+    country.unknownPolicy,
+    country.requireConfirmedLocation,
+    country.lookupPlatformMetadata,
+  ]);
+  const cached = compiledRulesCache.get(country);
+  if (cached && cached.sig === sig) return cached.compiled;
+
+  const excludedSet = new Set<string>(country.excludedCodes);
+  for (const [code, pref] of Object.entries(country.preferences || {})) {
+    if (pref === 0) excludedSet.add(code);
+  }
+  for (const g of country.groups || []) {
+    if (g.action === 'exclude' || g.preference === 0) {
+      for (const code of g.codes) excludedSet.add(code);
+    }
+  }
+  const blockedRegionsSet = new Set<string>(country.blockedRegions || []);
+  const hasExclusions = blockedRegionsSet.size > 0 || excludedSet.size > 0;
+  const overlappingRegionsSet = new Set<string>();
+  if (hasExclusions) {
+    for (const [regionId, codes] of REGION_CODES_MAP) {
+      if (codes.some((code) => excludedSet.has(code))) {
+        overlappingRegionsSet.add(regionId);
+      }
+    }
+  }
+  const compiled: CompiledCountryRules = {
+    hasExclusions,
+    rulesActive: hasExclusions || country.unknownPolicy === 'hide',
+    excludedSet,
+    blockedRegionsSet,
+    overlappingRegionsSet,
+    requireConfirmed: Boolean(country.requireConfirmedLocation),
+    lookupPlatform: Boolean(country.lookupPlatformMetadata),
+    hideUnknown: country.unknownPolicy === 'hide',
+  };
+  compiledRulesCache.set(country, { sig, compiled });
+  return compiled;
+}
+
+export function checkLocationRule(
+  geo: Pick<L1GeoEntry, 'code' | 'label' | 'macroRegion' | 'provenance' | 'locationAccurate'> | null,
+  country: CountrySettings,
+): string | null {
+  const rules = compileCountryRules(country);
+  const code = geo?.code && !geo.code.startsWith('RAW:') ? geo.code : null;
+  if (geo?.macroRegion && rules.blockedRegionsSet.has(geo.macroRegion)) {
+    return 'Blocked region: ' + (REGION_LABEL_MAP.get(geo.macroRegion as any) || geo.macroRegion);
+  }
+  if (code && rules.excludedSet.has(code)) {
+    return 'Excluded country/region (' + (geo?.label || code) + ')';
+  }
+  if (!code && rules.hideUnknown) {
+    return 'Unknown location hidden by preference';
+  }
+  if (!rules.requireConfirmed || !rules.hasExclusions) {
+    return null;
+  }
+  const trusted = Boolean(
+    geo &&
+      geo.locationAccurate !== false &&
+      (geo.provenance === 'platform_inferred' ||
+        (!rules.lookupPlatform && geo.provenance === 'profile_self_reported')),
+  );
+  if (trusted && code && getCountryByCode(code)) {
+    return null;
+  }
+  if (trusted && code?.startsWith('REG:') && geo?.macroRegion && !rules.overlappingRegionsSet.has(geo.macroRegion) && REGION_LABEL_MAP.has(geo.macroRegion as any)) {
+    return null;
+  }
+  return 'Location could not be cleared against your country and region blocks';
+}
+
+function l1Rank(e: L1GeoEntry): number {
+  return e.provenance === 'platform_inferred' ? 2 : e.provenance === 'profile_self_reported' ? 1 : 0;
+}
+
+function pickBetterL1(a: L1GeoEntry | undefined, b: L1GeoEntry): L1GeoEntry {
+  if (!a) return b;
+  const ra = l1Rank(a);
+  const rb = l1Rank(b);
+  if (rb > ra) return b;
+  if (ra > rb) return a;
+  return b.updatedAt >= a.updatedAt ? b : a;
+}
+
+export class L1CountryCache {
+  private readonly maxEntries: number;
+  private readonly byId = new Map<string, L1GeoEntry>();
+  private readonly byHandle = new Map<string, L1GeoEntry>();
+  private readonly handleById = new Map<string, string>();
+  private readonly pendingHandles = new Map<string, number>();
+
+  constructor(maxEntries = 5000) {
+    this.maxEntries = maxEntries;
+  }
+
+  get size(): number {
+    return Math.max(this.byId.size, this.byHandle.size);
+  }
+
+  clear(): void {
+    this.byId.clear();
+    this.byHandle.clear();
+    this.handleById.clear();
+    this.pendingHandles.clear();
+  }
+
+  values(): L1GeoEntry[] {
+    const merged = new Map<string, L1GeoEntry>();
+    for (const [id, entry] of this.byId) merged.set(id, entry);
+    for (const [handle, entry] of this.byHandle) {
+      const key = entry.accountId || `@${handle}`;
+      if (!merged.has(key)) merged.set(key, entry);
+    }
+    return Array.from(merged.values());
+  }
+
+  hydrate(entries: L1GeoEntry[]): void {
+    for (const entry of entries) this.set(entry);
+  }
+
+  set(raw: L1GeoEntry): void {
+    const handle = raw.handle.toLowerCase();
+    const entry: L1GeoEntry = { ...raw, handle };
+
+    if (entry.accountId) {
+      const prevHandle = this.handleById.get(entry.accountId);
+      if (prevHandle && prevHandle !== handle) {
+        const mapped = this.byHandle.get(prevHandle);
+        if (mapped && mapped.accountId === entry.accountId) {
+          this.byHandle.delete(prevHandle);
+        }
+      }
+      const existing = this.byId.get(entry.accountId);
+      const chosen = pickBetterL1(existing, entry);
+      this.byId.delete(entry.accountId);
+      this.byId.set(entry.accountId, chosen);
+      if (chosen.handle) {
+        this.handleById.set(chosen.accountId, chosen.handle);
+        const existingAlias = this.byHandle.get(chosen.handle);
+        // If handle moved to a new numeric account, overwrite; otherwise keep better
+        if (!existingAlias || (NUMERIC_ID_RE.test(chosen.accountId) && NUMERIC_ID_RE.test(existingAlias.accountId) && existingAlias.accountId !== chosen.accountId)) {
+          this.byHandle.delete(chosen.handle);
+          this.byHandle.set(chosen.handle, chosen);
+        } else {
+          this.byHandle.delete(chosen.handle);
+          this.byHandle.set(chosen.handle, pickBetterL1(existingAlias, chosen));
+        }
+      }
+    } else if (handle) {
+      const existingAlias = this.byHandle.get(handle);
+      const chosen = pickBetterL1(existingAlias, entry);
+      this.byHandle.delete(handle);
+      this.byHandle.set(handle, chosen);
+    }
+
+    if (handle) this.pendingHandles.delete(handle);
+    this.enforceLimit();
+  }
+
+  setFromGeoMetadata(geo: GeoMetadata): void {
+    this.set(toL1GeoEntry(geo));
+  }
+
+  markPending(handle: string, now = Date.now()): void {
+    const norm = handle.toLowerCase();
+    if (VALID_HANDLE_RE.test(norm)) {
+      this.pendingHandles.set(norm, now);
+      if (this.pendingHandles.size > 1000) {
+        this.pendingHandles.delete(this.pendingHandles.keys().next().value!);
+      }
+    }
+  }
+
+  clearPending(handle: string): void {
+    this.pendingHandles.delete(handle.toLowerCase());
+  }
+
+  isPending(handle: string, now = Date.now()): boolean {
+    const norm = handle.toLowerCase();
+    const ts = this.pendingHandles.get(norm);
+    if (!ts) return false;
+    if (now - ts > 45_000) {
+      this.pendingHandles.delete(norm);
+      return false;
+    }
+    return true;
+  }
+
+  get(accountId?: string | null, handle?: string | null): L1GeoEntry | null {
+    const id = accountId ? String(accountId) : '';
+    const normHandle = handle ? handle.toLowerCase() : '';
+    const byPrimary = id ? this.byId.get(id) : undefined;
+    const bySecondary = normHandle ? this.byHandle.get(normHandle) : undefined;
+    if (
+      bySecondary &&
+      NUMERIC_ID_RE.test(bySecondary.accountId) &&
+      NUMERIC_ID_RE.test(id) &&
+      bySecondary.accountId !== id
+    ) {
+      return byPrimary ?? null;
+    }
+    if (byPrimary && bySecondary) return pickBetterL1(byPrimary, bySecondary);
+    return byPrimary ?? bySecondary ?? null;
+  }
+
+  classify(
+    accountId: string | null | undefined,
+    handle: string | null | undefined,
+    country: CountrySettings,
+    now = Date.now(),
+  ): CountryClassification {
+    const normHandle = handle ? handle.toLowerCase() : '';
+    const entry = this.get(accountId, normHandle);
+    const rules = compileCountryRules(country);
+
+    if (!rules.rulesActive) {
+      return {
+        status: entry?.provenance === 'platform_inferred' && entry.nextRefreshAt > now ? 'allowed' : 'unknown',
+        entry,
+        reason: null,
+        needsLookup: false,
+      };
+    }
+
+    const validHandle = Boolean(normHandle && VALID_HANDLE_RE.test(normHandle) && normHandle !== 'unknown');
+    const canLookup = Boolean(rules.lookupPlatform && validHandle);
+
+    if (!entry) {
+      const pending = validHandle && this.isPending(normHandle, now);
+      return {
+        status: pending ? 'pending' : 'unknown',
+        entry: null,
+        reason: checkLocationRule(null, country),
+        needsLookup: canLookup && !pending,
+      };
+    }
+
+    const isNegativelyCached = Boolean(entry.negativeUntil && entry.negativeUntil > now);
+    const isFreshPlatform = entry.provenance === 'platform_inferred' && entry.nextRefreshAt > now;
+    const isStalePlatform = entry.provenance === 'platform_inferred' && entry.nextRefreshAt <= now;
+    const failureCooldownMs = entry.consecutiveFailures > 0
+      ? Math.min(15 * 60_000, 15_000 * 2 ** Math.min(entry.consecutiveFailures - 1, 6))
+      : 0;
+    const isTempFailed = Boolean(
+      entry.lastFailureAt && entry.lastFailureAt + failureCooldownMs > now,
+    );
+
+    const ruleReason = checkLocationRule(entry, country);
+    const code = entry.code && !entry.code.startsWith('RAW:') ? entry.code : null;
+    const isExplicitCountryOrRegionBlock = Boolean(
+      (entry.macroRegion && rules.blockedRegionsSet.has(entry.macroRegion)) ||
+      (code && rules.excludedSet.has(code)),
+    );
+
+    // Explicitly excluded country/region or un-clearable overlapping region with fresh platform metadata
+    if (ruleReason) {
+      if (isExplicitCountryOrRegionBlock) {
+        return {
+          status: 'excluded',
+          entry,
+          reason: ruleReason,
+          needsLookup: canLookup && !isFreshPlatform && !isNegativelyCached && !isTempFailed && !this.isPending(normHandle, now),
+        };
+      }
+      if (isFreshPlatform && code) {
+        // E.g. REG:south_asia when IN is excluded, or locationAccurate: false
+        return {
+          status: 'excluded',
+          entry,
+          reason: ruleReason,
+          needsLookup: false,
+        };
+      }
+      if (validHandle && this.isPending(normHandle, now)) {
+        return { status: 'pending', entry, reason: ruleReason, needsLookup: false };
+      }
+      if (isNegativelyCached) {
+        return { status: 'unavailable', entry, reason: ruleReason, needsLookup: false };
+      }
+      if (isTempFailed) {
+        return { status: 'temp_failure', entry, reason: ruleReason, needsLookup: false };
+      }
+      if (isStalePlatform) {
+        return { status: 'stale', entry, reason: ruleReason, needsLookup: canLookup };
+      }
+      return {
+        status: 'unknown',
+        entry,
+        reason: ruleReason,
+        needsLookup: canLookup,
+      };
+    }
+
+    // Passed rule check
+    if (isStalePlatform) {
+      return {
+        status: 'stale',
+        entry,
+        reason: null,
+        needsLookup: canLookup && !isNegativelyCached && !isTempFailed && !this.isPending(normHandle, now),
+      };
+    }
+    if (entry.provenance === 'platform_inferred' || (!country.lookupPlatformMetadata && entry.provenance === 'profile_self_reported')) {
+      return {
+        status: 'allowed',
+        entry,
+        reason: null,
+        needsLookup: false,
+      };
+    }
+    // Self-reported or unknown passed because requireConfirmedLocation=false and unknownPolicy!='hide'
+    if (validHandle && this.isPending(normHandle, now)) {
+      return { status: 'pending', entry, reason: null, needsLookup: false };
+    }
+    if (isNegativelyCached) {
+      return { status: 'unavailable', entry, reason: null, needsLookup: false };
+    }
+    if (isTempFailed) {
+      return { status: 'temp_failure', entry, reason: null, needsLookup: false };
+    }
+    return {
+      status: 'unknown',
+      entry,
+      reason: null,
+      needsLookup: canLookup,
+    };
+  }
+
+  private enforceLimit(): void {
+    while (this.byId.size > this.maxEntries) {
+      const oldestKey = this.byId.keys().next().value;
+      if (!oldestKey) break;
+      const old = this.byId.get(oldestKey);
+      this.byId.delete(oldestKey);
+      if (old?.handle) {
+        const alias = this.byHandle.get(old.handle);
+        if (alias?.accountId === oldestKey) this.byHandle.delete(old.handle);
+        this.handleById.delete(oldestKey);
+      }
+    }
+    while (this.byHandle.size > this.maxEntries) {
+      const oldestHandle = this.byHandle.keys().next().value;
+      if (!oldestHandle) break;
+      this.byHandle.delete(oldestHandle);
+    }
+  }
+}
+
+export interface BatchPostAuthors {
+  id: string;
+  isPromoted?: boolean;
+  authors: Array<{ id: string; handle: string }>;
+}
+
+export type PreRenderVerdict = 'allow' | 'block_ad' | 'block_account' | 'block_country' | 'withhold_strict';
+
+export function evaluatePostPreRender(
+  post: BatchPostAuthors,
+  config: PreRenderFilterConfig,
+  cache: L1CountryCache,
+  now = Date.now(),
+): {
+  verdict: PreRenderVerdict;
+  reason: string | null;
+  unknownAuthors: Array<{ id: string; handle: string }>;
+  cacheHits: number;
+  cacheMisses: number;
+} {
+  if (!config.filterEnabled) {
+    return { verdict: 'allow', reason: null, unknownAuthors: [], cacheHits: 0, cacheMisses: 0 };
+  }
+  if (config.hideAdsPromotions && post.isPromoted) {
+    return { verdict: 'block_ad', reason: 'Paid ad on X', unknownAuthors: [], cacheHits: 0, cacheMisses: 0 };
+  }
+  const primaryHandle = post.authors[0]?.handle.toLowerCase() || '';
+  if (
+    primaryHandle &&
+    (config.blockedHandles.includes(primaryHandle) || config.blockedOverrideHandles.includes(primaryHandle))
+  ) {
+    return { verdict: 'block_account', reason: 'Blocked account @' + primaryHandle, unknownAuthors: [], cacheHits: 0, cacheMisses: 0 };
+  }
+
+  const rules = compileCountryRules(config.country);
+  if (!rules.rulesActive) {
+    return { verdict: 'allow', reason: null, unknownAuthors: [], cacheHits: 0, cacheMisses: 0 };
+  }
+
+  const mode: CountryFilteringMode = config.country.filteringMode ?? 'smooth';
+  const unknownAuthors: Array<{ id: string; handle: string }> = [];
+  let hasUnresolved = false;
+  let unresolvedReason: string | null = null;
+  let cacheHits = 0;
+  let cacheMisses = 0;
+
+  for (const author of post.authors) {
+    const cls = cache.classify(author.id, author.handle, config.country, now);
+    if (cls.status === 'allowed' || cls.status === 'excluded' || cls.status === 'unavailable') cacheHits++;
+    else cacheMisses++;
+    if (cls.status === 'excluded') {
+      const suffix = author.handle !== primaryHandle ? ` (@${author.handle})` : '';
+      return {
+        verdict: 'block_country',
+        reason: (cls.reason || 'Excluded country/region') + suffix,
+        unknownAuthors: [],
+        cacheHits,
+        cacheMisses,
+      };
+    }
+    if (cls.needsLookup && VALID_HANDLE_RE.test(author.handle.toLowerCase())) {
+      unknownAuthors.push({ id: author.id, handle: author.handle.toLowerCase() });
+    }
+    if (cls.status !== 'allowed') {
+      // Check if unavailable/unknown/pending/temp_failure/stale must be withheld in strict mode
+      if (mode === 'strict') {
+        if (cls.status === 'unavailable' && cls.reason) {
+          // Confirmed unavailable and policy blocks unknown/requires confirmed
+          return {
+            verdict: 'block_country',
+            reason: cls.reason + (author.handle !== primaryHandle ? ` (@${author.handle})` : ''),
+            unknownAuthors: [],
+            cacheHits,
+            cacheMisses,
+          };
+        }
+        // If stale but previously confirmed allowed, allow smoothly in strict mode while refreshing in background
+        if (cls.status === 'stale' && !cls.reason) {
+          continue;
+        }
+        hasUnresolved = true;
+        unresolvedReason = unresolvedReason || cls.reason;
+      } else {
+        // Smooth mode: if unavailable & unknownPolicy === 'hide' (not just pending lookup), hide it;
+        // otherwise let unknown pass while async L3 verifies.
+        if (cls.status === 'unavailable' && config.country.unknownPolicy === 'hide') {
+          return {
+            verdict: 'block_country',
+            reason: cls.reason || 'Unknown location hidden by preference',
+            unknownAuthors: [],
+            cacheHits,
+            cacheMisses,
+          };
+        }
+      }
+    }
+  }
+
+  if (mode === 'strict' && hasUnresolved) {
+    return {
+      verdict: 'withhold_strict',
+      reason: unresolvedReason || 'Awaiting country verification',
+      unknownAuthors,
+      cacheHits,
+      cacheMisses,
+    };
+  }
+
+  return { verdict: 'allow', reason: null, unknownAuthors, cacheHits, cacheMisses };
+}

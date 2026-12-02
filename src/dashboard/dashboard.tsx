@@ -1474,6 +1474,19 @@ function DashboardApp() {
                   />
                   <span>Active Search Collection for Custom Interests</span>
                 </label>
+                <label class="xa-check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(prefs.engine.diagnosticsEnabled)}
+                    onChange={(e) =>
+                      void commitPrefs({
+                        ...prefs,
+                        engine: { ...prefs.engine, diagnosticsEnabled: (e.target as HTMLInputElement).checked },
+                      })
+                    }
+                  />
+                  <span>Developer Performance Diagnostics (Performance API & Cache Telemetry)</span>
+                </label>
               </div>
 
               <div class="xa-grid-2">

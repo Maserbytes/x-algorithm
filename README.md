@@ -10,10 +10,10 @@ No backend, no subscription, no paid API, and no dependency on X Analytics, X Pu
 
 ## How it works
 
-1. A small content script watches the posts X already renders on `x.com/home`.
-2. Visible posts are sent to the background service worker, which classifies topics, detects ragebait, resolves honest geographic metadata, applies your filters, and returns keep/hide decisions.
-3. Posts that fail your rules are hidden in place. Your X feed, interactions, and layout otherwise stay exactly as they are.
-4. Turning the switch off instantly restores every hidden post and pauses evaluation.
+1. An in-page bridge (`x-bridge.ts`) intercepts X's GraphQL `fetch` and `XMLHttpRequest` timeline responses and filters out confirmed excluded countries, blocked handles, and paid ads **before X renders them**, using a hydrated in-memory L1 country cache.
+2. In **Smooth mode** (default), unknown authors pass cleanly without stalling native scrolling while a coordinated background scheduler resolves their `Account Based In` metadata and syncs updates (`L1`/`L2`) across all open X tabs. In **Strict mode**, unverified posts are withheld from rendering in a candidate buffer with pagination-loop protection.
+3. A slim DOM companion (`timeline-app.tsx`) handles Smooth-mode newly resolved exclusions via targeted handle indexes, unsupported-schema fallbacks, AI-content/ragebait checks, and freeze/restore.
+4. Turning the switch off restores DOM-hidden posts immediately and offers a one-click reload hint if posts were stripped pre-render.
 
 The engine is the same local stack as before — semantic encoder, 11-category ragebait shield, country rules, adaptive learner — but the UI is deliberately small.
 
@@ -72,19 +72,19 @@ Defaults are intentionally mild: ads/promotional spam, suspected AI spam, giveaw
 
 | Module | File(s) | Responsibility |
 |---|---|---|
-| In-place feed filter | `src/content/timeline-app.tsx`, `src/content/timeline.css` | Parses visible X cards, applies hide/show, owns the On/Off control. ~9.1 KB JS / 1.3 KB CSS. |
-| X bridge | `src/injected/x-bridge.ts`, `src/content/page-bridge.ts` | Live GraphQL discovery, optional collection, geo lookups, RPC bridge, passive interaction observer |
+| Pre-render network filter | `src/injected/x-bridge.ts`, `src/injected/timeline-transformer.ts` | Intercepts `fetch` & `XHR`, transforms GraphQL timeline payloads from L1 cache pre-render, handles Strict candidate buffer |
+| Country metadata & scheduler | `src/geo/country-cache.ts`, `src/geo/lookup-scheduler.ts`, `src/geo/countries.ts` | L1/L2/L3 cache state machine, O(1) compiled rules, coordinated multi-tab adaptive lookup scheduler |
+| DOM companion & bridge | `src/content/timeline-app.tsx`, `src/content/page-bridge.ts`, `src/content/timeline.css`, `src/content/native-ads.ts` | Fast `chrome.storage` L1 hydration, scoped observer, O(1) handle-indexed DOM updates, AI/ragebait/ad controls, On/Off pill |
+| Diagnostics | `src/diagnostics/perf-diagnostics.ts` | Opt-in Performance API timings, long-task observer, cache & pagination telemetry |
 | Candidate parser | `src/collector/graphql-parser.ts` | Normalizes X GraphQL payloads |
-| Local database | `src/storage/db.ts` | IndexedDB stores for posts, analyses, embeddings, clusters, geo, feedback, prefs, telemetry |
-| Semantic engine | `src/ml/semantic-engine.ts`, `src/ml/local-encoder.ts`, `src/ml/topics-taxonomy.ts`, `src/ml/clustering.ts` | 256-dim local embeddings, topics, custom interests, clusters |
+| Local database | `src/storage/db.ts` | IndexedDB stores (`XAlgorithmDB`) + compact `chrome.storage.local` L1 geo mirror |
+| Semantic & AI engines | `src/ml/semantic-engine.ts`, `src/ml/local-encoder.ts`, `src/ml/topics-taxonomy.ts`, `src/ml/clustering.ts`, `src/ml/ai-content.ts` | 256-dim local embeddings, topics, custom interests, clusters, AI-content detection |
 | Optional neural embeddings | `src/ml/ml.worker.ts`, `src/offscreen/offscreen.ts` | Transformers.js feature extraction, WebGPU → WASM fallback, lazy-loaded only when selected |
 | Ragebait detection | `src/ml/ragebait-detector.ts` | 11 manipulation categories with satire/criticism preservation |
-| Geography | `src/geo/countries.ts` | 250 countries, explicit provenance, no fabricated nationality |
 | Ranking & filters | `src/ranking/ranker.ts`, `src/filters/filter-engine.ts` | Explainable scoring, MMR diversity, explicit filters |
 | Learner & analytics | `src/learning/adaptive-learner.ts`, `src/analytics/analytics-engine.ts` | Passive signals and real before/after metrics |
-| Background | `src/background/service-worker.ts` | Message router, `xalg:evaluate_posts`, analysis, alarms, presets, pruning |
-| Popup | `src/popup/` | All controls in one window: Feed, Countries, Filters, Ranking, More |
-| Dashboard | `src/dashboard/` | Optional full analytics and advanced detail view |
+| Background | `src/background/service-worker.ts` | Message router, L1/L2 sync, coordinated L3 scheduler, background content/AI analysis, alarms, pruning |
+| Popup & Dashboard | `src/popup/`, `src/dashboard/`, `src/ui/` | Smooth/Strict mode, diagnostics toggle, Countries, Filters, Ranking, Analytics |
 
 ---
 
