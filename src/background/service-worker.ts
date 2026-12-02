@@ -18,6 +18,7 @@ import {
   getLearnedInterests,
   loadAllPresets,
   loadL1GeoTuplesFromStorage,
+  loadLookupBudgetHistoryFromStorage,
   loadPreferences,
   loadRateLimitUntilFromStorage,
   pruneStorage,
@@ -25,6 +26,7 @@ import {
   saveCustomPresets,
   saveFilteredLog,
   saveL1GeoTuplesToStorage,
+  saveLookupBudgetHistoryToStorage,
   savePreferences,
   saveRateLimitUntilToStorage,
   updatePostViewerState,
@@ -68,10 +70,17 @@ import type {
 let prefsCache: UserPreferences | null = null;
 let offscreenCreating: Promise<void> | null = null;
 let rateLimitedUntil = 0;
-const swL1Cache = new L1CountryCache(5000);
+let timelineRateLimitUntil = 0;
+const swL1Cache = new L1CountryCache(10_000);
 let l1HydratePromise: Promise<void> | null = null;
 let l1Revision = 1;
 let l1PersistTimer: ReturnType<typeof setTimeout> | null = null;
+let budgetPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingBudgetHistory: number[] | null = null;
+let l2CacheHits = 0;
+let aboutRateLimitEvents = 0;
+let otherRateLimitEvents = 0;
+let nativeAboutEvents = 0;
 const ingestedPostSignatures = new Map<string, string>();
 const pendingGeoDbWrites = new Map<string, GeoMetadata>();
 let geoDbFlushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -109,13 +118,19 @@ async function ensureL1Hydrated(): Promise<void> {
   if (l1HydratePromise) return l1HydratePromise;
   l1HydratePromise = (async () => {
     try {
-      const [storedL1, persistedRl] = await Promise.all([
+      const [storedL1, persistedRl, persistedHistory, prefs] = await Promise.all([
         loadL1GeoTuplesFromStorage().catch(() => ({ revision: 0, tuples: [] })),
         loadRateLimitUntilFromStorage().catch(() => 0),
+        loadLookupBudgetHistoryFromStorage().catch(() => []),
+        getPrefs().catch(() => null),
       ]);
+      if (prefs) swL1Cache.setProtectedCountry(prefs.country);
       if (storedL1.tuples.length) {
         swL1Cache.hydrate(decodeL1Tuples(storedL1.tuples));
         l1Revision = Math.max(l1Revision, storedL1.revision || 1);
+      }
+      if (persistedHistory.length) {
+        scheduler.hydrateDispatchHistory(persistedHistory);
       }
       if (persistedRl > rateLimitedUntil) {
         rateLimitedUntil = persistedRl;
@@ -143,7 +158,11 @@ async function flushL1Persist(): Promise<void> {
     clearTimeout(l1PersistTimer);
     l1PersistTimer = null;
   }
-  await saveL1GeoTuplesToStorage(l1Revision, encodeL1Tuples(swL1Cache.values())).catch(() => {});
+  const prefs = await getPrefs().catch(() => null);
+  await saveL1GeoTuplesToStorage(
+    l1Revision,
+    encodeL1Tuples(swL1Cache.values(), 8000, prefs?.country),
+  ).catch(() => {});
 }
 
 function scheduleL1Persist(): void {
@@ -151,6 +170,60 @@ function scheduleL1Persist(): void {
   l1PersistTimer = setTimeout(() => {
     void flushL1Persist();
   }, 40);
+}
+
+function scheduleBudgetPersist(history: number[]): void {
+  pendingBudgetHistory = history;
+  if (budgetPersistTimer) return;
+  budgetPersistTimer = setTimeout(() => {
+    budgetPersistTimer = null;
+    if (pendingBudgetHistory) {
+      const toSave = pendingBudgetHistory;
+      pendingBudgetHistory = null;
+      void saveLookupBudgetHistoryToStorage(toSave).catch(() => {});
+    }
+  }, 400);
+}
+
+async function rehydrateMissingFromL2(
+  candidates: Array<{ id?: string; handle: string }>,
+  country: UserPreferences['country'],
+  now = Date.now(),
+): Promise<void> {
+  if (typeof indexedDB === 'undefined' || !candidates.length) return;
+  const missing: Array<{ id: string; handle: string }> = [];
+  const seen = new Set<string>();
+  for (const item of candidates) {
+    const handle = String(item.handle || '').toLowerCase();
+    if (!handle || handle === 'unknown') continue;
+    const key = `${item.id || ''}:${handle}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const entry = swL1Cache.get(item.id, handle);
+    if (!entry || (entry.provenance !== 'platform_inferred' && swL1Cache.classify(item.id, handle, country, now).needsLookup)) {
+      missing.push({ id: item.id || `handle:${handle}`, handle });
+    }
+  }
+  if (!missing.length) return;
+  const dbMap = await getGeoMetadataForAccounts(missing).catch(() => new Map<string, GeoMetadata>());
+  if (!dbMap.size) return;
+  const recovered: L1GeoEntry[] = [];
+  const seenAccountIds = new Set<string>();
+  for (const geo of dbMap.values()) {
+    const k = `${geo.accountId}:${geo.handle}`;
+    if (seenAccountIds.has(k)) continue;
+    seenAccountIds.add(k);
+    const l1 = toL1GeoEntry(geo);
+    const current = swL1Cache.get(l1.accountId, l1.handle);
+    if (!current || (l1.provenance === 'platform_inferred' && current.provenance !== 'platform_inferred') || l1.updatedAt > current.updatedAt) {
+      swL1Cache.set(l1);
+      recovered.push(l1);
+      l2CacheHits++;
+    }
+  }
+  if (recovered.length) {
+    await publishGeoUpdates(recovered);
+  }
 }
 
 async function publishGeoUpdates(entries: L1GeoEntry[]): Promise<void> {
@@ -163,7 +236,34 @@ async function publishGeoUpdates(entries: L1GeoEntry[]): Promise<void> {
 }
 
 const scheduler = new GeoLookupScheduler({
+  maxConcurrency: 1,
+  minIntervalMs: 2400,
+  rollingShortWindowMs: 60_000,
+  rollingShortLimit: 10,
+  rollingLongWindowMs: 15 * 60_000,
+  rollingLongLimit: 45,
+  rateLimitFallbackMs: 10 * 60_000,
+  onDispatch: (history) => {
+    scheduleBudgetPersist(history);
+  },
   execute: async (handle, preferredTabIds) => {
+    await ensureL1Hydrated();
+    const prefs = await getPrefs();
+    await rehydrateMissingFromL2([{ handle }], prefs.country, Date.now());
+    const cached = swL1Cache.get(null, handle);
+    if (cached && cached.provenance === 'platform_inferred' && cached.nextRefreshAt > Date.now()) {
+      return {
+        ok: true,
+        status: 200,
+        fromCache: true,
+        about: {
+          accountId: cached.accountId,
+          handle: cached.handle,
+          accountBasedIn: cached.label || cached.code || '',
+          locationAccurate: cached.locationAccurate,
+        },
+      };
+    }
     if (typeof chrome === 'undefined' || !chrome.tabs?.query) {
       return { ok: false, status: 0, error: 'Tabs API unavailable' };
     }
@@ -233,7 +333,7 @@ const scheduler = new GeoLookupScheduler({
       return;
     }
 
-    if (outcome.outcome === 'temp_failure') {
+    if (outcome.outcome === 'temp_failure' || outcome.outcome === 'rate_limited') {
       const failures = (existing?.consecutiveFailures || 0) + (outcome.consecutiveFailures || 1);
       const entry: L1GeoEntry = existing
         ? { ...existing, lastFailureAt: now, consecutiveFailures: failures }
@@ -255,15 +355,19 @@ const scheduler = new GeoLookupScheduler({
     }
   },
   onRateLimit: (backoffUntil, status) => {
+    aboutRateLimitEvents++;
     rateLimitedUntil = Math.max(rateLimitedUntil, backoffUntil);
     void saveRateLimitUntilToStorage(rateLimitedUntil).catch(() => {});
-    void addTelemetry('warn', 'collector', `X rate limit (${status}) paused country lookups until ${new Date(rateLimitedUntil).toISOString()}`).catch(() => {});
-    void broadcastToXTabs('xalg:rate_limit_updated', { rateLimitedUntil });
+    void addTelemetry('warn', 'collector', `AboutAccountQuery rate limit (${status}) paused country lookups until ${new Date(rateLimitedUntil).toISOString()}`).catch(() => {});
+    void broadcastToXTabs('xalg:rate_limit_updated', {
+      rateLimitedUntil,
+      schedulerStats: scheduler.stats(),
+    });
   },
 });
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
-  chrome.tabs.onRemoved.addListener((tabId) => scheduler.cancelTab(tabId));
+  chrome.tabs.onRemoved.addListener((tabId) => scheduler.resetTab(tabId));
 }
 
 if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
@@ -607,10 +711,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'xalg:get_bootstrap') {
       await ensureL1Hydrated();
+      swL1Cache.setProtectedCountry(prefs.country);
+      if (tabId >= 0) scheduler.resetTab(tabId);
       return {
         ok: true,
         prefs,
-        tuples: encodeL1Tuples(swL1Cache.values()),
+        tuples: encodeL1Tuples(swL1Cache.values(), 8000, prefs.country),
         l1Revision,
         rateLimitedUntil,
         schedulerStats: scheduler.stats(),
@@ -623,6 +729,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         l1Size: swL1Cache.size,
         l1Revision,
         rateLimitedUntil,
+        timelineRateLimitUntil,
+        l2CacheHits,
+        aboutRateLimitEvents,
+        otherRateLimitEvents,
+        nativeAboutEvents,
         scheduler: scheduler.stats(),
         idbTransactions: getIdbTransactionCount(),
       };
@@ -630,11 +741,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'xalg:enqueue_geo_lookups') {
       await ensureL1Hydrated();
-      if (!prefs.filterEnabled || !prefs.country.lookupPlatformMetadata) return { ok: true, queued: 0 };
+      if (!prefs.filterEnabled || !prefs.country.lookupPlatformMetadata) {
+        return { ok: true, queued: 0, stats: scheduler.stats() };
+      }
       const items = (message.payload?.items || []) as Array<{ handle: string; accountId?: string; priority?: LookupPriority }>;
       const generation = Number(message.payload?.generation) || 1;
+      const sessionEpoch = typeof message.payload?.sessionEpoch === 'string' ? message.payload.sessionEpoch : undefined;
       const now = Date.now();
-      const filtered: Array<{ handle: string; accountId?: string; priority: LookupPriority; tabId: number; generation: number }> = [];
+      await rehydrateMissingFromL2(items.map((i) => ({ id: i.accountId, handle: i.handle })), prefs.country, now);
+      const filtered: Array<{ handle: string; accountId?: string; priority: LookupPriority; tabId: number; generation: number; sessionEpoch?: string }> = [];
       for (const item of items) {
         const handle = String(item.handle || '').toLowerCase();
         if (!handle) continue;
@@ -646,6 +761,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             priority: item.priority === 'viewport' ? 'viewport' : 'batch',
             tabId,
             generation,
+            sessionEpoch,
           });
         }
       }
@@ -654,9 +770,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'xalg:cancel_tab_lookups') {
-      const generation = message.payload?.generation !== undefined ? Number(message.payload.generation) : undefined;
-      scheduler.cancelTab(tabId, generation);
+      if (message.payload?.reset) {
+        scheduler.resetTab(tabId);
+      } else {
+        const generation = message.payload?.generation !== undefined ? Number(message.payload.generation) : undefined;
+        scheduler.cancelTab(tabId, generation);
+      }
       return { ok: true };
+    }
+
+    if (type === 'xalg:native_about_started') {
+      nativeAboutEvents++;
+      scheduler.pauseForNative(12_000);
+      void broadcastToXTabs('xalg:rate_limit_updated', {
+        rateLimitedUntil,
+        schedulerStats: scheduler.stats(),
+      });
+      return { ok: true, schedulerStats: scheduler.stats() };
     }
 
     if (type === 'xalg:ingest_timeline_bg') {
@@ -742,6 +872,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       if (prefs.filterEnabled && prefs.country.lookupPlatformMetadata && unknownAuthors.length) {
         const now = Date.now();
+        await rehydrateMissingFromL2(unknownAuthors, prefs.country, now);
+        const sessionEpoch = typeof (message.payload as any)?.sessionEpoch === 'string'
+          ? String((message.payload as any).sessionEpoch)
+          : undefined;
         const items = unknownAuthors
           .filter((a) => swL1Cache.classify(a.id, a.handle, prefs.country, now).needsLookup)
           .map((a) => ({
@@ -750,6 +884,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             priority: 'batch' as const,
             tabId,
             generation,
+            sessionEpoch,
           }));
         if (items.length) scheduler.enqueue(items);
       }
@@ -941,16 +1076,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'xalg:rate_limit') {
-      rateLimitedUntil = Math.max(rateLimitedUntil, Number(message.payload?.retryAt) || Date.now() + 600_000);
-      scheduler.setExternalBackoff(rateLimitedUntil);
-      void saveRateLimitUntilToStorage(rateLimitedUntil).catch(() => {});
-      await addTelemetry('warn', 'collector', `X rate limit hit on ${message.payload?.opName || 'API'}`);
+      const opName = String(message.payload?.opName || 'API');
+      const retryAt = Number(message.payload?.retryAt) || Date.now() + 600_000;
+      if (opName === 'AboutAccountQuery') {
+        aboutRateLimitEvents++;
+        rateLimitedUntil = Math.max(rateLimitedUntil, retryAt);
+        scheduler.setExternalBackoff(rateLimitedUntil);
+        void saveRateLimitUntilToStorage(rateLimitedUntil).catch(() => {});
+        void broadcastToXTabs('xalg:rate_limit_updated', {
+          rateLimitedUntil,
+          schedulerStats: scheduler.stats(),
+        });
+        await addTelemetry('warn', 'collector', `X rate limit hit on ${opName}`);
+        return { ok: true, rateLimitedUntil };
+      }
+      otherRateLimitEvents++;
+      if (opName.includes('Timeline') || opName === 'SearchTimeline' || opName === 'TweetDetail') {
+        timelineRateLimitUntil = Math.max(timelineRateLimitUntil, retryAt);
+      }
+      await addTelemetry('warn', 'collector', `Non-geo X rate limit (429) on ${opName} ignored for country lookup circuit breaker`);
       return { ok: true, rateLimitedUntil };
     }
 
     if (type === 'xalg:refresh_sources' || type === 'xalg:restore_timeline') {
       const refreshSources = type === 'xalg:refresh_sources';
-      if (refreshSources && Date.now() < rateLimitedUntil) return { ok: false, error: 'X has paused requests temporarily' };
+      if (refreshSources && Date.now() < timelineRateLimitUntil) return { ok: false, error: 'X has paused requests temporarily' };
       const tabs = await chrome.tabs.query({ url: ['https://x.com/*', 'https://twitter.com/*'] });
       const tab = tabs.find((candidate) => candidate.active) ?? tabs[0];
       if (tab?.id == null) return { ok: false, error: 'Open an X feed to use this control' };
@@ -1088,7 +1238,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (type === 'xalg:update_preferences') {
       const next = message.payload as UserPreferences;
       prefsCache = next;
+      swL1Cache.setProtectedCountry(next.country);
       if (!next.filterEnabled || !next.country.lookupPlatformMetadata) scheduler.clear();
+      scheduleL1Persist();
       await savePreferences(next);
       await broadcastToXTabs('xalg:prefs_updated', next);
       return { ok: true };

@@ -97,7 +97,7 @@ let onTimelineFallback: ((info: { source: FeedSource; opName: string }) => void)
 let onStrictBufferStatus: ((status: StrictBufferStatus) => void) | null = null;
 let onL1Delta: ((tuples: CompactL1Tuple[], revision: number) => void) | null = null;
 let onPrefsUpdated: ((prefs: UserPreferences) => void) | null = null;
-let onRateLimitUpdated: ((until: number) => void) | null = null;
+let onRateLimitUpdated: ((until: number, stats?: any) => void) | null = null;
 
 export function registerBridgeCallbacks(callbacks: {
   onPromotedPosts?: (ids: string[]) => void;
@@ -106,7 +106,7 @@ export function registerBridgeCallbacks(callbacks: {
   onStrictBufferStatus?: (status: StrictBufferStatus) => void;
   onL1Delta?: (tuples: CompactL1Tuple[], revision: number) => void;
   onPrefsUpdated?: (prefs: UserPreferences) => void;
-  onRateLimitUpdated?: (until: number) => void;
+  onRateLimitUpdated?: (until: number, stats?: any) => void;
 }): void {
   onPromotedPosts = callbacks.onPromotedPosts || null;
   onTimelineCaptured = callbacks.onTimelineCaptured || null;
@@ -168,6 +168,12 @@ export function setupPageBridgeListeners(): void {
 
     if (msg.type === 'rate_limit') {
       void sendBg('xalg:rate_limit', msg.payload);
+      return;
+    }
+
+    if (msg.type === 'native_about_started') {
+      void sendBg('xalg:native_about_started', msg.payload);
+      return;
     }
   });
 
@@ -183,7 +189,7 @@ export function setupPageBridgeListeners(): void {
       return;
     }
     if (message?.type === 'xalg:rate_limit_updated') {
-      onRateLimitUpdated?.(Number(message.payload?.rateLimitedUntil) || 0);
+      onRateLimitUpdated?.(Number(message.payload?.rateLimitedUntil) || 0, message.payload?.schedulerStats);
       return;
     }
     if (message?.type === 'xalg:run_geo_lookup' && typeof message.handle === 'string') {

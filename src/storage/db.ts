@@ -548,6 +548,22 @@ export const PREFS_KEY = 'x_algorithm_preferences_v1';
 const CUSTOM_PRESETS_KEY = 'x_algorithm_custom_presets_v1';
 export const L1_GEO_STORAGE_KEY = 'x_algorithm_l1_geo_v1';
 export const RATE_LIMIT_STORAGE_KEY = 'x_algorithm_rate_limit_v1';
+export const LOOKUP_BUDGET_STORAGE_KEY = 'x_algorithm_lookup_budget_v1';
+
+export async function loadLookupBudgetHistoryFromStorage(): Promise<number[]> {
+  if (hasChromeStorage()) {
+    const res = await chrome.storage.local.get(LOOKUP_BUDGET_STORAGE_KEY);
+    const raw = res?.[LOOKUP_BUDGET_STORAGE_KEY];
+    return Array.isArray(raw) ? raw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v)) : [];
+  }
+  return [];
+}
+
+export async function saveLookupBudgetHistoryToStorage(history: number[]): Promise<void> {
+  if (hasChromeStorage()) {
+    await chrome.storage.local.set({ [LOOKUP_BUDGET_STORAGE_KEY]: history.slice(-100) });
+  }
+}
 
 function hasChromeStorage(): boolean {
   return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);

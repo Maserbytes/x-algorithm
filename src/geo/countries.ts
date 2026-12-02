@@ -37,6 +37,116 @@ export const MACRO_REGIONS: Array<{ id: MacroRegionId; label: string; platformAl
   { id: 'antarctica', label: 'Antarctica', platformAliases: ['antarctica'] },
 ];
 
+export interface UmbrellaRegionDefinition {
+  label: string;
+  regions: MacroRegionId[];
+  /** Optional exact ISO country subset (e.g. West Asia covers Middle East + Caucasus, not Egypt/Morocco). */
+  countryCodes?: string[];
+}
+
+export const UMBRELLA_PLATFORM_REGIONS: Record<string, UmbrellaRegionDefinition> = {
+  africa: {
+    label: 'Africa',
+    regions: ['sub_saharan_africa', 'middle_east_north_africa'],
+    countryCodes: [
+      'NG', 'ZA', 'KE', 'GH', 'ET', 'TZ', 'UG', 'RW', 'BI', 'CD', 'CG', 'CM', 'CI', 'SN', 'ML',
+      'BF', 'NE', 'TD', 'SD', 'SS', 'ER', 'DJ', 'SO', 'ZM', 'ZW', 'MW', 'MZ', 'AO', 'NA', 'BW',
+      'SZ', 'LS', 'MG', 'MU', 'SC', 'KM', 'CV', 'GW', 'GN', 'SL', 'LR', 'TG', 'BJ', 'MR', 'GM',
+      'GA', 'GQ', 'CF', 'ST', 'RE', 'YT', 'SH', 'EG', 'MA', 'DZ', 'TN', 'LY', 'EH',
+    ],
+  },
+  europe: {
+    label: 'Europe',
+    regions: ['western_europe', 'eastern_europe'],
+  },
+  northern_europe: {
+    label: 'Northern Europe',
+    regions: ['western_europe', 'eastern_europe'],
+  },
+  southern_europe: {
+    label: 'Southern Europe',
+    regions: ['western_europe', 'eastern_europe'],
+  },
+  central_europe: {
+    label: 'Central Europe',
+    regions: ['western_europe', 'eastern_europe'],
+  },
+  east_and_central_europe: {
+    label: 'East & Central Europe',
+    regions: ['eastern_europe', 'western_europe'],
+  },
+  east_central_europe: {
+    label: 'East & Central Europe',
+    regions: ['eastern_europe', 'western_europe'],
+  },
+  west_asia: {
+    label: 'West Asia',
+    regions: ['middle_east_north_africa', 'eastern_europe'],
+    countryCodes: [
+      'AE', 'SA', 'QA', 'KW', 'BH', 'OM', 'YE', 'IL', 'PS', 'JO', 'LB', 'SY', 'IQ', 'IR', 'TR',
+      'CY', 'GE', 'AM', 'AZ',
+    ],
+  },
+  western_asia: {
+    label: 'West Asia',
+    regions: ['middle_east_north_africa', 'eastern_europe'],
+    countryCodes: [
+      'AE', 'SA', 'QA', 'KW', 'BH', 'OM', 'YE', 'IL', 'PS', 'JO', 'LB', 'SY', 'IQ', 'IR', 'TR',
+      'CY', 'GE', 'AM', 'AZ',
+    ],
+  },
+  asia: {
+    label: 'Asia',
+    regions: ['south_asia', 'east_asia', 'southeast_asia', 'central_asia', 'middle_east_north_africa'],
+  },
+  east_and_southeast_asia: {
+    label: 'East & Southeast Asia',
+    regions: ['east_asia', 'southeast_asia'],
+  },
+  east_southeast_asia: {
+    label: 'East & Southeast Asia',
+    regions: ['east_asia', 'southeast_asia'],
+  },
+  central_and_south_asia: {
+    label: 'Central & South Asia',
+    regions: ['central_asia', 'south_asia'],
+  },
+  central_south_asia: {
+    label: 'Central & South Asia',
+    regions: ['central_asia', 'south_asia'],
+  },
+  americas: {
+    label: 'Americas',
+    regions: ['north_america', 'latin_america'],
+  },
+  south_america: {
+    label: 'South America',
+    regions: ['latin_america'],
+  },
+  central_america: {
+    label: 'Central America',
+    regions: ['latin_america'],
+  },
+  caribbean: {
+    label: 'Caribbean',
+    regions: ['latin_america'],
+  },
+};
+
+export function resolveUmbrellaPlatformRegions(codeOrLabel: string | null | undefined): UmbrellaRegionDefinition | null {
+  if (!codeOrLabel) return null;
+  const trimmed = codeOrLabel.trim();
+  if (!trimmed) return null;
+  const normalized = (trimmed.startsWith('RAW:') ? trimmed.slice(4) : trimmed)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!normalized) return null;
+  if (UMBRELLA_PLATFORM_REGIONS[normalized]) return UMBRELLA_PLATFORM_REGIONS[normalized];
+  const withoutAnd = normalized.replace(/_and_/g, '_');
+  return UMBRELLA_PLATFORM_REGIONS[withoutAnd] || null;
+}
+
 // Complete ISO-3166-1 alpha-2 mapping to macro-region (249 officially assigned codes)
 const REGION_CODES: Record<MacroRegionId, string[]> = {
   north_america: ['US', 'CA', 'BM', 'GL', 'PM'],

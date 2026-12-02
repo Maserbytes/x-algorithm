@@ -8,7 +8,7 @@
  * single On/Off toggle + honest status controls.
  */
 import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
-import { relatedLocationAuthors } from '../geo/countries';
+import { hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
 import {
   L1CountryCache,
   decodeL1Tuples,
@@ -47,13 +47,24 @@ const FROZEN_ATTR = 'data-xa-frozen';
 const MAX_CONTENT_BATCH = 20;
 const MAX_CARDS_PER_FRAME = 20;
 
-const l1Cache = new L1CountryCache(5000);
+const l1Cache = new L1CountryCache(10_000);
+const PAGE_SESSION_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const diagnostics = new PerfDiagnostics();
 const paidPostIds = new Set<string>();
+const domHiddenPostIds = new Set<string>();
 const dirtyAdCards = new Set<HTMLElement>();
 const dirtyCards = new Set<HTMLElement>();
 const articlesByHandle = new Map<string, Set<HTMLElement>>();
 const seenBatchPostKeys = new Map<string, string>();
+
+interface SchedulerStatusInfo {
+  rateLimited?: boolean;
+  budgetPaused?: boolean;
+  nativePaused?: boolean;
+  pausedUntil?: number;
+  backoffUntil?: number;
+  queued?: number;
+}
 
 let prefs: UserPreferences | null = null;
 let filterConfig: PreRenderFilterConfig | null = null;
@@ -69,6 +80,22 @@ let domHiddenCount = 0;
 let strictStatus: StrictBufferStatus = { readyCount: 0, pendingCount: 0, pausedCursor: false };
 let showedReloadHintForNetworkFilter = false;
 let fallbackActive = false;
+let rateLimitedUntil = 0;
+let schedulerStats: SchedulerStatusInfo | null = null;
+
+function formatPauseRemaining(until: number): string {
+  const sec = Math.max(1, Math.ceil((until - Date.now()) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.ceil(sec / 60);
+  return `${min}m`;
+}
+
+function isLookupPaused(now = Date.now()): boolean {
+  if (rateLimitedUntil > now) return true;
+  if (schedulerStats?.rateLimited && (schedulerStats.backoffUntil || 0) > now) return true;
+  if (schedulerStats?.budgetPaused && (schedulerStats.pausedUntil || 0) > now) return true;
+  return false;
+}
 
 interface CardState {
   post: PostCandidate;
@@ -332,6 +359,8 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
   if (verdict.collapseReason && article.hasAttribute('data-xa-user-revealed')) return;
 
   article.setAttribute(HIDDEN_ATTR, '1');
+  domHiddenPostIds.add(verdict.id);
+  if (domHiddenPostIds.size > 5000) domHiddenPostIds.delete(domHiddenPostIds.values().next().value!);
   article.toggleAttribute(LOCATION_HIDDEN, verdict.category === 'country');
   article.setAttribute('data-xa-reason', reason || 'Hidden by X Algorithm');
   if (verdict.collapseReason && !previous?.matches('.xa-reveal')) {
@@ -437,6 +466,10 @@ function observeViewportPriority(article: HTMLElement, authors: Array<{ handle: 
 
 function updateStatusControls(): void {
   domHiddenCount = document.querySelectorAll(ARTICLE + '[' + HIDDEN_ATTR + ']').length;
+  if (diagnostics.enabled) {
+    diagnostics.domHidden = domHiddenPostIds.size;
+    diagnostics.cacheSize = l1Cache.size;
+  }
   const totalHidden = networkBlockedCount + domHiddenCount;
   const toggle = document.getElementById(TOGGLE_ID);
   if (toggle) {
@@ -453,6 +486,11 @@ function updateStatusControls(): void {
   let pill = document.getElementById(STATUS_PILL_ID) as HTMLButtonElement | null;
   let pillText = '';
   let onPillClick: (() => void) | null = null;
+  const now = Date.now();
+  const rlActive = rateLimitedUntil > now || Boolean(schedulerStats?.rateLimited && (schedulerStats.backoffUntil || 0) > now);
+  const effectiveRlUntil = Math.max(rateLimitedUntil, schedulerStats?.backoffUntil || 0);
+  const budgetActive = !rlActive && Boolean(schedulerStats?.budgetPaused && (schedulerStats.pausedUntil || 0) > now);
+  const nativeActive = !rlActive && !budgetActive && Boolean(schedulerStats?.nativePaused);
 
   if (!enabled && showedReloadHintForNetworkFilter && networkBlockedCount > 0) {
     pillText = `Reload feed to restore ${networkBlockedCount} pre-filtered`;
@@ -465,8 +503,8 @@ function updateStatusControls(): void {
     if (strictStatus.readyCount > 0) {
       pillText = `${strictStatus.readyCount} verified ready · Refresh`;
       onPillClick = () => window.location.reload();
-    } else if (strictStatus.pausedCursor || strictStatus.pendingCount > 0) {
-      pillText = `Strict: verifying ${strictStatus.pendingCount || 'authors'}…`;
+    } else if (rlActive) {
+      pillText = `Strict: paused (rate limit · ${formatPauseRemaining(effectiveRlUntil)})`;
       onPillClick = () => {
         if (prefs) {
           void sendBg('xalg:update_preferences', {
@@ -475,6 +513,36 @@ function updateStatusControls(): void {
           });
         }
       };
+    } else if (budgetActive && schedulerStats?.pausedUntil) {
+      pillText = `Strict: paced (budget · ${formatPauseRemaining(schedulerStats.pausedUntil)})`;
+      onPillClick = () => {
+        if (prefs) {
+          void sendBg('xalg:update_preferences', {
+            ...prefs,
+            country: { ...prefs.country, filteringMode: 'smooth' },
+          });
+        }
+      };
+    } else if (strictStatus.pausedCursor || strictStatus.pendingCount > 0) {
+      pillText = nativeActive
+        ? 'Strict: paused for native About check'
+        : `Strict: verifying ${strictStatus.pendingCount || 'authors'}…`;
+      onPillClick = () => {
+        if (prefs) {
+          void sendBg('xalg:update_preferences', {
+            ...prefs,
+            country: { ...prefs.country, filteringMode: 'smooth' },
+          });
+        }
+      };
+    }
+  } else if (enabled && prefs?.country.lookupPlatformMetadata && hasLocationExclusions(prefs.country)) {
+    if (rlActive) {
+      pillText = `Country check paused · rate limit (${formatPauseRemaining(effectiveRlUntil)})`;
+    } else if (budgetActive && schedulerStats?.pausedUntil) {
+      pillText = `Country check paced · budget (${formatPauseRemaining(schedulerStats.pausedUntil)})`;
+    } else if (nativeActive) {
+      pillText = 'Country check yielded to About check';
     }
   }
 
@@ -618,12 +686,25 @@ function enqueueUnknownAuthors(
     if (!prev || item.priority === 'viewport') {
       deduped.set(h, { handle: h, accountId: item.accountId, priority: item.priority });
     }
-    l1Cache.markPending(h, now);
+    if (!isLookupPaused(now)) {
+      l1Cache.markPending(h, now);
+    }
   }
   if (!deduped.size) return;
-  void sendBg('xalg:enqueue_geo_lookups', {
-    items: Array.from(deduped.values()),
+  const queuedItems = Array.from(deduped.values());
+  void sendBg<{ ok?: boolean; queued?: number; stats?: SchedulerStatusInfo }>('xalg:enqueue_geo_lookups', {
+    items: queuedItems,
     generation: lookupGeneration,
+    sessionEpoch: PAGE_SESSION_ID,
+  }).then((res) => {
+    if (res?.stats) {
+      schedulerStats = res.stats;
+      rateLimitedUntil = Math.max(rateLimitedUntil, res.stats.backoffUntil || 0);
+      if (isLookupPaused()) {
+        for (const item of queuedItems) l1Cache.clearPending(item.handle);
+      }
+      updateStatusControls();
+    }
   });
 }
 
@@ -877,6 +958,7 @@ function applyPreferences(next: UserPreferences): void {
   filterRuleKey = nextFilterRuleKey;
   prefs = next;
   enabled = next.filterEnabled;
+  l1Cache.setProtectedCountry(next.country);
   prefsRevision++;
   filterConfig = extractPreRenderConfig(next, prefsRevision);
   diagnostics.setEnabled(Boolean(next.engine?.diagnosticsEnabled));
@@ -1043,7 +1125,9 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
       : [];
 
   if (unsentPosts.length || payload.accounts.length || payload.preBlocked.length || unknownToSend.length) {
-    for (const u of unknownToSend) l1Cache.markPending(u.handle);
+    if (!isLookupPaused()) {
+      for (const u of unknownToSend) l1Cache.markPending(u.handle);
+    }
     void sendBg('xalg:ingest_timeline_bg', {
       posts: unsentPosts,
       accounts: payload.accounts,
@@ -1051,6 +1135,7 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
       unknownAuthors: unknownToSend,
       source: payload.source,
       generation: lookupGeneration,
+      sessionEpoch: PAGE_SESSION_ID,
     });
   }
 }
@@ -1059,6 +1144,11 @@ setupPageBridgeListeners();
 registerBridgeCallbacks({
   onPrefsUpdated: applyPreferences,
   onL1Delta: (tuples) => handleL1Updates(tuples),
+  onRateLimitUpdated: (until, stats) => {
+    rateLimitedUntil = Math.max(0, until);
+    if (stats) schedulerStats = stats;
+    updateStatusControls();
+  },
   onStrictBufferStatus: (status) => {
     strictStatus = status;
     updateStatusControls();
@@ -1118,7 +1208,12 @@ function bootstrapFromBackground(): void {
     prefs?: UserPreferences;
     tuples?: CompactL1Tuple[];
     rateLimitedUntil?: number;
+    schedulerStats?: SchedulerStatusInfo;
   }>('xalg:get_bootstrap').then((res) => {
+    if (res.ok) {
+      rateLimitedUntil = Number(res.rateLimitedUntil) || 0;
+      schedulerStats = res.schedulerStats || null;
+    }
     if (res.ok && res.tuples?.length) {
       l1Cache.hydrate(decodeL1Tuples(res.tuples));
     }
@@ -1225,7 +1320,7 @@ function bootstrap(): void {
   window.addEventListener('popstate', scheduleScan);
   window.addEventListener('pageshow', scheduleScan);
   window.addEventListener('beforeunload', () => {
-    void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration });
+    void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration, reset: true });
   });
 
   if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {

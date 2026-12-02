@@ -4,6 +4,7 @@ import {
   getCountryCodesInRegion,
   hasLocationExclusions,
   isCountryExcluded,
+  resolveUmbrellaPlatformRegions,
 } from './countries';
 import type {
   AccountOverride,
@@ -126,9 +127,42 @@ export function fromL1GeoEntry(entry: L1GeoEntry): GeoMetadata {
   };
 }
 
-export function encodeL1Tuples(entries: Iterable<L1GeoEntry>, maxCount = 4000): CompactL1Tuple[] {
+function l1RetentionTier(
+  entry: L1GeoEntry,
+  rules: CompiledCountryRules | null,
+  now: number,
+): number {
+  const isFresh = entry.provenance === 'platform_inferred' && entry.nextRefreshAt > now;
+  if (isFresh && rules) {
+    const code = entry.code && !entry.code.startsWith('RAW:') ? entry.code : null;
+    if (
+      (entry.macroRegion && (rules.blockedRegionsSet.has(entry.macroRegion) || rules.overlappingRegionsSet.has(entry.macroRegion))) ||
+      (code && rules.excludedSet.has(code))
+    ) {
+      return 3; // Confirmed blocked or overlapping platform country/region — keep last!
+    }
+    return 2; // Confirmed allowed / resolved platform metadata
+  }
+  if (entry.provenance === 'platform_inferred' && isFresh) return 2;
+  if (entry.provenance === 'profile_self_reported') return 1;
+  if (entry.negativeUntil && entry.negativeUntil > now) return 1;
+  if (entry.lastFailureAt && entry.consecutiveFailures > 0) return 1;
+  return 0; // Expired or cold unknown — evict first
+}
+
+export function encodeL1Tuples(
+  entries: Iterable<L1GeoEntry>,
+  maxCount = 8000,
+  country?: CountrySettings,
+): CompactL1Tuple[] {
+  const now = Date.now();
+  const rules = country ? compileCountryRules(country) : null;
   const sorted = Array.from(entries)
-    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .sort((a, b) => {
+      const tierDiff = l1RetentionTier(b, rules, now) - l1RetentionTier(a, rules, now);
+      if (tierDiff !== 0) return tierDiff;
+      return b.updatedAt - a.updatedAt;
+    })
     .slice(0, maxCount);
   return sorted.map((e) => [
     e.accountId,
@@ -238,22 +272,42 @@ function compileCountryRules(country: CountrySettings): CompiledCountryRules {
   return compiled;
 }
 
+function checkUmbrellaOverlap(
+  codeOrLabel: string | null | undefined,
+  rules: CompiledCountryRules,
+): { umbrella: NonNullable<ReturnType<typeof resolveUmbrellaPlatformRegions>>; overlapsBlocked: boolean } | null {
+  const umbrella = resolveUmbrellaPlatformRegions(codeOrLabel);
+  if (!umbrella) return null;
+  const overlapsBlocked = umbrella.countryCodes?.length
+    ? umbrella.countryCodes.some((c) => {
+        if (rules.excludedSet.has(c)) return true;
+        const country = getCountryByCode(c);
+        return Boolean(country?.region && rules.blockedRegionsSet.has(country.region));
+      })
+    : umbrella.regions.some((r) => rules.blockedRegionsSet.has(r) || rules.overlappingRegionsSet.has(r));
+  return { umbrella, overlapsBlocked };
+}
+
 export function checkLocationRule(
   geo: Pick<L1GeoEntry, 'code' | 'label' | 'macroRegion' | 'provenance' | 'locationAccurate'> | null,
   country: CountrySettings,
 ): string | null {
   const rules = compileCountryRules(country);
   const code = geo?.code && !geo.code.startsWith('RAW:') ? geo.code : null;
+  const umbrellaCheck = geo?.code?.startsWith('RAW:') ? checkUmbrellaOverlap(geo.code, rules) : null;
   if (geo?.macroRegion && rules.blockedRegionsSet.has(geo.macroRegion)) {
     return 'Blocked region: ' + (REGION_LABEL_MAP.get(geo.macroRegion as any) || geo.macroRegion);
   }
   if (code && rules.excludedSet.has(code)) {
     return 'Excluded country/region (' + (geo?.label || code) + ')';
   }
-  if (!code && rules.hideUnknown) {
+  if (!code && !umbrellaCheck && rules.hideUnknown) {
     return 'Unknown location hidden by preference';
   }
   if (!rules.requireConfirmed || !rules.hasExclusions) {
+    if (umbrellaCheck?.overlapsBlocked) {
+      return 'Blocked/overlapping region (' + umbrellaCheck.umbrella.label + ')';
+    }
     return null;
   }
   const trusted = Boolean(
@@ -267,6 +321,13 @@ export function checkLocationRule(
   }
   if (trusted && code?.startsWith('REG:') && geo?.macroRegion && !rules.overlappingRegionsSet.has(geo.macroRegion) && REGION_LABEL_MAP.has(geo.macroRegion as any)) {
     return null;
+  }
+  if (trusted && umbrellaCheck) {
+    if (!umbrellaCheck.overlapsBlocked) return null;
+    return 'Blocked/overlapping region (' + umbrellaCheck.umbrella.label + ')';
+  }
+  if (umbrellaCheck?.overlapsBlocked) {
+    return 'Blocked/overlapping region (' + umbrellaCheck.umbrella.label + ')';
   }
   return 'Location could not be cleared against your country and region blocks';
 }
@@ -290,9 +351,14 @@ export class L1CountryCache {
   private readonly byHandle = new Map<string, L1GeoEntry>();
   private readonly handleById = new Map<string, string>();
   private readonly pendingHandles = new Map<string, number>();
+  private protectedRules: CompiledCountryRules | null = null;
 
-  constructor(maxEntries = 5000) {
+  constructor(maxEntries = 10_000) {
     this.maxEntries = maxEntries;
+  }
+
+  setProtectedCountry(country: CountrySettings): void {
+    this.protectedRules = compileCountryRules(country);
   }
 
   get size(): number {
@@ -399,10 +465,31 @@ export class L1CountryCache {
       NUMERIC_ID_RE.test(id) &&
       bySecondary.accountId !== id
     ) {
+      if (byPrimary) this.touchId(byPrimary.accountId, byPrimary);
       return byPrimary ?? null;
     }
-    if (byPrimary && bySecondary) return pickBetterL1(byPrimary, bySecondary);
-    return byPrimary ?? bySecondary ?? null;
+    if (byPrimary && bySecondary) {
+      const best = pickBetterL1(byPrimary, bySecondary);
+      this.touchId(best.accountId, best);
+      if (best.handle) this.touchHandle(best.handle, best);
+      return best;
+    }
+    const found = byPrimary ?? bySecondary ?? null;
+    if (found) {
+      if (byPrimary) this.touchId(byPrimary.accountId, byPrimary);
+      if (bySecondary && normHandle) this.touchHandle(normHandle, bySecondary);
+    }
+    return found;
+  }
+
+  private touchId(id: string, entry: L1GeoEntry): void {
+    this.byId.delete(id);
+    this.byId.set(id, entry);
+  }
+
+  private touchHandle(handle: string, entry: L1GeoEntry): void {
+    this.byHandle.delete(handle);
+    this.byHandle.set(handle, entry);
   }
 
   classify(
@@ -414,6 +501,7 @@ export class L1CountryCache {
     const normHandle = handle ? handle.toLowerCase() : '';
     const entry = this.get(accountId, normHandle);
     const rules = compileCountryRules(country);
+    if (rules.rulesActive) this.protectedRules = rules;
 
     if (!rules.rulesActive) {
       return {
@@ -449,9 +537,11 @@ export class L1CountryCache {
 
     const ruleReason = checkLocationRule(entry, country);
     const code = entry.code && !entry.code.startsWith('RAW:') ? entry.code : null;
+    const umbrellaCheck = entry.code?.startsWith('RAW:') ? checkUmbrellaOverlap(entry.code, rules) : null;
     const isExplicitCountryOrRegionBlock = Boolean(
       (entry.macroRegion && rules.blockedRegionsSet.has(entry.macroRegion)) ||
-      (code && rules.excludedSet.has(code)),
+      (code && rules.excludedSet.has(code)) ||
+      umbrellaCheck?.overlapsBlocked,
     );
 
     // Explicitly excluded country/region or un-clearable overlapping region with fresh platform metadata
@@ -464,10 +554,19 @@ export class L1CountryCache {
           needsLookup: canLookup && !isFreshPlatform && !isNegativelyCached && !isTempFailed && !this.isPending(normHandle, now),
         };
       }
-      if (isFreshPlatform && code) {
-        // E.g. REG:south_asia when IN is excluded, or locationAccurate: false
+      if (isFreshPlatform && (code || umbrellaCheck)) {
+        // E.g. REG:south_asia or RAW:europe when a constituent country/region is blocked, or locationAccurate: false
         return {
           status: 'excluded',
+          entry,
+          reason: ruleReason,
+          needsLookup: false,
+        };
+      }
+      if (isFreshPlatform && entry.code?.startsWith('RAW:')) {
+        // Fresh platform metadata returned an unmapped non-ISO string; avoid re-querying X until nextRefreshAt
+        return {
+          status: 'unavailable',
           entry,
           reason: ruleReason,
           needsLookup: false,
@@ -529,21 +628,39 @@ export class L1CountryCache {
   }
 
   private enforceLimit(): void {
-    while (this.byId.size > this.maxEntries) {
-      const oldestKey = this.byId.keys().next().value;
-      if (!oldestKey) break;
-      const old = this.byId.get(oldestKey);
-      this.byId.delete(oldestKey);
-      if (old?.handle) {
-        const alias = this.byHandle.get(old.handle);
-        if (alias?.accountId === oldestKey) this.byHandle.delete(old.handle);
-        this.handleById.delete(oldestKey);
+    const now = Date.now();
+    if (this.byId.size > this.maxEntries) {
+      const targetSize = this.maxEntries >= 200
+        ? Math.max(100, this.maxEntries - Math.floor(this.maxEntries * 0.05))
+        : this.maxEntries;
+      let toEvict = this.byId.size - targetSize;
+      for (let tier = 0; tier <= 3 && toEvict > 0; tier++) {
+        for (const [key, entry] of this.byId) {
+          if (toEvict <= 0) break;
+          if (l1RetentionTier(entry, this.protectedRules, now) !== tier) continue;
+          this.byId.delete(key);
+          toEvict--;
+          if (entry.handle) {
+            const alias = this.byHandle.get(entry.handle);
+            if (alias?.accountId === key) this.byHandle.delete(entry.handle);
+            this.handleById.delete(key);
+          }
+        }
       }
     }
-    while (this.byHandle.size > this.maxEntries) {
-      const oldestHandle = this.byHandle.keys().next().value;
-      if (!oldestHandle) break;
-      this.byHandle.delete(oldestHandle);
+    if (this.byHandle.size > this.maxEntries) {
+      const targetSize = this.maxEntries >= 200
+        ? Math.max(100, this.maxEntries - Math.floor(this.maxEntries * 0.05))
+        : this.maxEntries;
+      let toEvict = this.byHandle.size - targetSize;
+      for (let tier = 0; tier <= 3 && toEvict > 0; tier++) {
+        for (const [hKey, entry] of this.byHandle) {
+          if (toEvict <= 0) break;
+          if (l1RetentionTier(entry, this.protectedRules, now) !== tier) continue;
+          this.byHandle.delete(hKey);
+          toEvict--;
+        }
+      }
     }
   }
 }

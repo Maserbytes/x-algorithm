@@ -50,6 +50,7 @@ function makeMixedDataset(pages = 4): {
 }
 
 async function runTest(name: string, fn: () => Promise<void>) {
+  if (process.env.E2E_FILTER && !name.includes(process.env.E2E_FILTER)) return;
   const t0 = performance.now();
   try {
     await fn();
@@ -381,6 +382,229 @@ await runTest('6. Mobile viewport + 4x CPU throttling + slow network', async () 
     }));
     assert.equal(res.loops, 0);
     assert.ok(res.diag.networkTransform.avgMs < 40, `Even under 4x CPU throttle, transform avg was ${res.diag.networkTransform.avgMs}ms`);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await runTest('7. Sustained deep scroll after reload, L2 IDB fallback after L1 clear, and broad umbrella regions', async () => {
+  const batches: TimelinePageBatch[] = [];
+  const aboutResponses: Record<string, any> = {
+    broad_eu: { status: 200, accountId: '8801', accountBasedIn: 'Europe' },
+    broad_af: { status: 200, accountId: '8802', accountBasedIn: 'Africa' },
+    broad_wa: { status: 200, accountId: '8803', accountBasedIn: 'West Asia' },
+    deep_in_l2: { status: 200, accountId: '8804', accountBasedIn: 'India' },
+    deep_cold_in: { status: 200, accountId: '8805', accountBasedIn: 'India', delayMs: 20 },
+    deep_cold_jp: { status: 200, accountId: '8806', accountBasedIn: 'Japan', delayMs: 20 },
+  };
+  for (let p = 0; p < 12; p++) {
+    const tweets: FixtureTweetSpec[] = [];
+    for (let i = 0; i < 16; i++) {
+      const idx = p * 16 + i;
+      const postId = String(700000 + idx);
+      if (p === 0 && i === 0) {
+        tweets.push({ id: postId, authorId: '8801', handle: 'broad_eu', text: 'Europe post', country: 'Europe' });
+      } else if (p === 0 && i === 1) {
+        tweets.push({ id: postId, authorId: '8802', handle: 'broad_af', text: 'Africa post', country: 'Africa' });
+      } else if (p === 0 && i === 2) {
+        tweets.push({ id: postId, authorId: '8803', handle: 'broad_wa', text: 'West Asia post', country: 'West Asia' });
+      } else if (p === 8 && i === 0) {
+        tweets.push({ id: postId, authorId: '8804', handle: 'deep_in_l2', text: 'Deep L2 India post', country: 'India' });
+      } else if (p === 10 && i === 0) {
+        tweets.push({ id: postId, authorId: '8805', handle: 'deep_cold_in', text: 'Deep cold India after reload' });
+      } else {
+        const handle = `jp_deep_${idx}`;
+        const accountId = String(900000 + idx);
+        aboutResponses[handle] = { status: 200, accountId, accountBasedIn: 'Japan' };
+        tweets.push({ id: postId, authorId: accountId, handle, text: `Allowed deep ${idx}`, country: 'Japan' });
+      }
+    }
+    batches.push({
+      cursor: p === 0 ? null : `dcur_${p}`,
+      nextCursor: p < 11 ? `dcur_${p + 1}` : null,
+      terminated: p === 11,
+      tweets,
+    });
+  }
+
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: { HomeTimeline: batches },
+    aboutResponses,
+    htmlOptions: { transport: 'fetch', recycleDom: true, pageDelayMs: 8 },
+  });
+  try {
+    await h.setPreferences({
+      filterEnabled: true,
+      engine: { diagnosticsEnabled: true },
+      country: { excludedCodes: ['IN', 'PK'], blockedRegions: ['south_asia'], filteringMode: 'smooth', requireConfirmedLocation: true },
+    });
+    const warmSeed = batches
+      .flatMap((b) => b.tweets)
+      .filter((t) => t.country)
+      .map((t) => ({ accountId: t.authorId, handle: t.handle, accountBasedIn: t.country! }));
+    await h.seedGeoCache(warmSeed);
+
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+    await h.page.waitForTimeout(250);
+
+    // Reload tab cleanly to exercise sessionEpoch/tabGenerations reset + scroll through all 12 batches
+    await h.page.reload({ waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+
+    // Remove L1 snapshot key from chrome.storage.local only (IDB remains intact!) to verify L2 fallback
+    const extPage = await h.context.newPage();
+    await extPage.goto(`chrome-extension://${h.extensionId}/popup.html`);
+    await extPage.evaluate(async () => {
+      await chrome.storage.local.remove('x_algorithm_l1_geo_v1');
+    });
+    await extPage.close();
+
+    // Scroll deterministically through all 12 pages until pagination reaches bottom
+    for (let s = 0; s < 30; s++) {
+      const done = await h.page.evaluate(() => {
+        window.scrollTo(0, document.body.scrollHeight);
+        return Boolean((window as any).__xMockStats?.terminated);
+      });
+      await h.page.waitForTimeout(160);
+      if (done) break;
+    }
+
+    // Confirm pagination reached page 12 and post-reload cold India lookup (deep_cold_in) hid via DOM
+    try {
+      await h.page.waitForFunction(() => {
+        const el = document.querySelector('[data-fixture-handle="deep_cold_in"]');
+        return el && el.getAttribute('data-xa-hidden') === '1';
+      }, null, { timeout: 12000 });
+    } catch (err) {
+      const debugState = await h.page.evaluate(() => {
+        const el = document.querySelector('[data-fixture-handle="deep_cold_in"]');
+        return {
+          stats: (window as any).__xMockStats,
+          deepColdPresent: Boolean(el),
+          deepColdAttr: el?.getAttribute('data-xa-hidden') ?? null,
+          diag: (window as any).__xAlgorithmDiagnostics?.snapshot?.() ?? null,
+          pill: document.getElementById('x-algorithm-status-pill')?.textContent ?? null,
+        };
+      });
+      const swDiag = await h.sendExtMessage('xalg:get_sw_diagnostics');
+      console.error('TEST 7 DEBUG:', JSON.stringify({ debugState, aboutCallLog: h.aboutCallLog, swDiag }, null, 2));
+      throw err;
+    }
+
+    const renderedIds: string[] = await h.page.evaluate(() => (window as any).__xMockStats.renderedIds);
+    // Warm IDB blocked deep_in_l2 must have been blocked pre-render without needing network AboutAccountQuery
+    assert.ok(!renderedIds.includes(String(700000 + 8 * 16)), 'IDB-cached India post deep in batch 8 must not render');
+    assert.equal(h.aboutCallLog.filter((c) => c.handle === 'deep_in_l2').length, 0, 'deep_in_l2 must not re-query network');
+    // Broad regions must NOT trigger AboutAccountQuery lookups
+    for (const umbrellaHandle of ['broad_eu', 'broad_af', 'broad_wa']) {
+      assert.equal(h.aboutCallLog.filter((c) => c.handle === umbrellaHandle).length, 0, `${umbrellaHandle} must not re-loop AboutAccountQuery`);
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await runTest('8. Native AboutAccountQuery passthrough, ViewerBadgeCounts 429 isolation, and native metadata reuse', async () => {
+  const tweets: FixtureTweetSpec[] = [
+    { id: '801', authorId: '501', handle: 'cold_badge_in', text: 'Needs lookup despite ViewerBadgeCounts 429' },
+    { id: '802', authorId: '502', handle: 'native_target', text: 'Post from natively checked account' },
+  ];
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: {
+      HomeTimeline: [
+        { cursor: null, nextCursor: null, terminated: true, tweets: [tweets[0]!] },
+      ],
+      HomeLatestTimeline: [
+        { cursor: null, nextCursor: null, terminated: true, tweets: [tweets[1]!] },
+      ],
+    },
+    aboutResponses: {
+      cold_badge_in: { status: 200, accountId: '501', accountBasedIn: 'India', delayMs: 25 },
+      native_target: { status: 200, accountId: '502', accountBasedIn: 'Germany', delayMs: 25 },
+    },
+    extraOpStatuses: {
+      ViewerBadgeCounts: { status: 429, retryAfterSec: 600 },
+    },
+    htmlOptions: { transport: 'fetch', pageDelayMs: 10 },
+  });
+  try {
+    await h.setPreferences({
+      filterEnabled: true,
+      engine: { diagnosticsEnabled: true },
+      country: { excludedCodes: ['IN'], filteringMode: 'smooth' },
+    });
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+
+    // Trigger ViewerBadgeCounts 429 FIRST? Wait: also verify ViewerBadgeCounts 429 BEFORE second lookup does NOT lock scheduler!
+    const badgeStatus = await h.page.evaluate(() => (window as any).__xTriggerNonGeo429('ViewerBadgeCounts'));
+    assert.equal(badgeStatus, 429);
+
+    await h.page.waitForFunction(() => {
+      const el = document.querySelector('[data-fixture-handle="cold_badge_in"]');
+      return el && el.getAttribute('data-xa-hidden') === '1';
+    }, null, { timeout: 8000 });
+
+    const swBeforeNative = await h.sendExtMessage('xalg:get_sw_diagnostics');
+    assert.ok(swBeforeNative.otherRateLimitEvents >= 1, 'ViewerBadgeCounts 429 must be recorded under otherRateLimitEvents');
+    assert.equal(swBeforeNative.aboutRateLimitEvents, 0, 'ViewerBadgeCounts 429 must NOT poison AboutAccountQuery circuit breaker');
+
+    // Trigger native About This Account check and confirm untouched passthrough + reuse
+    const nativeRes = await h.page.evaluate(() => (window as any).__xTriggerNativeAbout('native_target'));
+    assert.deepEqual(nativeRes, { ok: true, status: 200, accountBasedIn: 'Germany', locationAccurate: true });
+    await h.page.waitForTimeout(250);
+    const swAfterNative = await h.sendExtMessage('xalg:get_sw_diagnostics');
+    assert.ok(swAfterNative.nativeAboutEvents >= 1, 'Native About request must notify SW priority pause');
+
+    // Switch to Following containing native_target: must reuse cached Germany result with 0 extra About calls
+    const callsBeforeReuse = h.aboutCallLog.filter((c) => c.handle === 'native_target').length;
+    await h.page.click('#tab-following');
+    await h.page.waitForFunction(() => document.querySelector('[data-fixture-handle="native_target"]'), null, { timeout: 5000 });
+    await h.page.waitForTimeout(300);
+    const callsAfterReuse = h.aboutCallLog.filter((c) => c.handle === 'native_target').length;
+    assert.equal(callsAfterReuse, callsBeforeReuse, 'Reused native AboutAccountQuery metadata must avoid duplicate extension call');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+await runTest('9. Strict mode withheld feed shows honest rate-limit notice on 429 without leaking posts', async () => {
+  const coldTweets: FixtureTweetSpec[] = Array.from({ length: 4 }, (_, i) => ({
+    id: `950${i}`,
+    authorId: `960${i}`,
+    handle: `strict_rl_${i}`,
+    text: `Strict rate limited ${i}`,
+  }));
+  const aboutResponses: Record<string, any> = {};
+  for (const t of coldTweets) {
+    aboutResponses[t.handle] = { status: 429, retryAfterSec: 300 };
+  }
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: {
+      HomeTimeline: [{ cursor: null, nextCursor: null, terminated: true, tweets: coldTweets }],
+    },
+    aboutResponses,
+    htmlOptions: { transport: 'fetch', pageDelayMs: 10 },
+  });
+  try {
+    await h.setPreferences({
+      filterEnabled: true,
+      country: { excludedCodes: ['IN'], filteringMode: 'strict', requireConfirmedLocation: true },
+    });
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(
+      () => (document.getElementById('x-algorithm-status-pill')?.textContent || '').includes('rate limit'),
+      null,
+      { timeout: 8000 },
+    );
+    const state = await h.page.evaluate(() => ({
+      rendered: (window as any).__xMockStats.renderedIds.length,
+      pill: document.getElementById('x-algorithm-status-pill')?.textContent || '',
+    }));
+    assert.equal(state.rendered, 0, 'Strict mode must never render unverified posts on 429');
+    assert.ok(state.pill.includes('Strict: paused (rate limit'), `Expected strict rate-limit indicator, got "${state.pill}"`);
+    assert.equal(h.aboutCallLog.length, 1, 'Circuit breaker must halt after first 429 with zero retry storm');
   } finally {
     await h.cleanup();
   }

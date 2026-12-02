@@ -41,7 +41,7 @@ import type { FeedSource } from '../types/domain';
     SearchTimeline: 'VhUd6vHVmLBcw0uX-6jMLA',
     UserTweets: 'q6xj5bs0hapm9309hexA_g',
     UserByScreenName: '1VOOyvKkiI3FMmkeDNxM9A',
-    AboutAccountQuery: 'XRqGa7EeokUU5kppkh13EA',
+    AboutAccountQuery: 'TzOG2twZEfhr9KmClvVVqA',
   };
 
   const DEFAULT_FEATURES: Record<string, boolean> = {
@@ -83,7 +83,7 @@ import type { FeedSource } from '../types/domain';
   let lastWebpackChunkCount = -1;
 
   // v1.3.0 L1 cache, pre-render config, strict buffer, and diagnostics
-  const l1Cache = new L1CountryCache(5000);
+  const l1Cache = new L1CountryCache(10_000);
   let l1Hydrated = false;
   let filterConfig: PreRenderFilterConfig | null = null;
   const strictBuffer = new Map<string, BufferedStrictEntry>();
@@ -472,6 +472,26 @@ import type { FeedSource } from '../types/domain';
     };
   }
 
+  function parseRetryAt(resHeadersGet: (name: string) => string | null, fallbackMs = 10 * 60_000): number {
+    const resetSec = Number(resHeadersGet('x-rate-limit-reset')) || 0;
+    const retryHeader = resHeadersGet('retry-after');
+    let retryAfterMs = 0;
+    if (retryHeader) {
+      const numeric = Number(retryHeader);
+      if (Number.isFinite(numeric) && numeric > 0) {
+        retryAfterMs = numeric * 1000;
+      } else {
+        const parsedDate = Date.parse(retryHeader);
+        if (Number.isFinite(parsedDate)) retryAfterMs = Math.max(0, parsedDate - Date.now());
+      }
+    }
+    return Math.max(
+      resetSec > 0 ? resetSec * 1000 : 0,
+      retryAfterMs > 0 ? Date.now() + retryAfterMs : 0,
+      Date.now() + fallbackMs,
+    );
+  }
+
   function handleNonTimelineGraphQL(
     info: { queryId: string; opName: string; url: URL },
     status: number,
@@ -480,15 +500,11 @@ import type { FeedSource } from '../types/domain';
   ): void {
     try {
       if (status === 429) {
-        const resetSec = Number(resHeadersGet('x-rate-limit-reset')) || 0;
-        const retryAfter = Number(resHeadersGet('retry-after')) || 0;
-        const retryAt = Math.max(
-          resetSec > 0 ? resetSec * 1000 : 0,
-          retryAfter > 0 ? Date.now() + retryAfter * 1000 : 0,
-          Date.now() + 10 * 60_000,
-        );
+        const retryAt = parseRetryAt(resHeadersGet, 10 * 60_000);
         if (diagnostics.enabled) {
           diagnostics.rateLimitEvents++;
+          if (info.opName === 'AboutAccountQuery') diagnostics.aboutRateLimitEvents++;
+          else diagnostics.otherRateLimitEvents++;
           updateDiagnosticExposure();
         }
         emit('rate_limit', { opName: info.opName, retryAt });
@@ -511,7 +527,7 @@ import type { FeedSource } from '../types/domain';
           // ignore
         }
         const about = parseAboutAccountPayload(payload, fallbackHandle);
-        if (about) emit('about_account', about);
+        if (about) emit('about_account', { ...about, fromNative: true });
         return;
       }
 
@@ -598,9 +614,21 @@ import type { FeedSource } from '../types/domain';
     }
 
     // Non-timeline GraphQL (AboutAccountQuery, UserByScreenName, CreateTweet, etc.)
+    // Native X AboutAccountQuery passes through untouched and preempts background lookups.
+    if (info.opName === 'AboutAccountQuery') {
+      if (diagnostics.enabled) {
+        diagnostics.nativeAboutCalls++;
+        updateDiagnosticExposure();
+      }
+      emit('native_about_started', { opName: info.opName });
+    }
     void fetchPromise
       .then(async (res) => {
         recordOpMetadata(info, method, reqHeaders, res.status);
+        if (info.opName === 'AboutAccountQuery' && !res.ok && diagnostics.enabled) {
+          diagnostics.nativeAboutErrors++;
+          updateDiagnosticExposure();
+        }
         if (res.status === 429) {
           handleNonTimelineGraphQL(info, res.status, (n) => res.headers.get(n), null);
           return;
@@ -608,7 +636,12 @@ import type { FeedSource } from '../types/domain';
         const payload = res.ok && needsGraphQLBody(urlStr) ? await res.clone().json() : null;
         handleNonTimelineGraphQL(info, res.status, (n) => res.headers.get(n), payload);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (info.opName === 'AboutAccountQuery' && diagnostics.enabled) {
+          diagnostics.nativeAboutErrors++;
+          updateDiagnosticExposure();
+        }
+      });
 
     return fetchPromise;
   };
@@ -746,6 +779,13 @@ import type { FeedSource } from '../types/domain';
       meta.startedAt = performance.now();
       if (meta.info) {
         const info = meta.info;
+        if (!info.source && info.opName === 'AboutAccountQuery') {
+          if (diagnostics.enabled) {
+            diagnostics.nativeAboutCalls++;
+            updateDiagnosticExposure();
+          }
+          emit('native_about_started', { opName: info.opName });
+        }
         this.addEventListener(
           'load',
           () => {
@@ -758,6 +798,10 @@ import type { FeedSource } from '../types/domain';
                   ensureXhrTransformed(this, meta);
                 }
                 return;
+              }
+              if (info.opName === 'AboutAccountQuery' && status >= 400 && diagnostics.enabled) {
+                diagnostics.nativeAboutErrors++;
+                updateDiagnosticExposure();
               }
               if (status === 429) {
                 handleNonTimelineGraphQL(info, status, (n) => this.getResponseHeader(n), null);
@@ -833,6 +877,11 @@ import type { FeedSource } from '../types/domain';
       'content-type': 'application/json',
     };
 
+    if (opName === 'AboutAccountQuery' && diagnostics.enabled) {
+      diagnostics.extensionAboutCalls++;
+      updateDiagnosticExposure();
+    }
+
     const res = await nativeFetch(url.href, {
       method: 'GET',
       headers,
@@ -841,14 +890,16 @@ import type { FeedSource } from '../types/domain';
     });
 
     if (res.status === 429) {
-      const resetSec = Number(res.headers.get('x-rate-limit-reset')) || 0;
-      const retryAfter = Number(res.headers.get('retry-after')) || 0;
-      const retryAt = Math.max(
-        resetSec > 0 ? resetSec * 1000 : 0,
-        retryAfter > 0 ? Date.now() + retryAfter * 1000 : 0,
-        Date.now() + 5 * 60_000,
-      );
-      emit('rate_limit', { opName, retryAt });
+      const retryAt = parseRetryAt((n) => res.headers.get(n), 10 * 60_000);
+      if (diagnostics.enabled) {
+        diagnostics.rateLimitEvents++;
+        if (opName === 'AboutAccountQuery') diagnostics.aboutRateLimitEvents++;
+        else diagnostics.otherRateLimitEvents++;
+        updateDiagnosticExposure();
+      }
+      if (opName !== 'AboutAccountQuery') {
+        emit('rate_limit', { opName, retryAt });
+      }
       return { ok: false, status: 429, retryAt };
     }
 
@@ -872,6 +923,7 @@ import type { FeedSource } from '../types/domain';
       if (Array.isArray(tuples)) l1Cache.hydrate(decodeL1Tuples(tuples));
       if (config) {
         filterConfig = config;
+        l1Cache.setProtectedCountry(config.country);
         warmCountryRules(config.country);
       }
       l1Hydrated = true;
@@ -897,6 +949,7 @@ import type { FeedSource } from '../types/domain';
         diagnosticsEnabled?: boolean;
       };
       filterConfig = config;
+      l1Cache.setProtectedCountry(config.country);
       warmCountryRules(config.country);
       if ((config.country.filteringMode ?? 'smooth') !== 'strict') {
         strictBuffer.clear();

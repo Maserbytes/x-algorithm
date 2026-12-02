@@ -6,6 +6,7 @@ export interface LookupRequestItem {
   priority: LookupPriority;
   tabId: number;
   generation: number;
+  sessionEpoch?: string;
 }
 
 export interface LookupExecuteResult {
@@ -20,6 +21,8 @@ export interface LookupExecuteResult {
   } | null;
   unavailable?: boolean;
   error?: string;
+  /** True if satisfied from cache/DB without making a network request. */
+  fromCache?: boolean;
 }
 
 export interface LookupOutcome {
@@ -34,16 +37,23 @@ export interface LookupOutcome {
 
 export interface SchedulerOptions {
   maxQueueSize?: number;
+  maxConcurrency?: number;
   minIntervalMs?: number;
   baseRetryMs?: number;
   maxRetryBackoffMs?: number;
   maxTransientRetries?: number;
   rateLimitFallbackMs?: number;
+  rollingShortWindowMs?: number;
+  rollingShortLimit?: number;
+  rollingLongWindowMs?: number;
+  rollingLongLimit?: number;
+  initialHistory?: number[];
   now?: () => number;
   random?: () => number;
   execute: (handle: string, preferredTabIds: number[]) => Promise<LookupExecuteResult>;
   onOutcome: (outcome: LookupOutcome) => void | Promise<void>;
   onRateLimit?: (backoffUntil: number, status: number) => void;
+  onDispatch?: (history: number[], external: boolean) => void;
 }
 
 interface QueueEntry {
@@ -60,24 +70,33 @@ const VALID_HANDLE_RE = /^[a-z0-9_]{1,15}$/;
 
 export class GeoLookupScheduler {
   private readonly maxQueueSize: number;
+  private readonly maxConcurrency: number;
   private readonly minIntervalMs: number;
   private readonly baseRetryMs: number;
   private readonly maxRetryBackoffMs: number;
   private readonly maxTransientRetries: number;
   private readonly rateLimitFallbackMs: number;
+  private readonly rollingShortWindowMs: number;
+  private readonly rollingShortLimit: number;
+  private readonly rollingLongWindowMs: number;
+  private readonly rollingLongLimit: number;
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly execute: SchedulerOptions['execute'];
   private readonly onOutcome: SchedulerOptions['onOutcome'];
   private readonly onRateLimit?: SchedulerOptions['onRateLimit'];
+  private readonly onDispatch?: SchedulerOptions['onDispatch'];
 
   private readonly queue = new Map<string, QueueEntry>();
   private readonly inFlight = new Map<string, QueueEntry>();
   private readonly tabGenerations = new Map<number, number>();
-  private concurrencyLimit = 2;
+  private readonly tabSessions = new Map<number, string>();
+  private dispatchHistory: number[] = [];
+  private concurrencyLimit = 1;
   private cleanStreak = 0;
   private nextDispatchAt = 0;
   private globalBackoffUntil = 0;
+  private nativePauseUntil = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
@@ -85,23 +104,95 @@ export class GeoLookupScheduler {
   private totalCompleted = 0;
   private totalRateLimits = 0;
   private totalFailures = 0;
+  private totalDispatchedExtension = 0;
+  private totalNativePreemptions = 0;
 
   constructor(options: SchedulerOptions) {
     this.maxQueueSize = options.maxQueueSize ?? 160;
-    this.minIntervalMs = options.minIntervalMs ?? 320;
+    this.maxConcurrency = Math.max(1, options.maxConcurrency ?? 1);
+    this.minIntervalMs = options.minIntervalMs ?? 2400;
     this.baseRetryMs = options.baseRetryMs ?? 1500;
     this.maxRetryBackoffMs = options.maxRetryBackoffMs ?? 30_000;
     this.maxTransientRetries = options.maxTransientRetries ?? 2;
-    this.rateLimitFallbackMs = options.rateLimitFallbackMs ?? 5 * 60_000;
+    this.rateLimitFallbackMs = options.rateLimitFallbackMs ?? 10 * 60_000;
+    this.rollingShortWindowMs = options.rollingShortWindowMs ?? 60_000;
+    this.rollingShortLimit = options.rollingShortLimit ?? 10;
+    this.rollingLongWindowMs = options.rollingLongWindowMs ?? 15 * 60_000;
+    this.rollingLongLimit = options.rollingLongLimit ?? 45;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? (() => Math.random());
     this.execute = options.execute;
     this.onOutcome = options.onOutcome;
     this.onRateLimit = options.onRateLimit;
+    this.onDispatch = options.onDispatch;
+    if (options.initialHistory?.length) {
+      this.hydrateDispatchHistory(options.initialHistory);
+    }
   }
 
   get backoffUntil(): number {
     return this.globalBackoffUntil;
+  }
+
+  hydrateDispatchHistory(history: number[]): void {
+    const t = this.now();
+    const cutoff = t - this.rollingLongWindowMs;
+    const merged = new Set<number>(this.dispatchHistory);
+    for (const ts of history) {
+      if (Number.isFinite(ts) && ts > cutoff && ts <= t + 5_000) merged.add(ts);
+    }
+    this.dispatchHistory = Array.from(merged).sort((a, b) => a - b);
+  }
+
+  private pruneHistory(t: number): void {
+    const cutoff = t - this.rollingLongWindowMs;
+    if (!this.dispatchHistory.length) return;
+    let firstValid = 0;
+    while (firstValid < this.dispatchHistory.length && this.dispatchHistory[firstValid]! <= cutoff) {
+      firstValid++;
+    }
+    if (firstValid > 0) this.dispatchHistory = this.dispatchHistory.slice(firstValid);
+  }
+
+  private budgetReadyAt(t: number): number {
+    this.pruneHistory(t);
+    let readyAt = 0;
+    if (Number.isFinite(this.rollingLongLimit) && this.rollingLongLimit > 0 && this.dispatchHistory.length >= this.rollingLongLimit) {
+      const oldestBlocking = this.dispatchHistory[this.dispatchHistory.length - this.rollingLongLimit];
+      if (oldestBlocking) readyAt = Math.max(readyAt, oldestBlocking + this.rollingLongWindowMs);
+    }
+    if (Number.isFinite(this.rollingShortLimit) && this.rollingShortLimit > 0 && this.dispatchHistory.length >= this.rollingShortLimit) {
+      const shortCutoff = t - this.rollingShortWindowMs;
+      let shortCount = 0;
+      let oldestShort = 0;
+      for (let i = this.dispatchHistory.length - 1; i >= 0; i--) {
+        const ts = this.dispatchHistory[i]!;
+        if (ts <= shortCutoff) break;
+        shortCount++;
+        oldestShort = ts;
+        if (shortCount >= this.rollingShortLimit) {
+          readyAt = Math.max(readyAt, oldestShort + this.rollingShortWindowMs);
+          break;
+        }
+      }
+    }
+    return readyAt;
+  }
+
+  private recordDispatchTimestamp(t: number, external: boolean): void {
+    this.pruneHistory(t);
+    this.dispatchHistory.push(t);
+    if (!external) this.totalDispatchedExtension++;
+    this.onDispatch?.([...this.dispatchHistory], external);
+  }
+
+  pauseForNative(durationMs = 12_000): number {
+    const t = this.now();
+    this.totalNativePreemptions++;
+    this.nativePauseUntil = Math.max(this.nativePauseUntil, t + durationMs);
+    this.recordDispatchTimestamp(t, true);
+    this.schedulePump();
+    return this.nativePauseUntil;
   }
 
   setExternalBackoff(until: number): void {
@@ -114,15 +205,58 @@ export class GeoLookupScheduler {
   }
 
   stats() {
+    const t = this.now();
+    this.pruneHistory(t);
+    const shortCutoff = t - this.rollingShortWindowMs;
+    const shortUsed = this.dispatchHistory.filter((ts) => ts > shortCutoff).length;
+    const budgetReady = this.budgetReadyAt(t);
+    const pausedUntil = Math.max(this.globalBackoffUntil, this.nativePauseUntil, budgetReady);
     return {
       queued: this.queue.size,
       inFlight: this.inFlight.size,
       concurrencyLimit: this.concurrencyLimit,
       backoffUntil: this.globalBackoffUntil,
+      nativePauseUntil: this.nativePauseUntil,
+      budgetReadyAt: budgetReady,
+      pausedUntil,
+      rateLimited: t < this.globalBackoffUntil,
+      budgetPaused: budgetReady > t && t >= this.globalBackoffUntil,
+      nativePaused: t < this.nativePauseUntil,
+      shortWindowUsed: shortUsed,
+      shortWindowLimit: this.rollingShortLimit,
+      longWindowUsed: this.dispatchHistory.length,
+      longWindowLimit: this.rollingLongLimit,
       totalCompleted: this.totalCompleted,
+      totalDispatchedExtension: this.totalDispatchedExtension,
+      totalNativePreemptions: this.totalNativePreemptions,
       totalRateLimits: this.totalRateLimits,
       totalFailures: this.totalFailures,
     };
+  }
+
+  resetTab(tabId: number): void {
+    this.tabGenerations.delete(tabId);
+    this.tabSessions.delete(tabId);
+    this.removeTabEntries(tabId);
+  }
+
+  private removeTabEntries(tabId: number, upToGeneration?: number): void {
+    for (const [handle, entry] of this.queue) {
+      const entryGen = entry.tabs.get(tabId);
+      if (entryGen === undefined) continue;
+      if (upToGeneration === undefined || entryGen <= upToGeneration) {
+        entry.tabs.delete(tabId);
+        if (entry.tabs.size === 0) {
+          this.queue.delete(handle);
+        }
+      }
+    }
+    for (const entry of this.inFlight.values()) {
+      const entryGen = entry.tabs.get(tabId);
+      if (entryGen !== undefined && (upToGeneration === undefined || entryGen <= upToGeneration)) {
+        entry.tabs.delete(tabId);
+      }
+    }
   }
 
   enqueue(items: LookupRequestItem[]): number {
@@ -134,7 +268,16 @@ export class GeoLookupScheduler {
       const handle = raw.handle.trim().replace(/^@/, '').toLowerCase();
       if (!VALID_HANDLE_RE.test(handle) || handle === 'unknown') continue;
 
+      if (raw.sessionEpoch) {
+        const activeSession = this.tabSessions.get(raw.tabId);
+        if (activeSession !== raw.sessionEpoch) {
+          this.resetTab(raw.tabId);
+          this.tabSessions.set(raw.tabId, raw.sessionEpoch);
+        }
+      }
+
       const prevTabGen = this.tabGenerations.get(raw.tabId) ?? 0;
+      if (raw.generation < prevTabGen) continue;
       if (raw.generation > prevTabGen) {
         this.tabGenerations.set(raw.tabId, raw.generation);
       }
@@ -175,25 +318,10 @@ export class GeoLookupScheduler {
   cancelTab(tabId: number, upToGeneration?: number): void {
     const activeGen = this.tabGenerations.get(tabId);
     if (upToGeneration === undefined || (activeGen !== undefined && upToGeneration >= activeGen)) {
-      if (upToGeneration === undefined) this.tabGenerations.delete(tabId);
+      this.tabGenerations.delete(tabId);
+      if (upToGeneration === undefined) this.tabSessions.delete(tabId);
     }
-
-    for (const [handle, entry] of this.queue) {
-      const entryGen = entry.tabs.get(tabId);
-      if (entryGen === undefined) continue;
-      if (upToGeneration === undefined || entryGen <= upToGeneration) {
-        entry.tabs.delete(tabId);
-        if (entry.tabs.size === 0) {
-          this.queue.delete(handle);
-        }
-      }
-    }
-    for (const entry of this.inFlight.values()) {
-      const entryGen = entry.tabs.get(tabId);
-      if (entryGen !== undefined && (upToGeneration === undefined || entryGen <= upToGeneration)) {
-        entry.tabs.delete(tabId);
-      }
-    }
+    this.removeTabEntries(tabId, upToGeneration);
   }
 
   clear(): void {
@@ -272,7 +400,8 @@ export class GeoLookupScheduler {
     const { entry, earliestReadyAt } = this.pickNext(t);
     if (!Number.isFinite(earliestReadyAt)) return;
 
-    const waitUntil = Math.max(this.nextDispatchAt, this.globalBackoffUntil, entry ? t : earliestReadyAt);
+    const budgetWait = this.budgetReadyAt(t);
+    const waitUntil = Math.max(this.nextDispatchAt, this.globalBackoffUntil, this.nativePauseUntil, budgetWait, entry ? t : earliestReadyAt);
     const delay = Math.max(0, waitUntil - t);
     if (delay > 0) {
       this.timer = setTimeout(() => {
@@ -289,7 +418,8 @@ export class GeoLookupScheduler {
     if (this.disposed) return;
     while (this.inFlight.size < this.concurrencyLimit && this.queue.size > 0) {
       const t = this.now();
-      if (t < this.globalBackoffUntil || t < this.nextDispatchAt) {
+      const budgetWait = this.budgetReadyAt(t);
+      if (t < this.globalBackoffUntil || t < this.nextDispatchAt || t < this.nativePauseUntil || t < budgetWait) {
         this.schedulePump();
         return;
       }
@@ -301,8 +431,9 @@ export class GeoLookupScheduler {
 
       this.queue.delete(entry.handle);
       this.inFlight.set(entry.handle, entry);
-      // Add slight jitter (0..60ms) to stagger concurrent requests naturally when rate pacing is active
-      const jitter = this.minIntervalMs > 0 ? Math.floor(this.random() * 60) : 0;
+      this.recordDispatchTimestamp(t, false);
+      // Add slight jitter (0..250ms when spaced) to avoid robotic intervals
+      const jitter = this.minIntervalMs > 0 ? Math.floor(this.random() * Math.min(250, Math.max(60, this.minIntervalMs * 0.15))) : 0;
       this.nextDispatchAt = t + this.minIntervalMs + jitter;
 
       const preferredTabs = Array.from(entry.tabs.keys());
@@ -319,12 +450,19 @@ export class GeoLookupScheduler {
 
       const hasCountry = Boolean(res.ok && typeof res.about?.accountBasedIn === 'string' && res.about.accountBasedIn.trim());
       if (hasCountry && res.about) {
-        this.cleanStreak++;
-        if (this.cleanStreak >= 8 && this.concurrencyLimit < 3) {
-          this.concurrencyLimit++;
-          this.cleanStreak = 0;
+        if (res.fromCache) {
+          this.dispatchHistory.pop();
+          if (this.totalDispatchedExtension > 0) this.totalDispatchedExtension--;
+          this.nextDispatchAt = this.now();
+          this.onDispatch?.([...this.dispatchHistory], false);
+        } else {
+          this.cleanStreak++;
+          if (this.cleanStreak >= 8 && this.maxConcurrency > 1 && this.concurrencyLimit < this.maxConcurrency) {
+            this.concurrencyLimit++;
+            this.cleanStreak = 0;
+          }
+          this.totalCompleted++;
         }
-        this.totalCompleted++;
         await this.onOutcome({
           handle: entry.handle,
           accountId: res.about.accountId || entry.accountId,
@@ -366,17 +504,14 @@ export class GeoLookupScheduler {
         this.globalBackoffUntil = Math.max(this.globalBackoffUntil, backoffUntil);
         this.onRateLimit?.(this.globalBackoffUntil, res.status);
 
-        // Keep entry queued if tabs still care so it resumes automatically after backoff
-        if (entry.tabs.size > 0 && !this.queue.has(entry.handle)) {
-          entry.readyAt = this.globalBackoffUntil;
-          this.queue.set(entry.handle, entry);
-        }
+        // Do NOT re-queue the failed entry into a retry loop; let onOutcome mark it temp-failed safely
         await this.onOutcome({
           handle: entry.handle,
           accountId: entry.accountId,
           outcome: 'rate_limited',
           retryAt: this.globalBackoffUntil,
           latencyMs,
+          consecutiveFailures: (entry.transientAttempts || 0) + 1,
         });
         return;
       }

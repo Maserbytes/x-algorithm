@@ -3,9 +3,29 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 
-export const CHROMIUM_EXEC =
-  process.env.PW_CHROMIUM_PATH ||
-  'C:\\Users\\win10\\AppData\\Local\\ms-playwright\\chromium-1254\\chrome-win64\\chrome.exe';
+function resolveChromiumExecutable(): string {
+  if (process.env.PW_CHROMIUM_PATH && fs.existsSync(process.env.PW_CHROMIUM_PATH)) {
+    return process.env.PW_CHROMIUM_PATH;
+  }
+  const pwDefault = chromium.executablePath();
+  if (pwDefault && fs.existsSync(pwDefault)) {
+    return pwDefault;
+  }
+  const msPwDir = path.join(os.homedir(), 'AppData', 'Local', 'ms-playwright');
+  if (fs.existsSync(msPwDir)) {
+    const candidates = fs
+      .readdirSync(msPwDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && d.name.startsWith('chromium-'))
+      .map((d) => path.join(msPwDir, d.name, 'chrome-win64', 'chrome.exe'))
+      .filter((p) => fs.existsSync(p))
+      .sort()
+      .reverse();
+    if (candidates[0]) return candidates[0];
+  }
+  return pwDefault;
+}
+
+export const CHROMIUM_EXEC = resolveChromiumExecutable();
 
 export interface FixtureTweetSpec {
   id: string;
@@ -556,6 +576,25 @@ export function buildMockXHtml(options: {
     return loadNextPage();
   };
 
+  window.__xTriggerNativeAbout = async (screenName) => {
+    const url = '/i/api/graphql/TzOG2twZEfhr9KmClvVVqA/AboutAccountQuery?variables=' +
+      encodeURIComponent(JSON.stringify({ screenName }));
+    const res = await fetch(url, { credentials: 'include' });
+    const data = await res.json().catch(() => null);
+    return {
+      ok: res.ok,
+      status: res.status,
+      accountBasedIn: data?.data?.user_result_by_screen_name?.result?.about_profile?.account_based_in ?? null,
+      locationAccurate: data?.data?.user_result_by_screen_name?.result?.about_profile?.location_accurate ?? null,
+    };
+  };
+
+  window.__xTriggerNonGeo429 = async (opName = 'ViewerBadgeCounts') => {
+    const url = '/i/api/graphql/MockNonGeo123/' + opName + '?variables=%7B%7D';
+    const res = await fetch(url, { credentials: 'include' });
+    return res.status;
+  };
+
   void loadNextPage();
 })();
 </script>
@@ -566,6 +605,7 @@ export function buildMockXHtml(options: {
 export interface HarnessServerConfig {
   batchesByOp: Record<string, TimelinePageBatch[]>;
   aboutResponses: Record<string, { status: number; accountId?: string; accountBasedIn?: string | null; locationAccurate?: boolean; delayMs?: number; retryAfterSec?: number; unavailable?: boolean }>;
+  extraOpStatuses?: Record<string, { status: number; retryAfterSec?: number; body?: any }>;
   htmlOptions?: Parameters<typeof buildMockXHtml>[0];
 }
 
@@ -581,6 +621,7 @@ export async function launchExtensionHarness(
   timelineCallLog: Array<{ opName: string; cursor: string | null; ts: number }>;
   setPreferences: (prefsPatch: Record<string, unknown>) => Promise<void>;
   seedGeoCache: (records: any[]) => Promise<void>;
+  sendExtMessage: (type: string, payload?: unknown) => Promise<any>;
   cleanup: () => Promise<void>;
 }> {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xalg-pw-'));
@@ -680,6 +721,17 @@ export async function launchExtensionHarness(
               },
             },
           }),
+        });
+        return;
+      }
+
+      const extraSpec = config.extraOpStatuses?.[opName];
+      if (extraSpec) {
+        await route.fulfill({
+          status: extraSpec.status,
+          headers: extraSpec.retryAfterSec ? { 'retry-after': String(extraSpec.retryAfterSec) } : {},
+          contentType: 'application/json',
+          body: JSON.stringify(extraSpec.body ?? {}),
         });
         return;
       }
@@ -784,6 +836,7 @@ export async function launchExtensionHarness(
     timelineCallLog,
     setPreferences,
     seedGeoCache,
+    sendExtMessage,
     cleanup,
   };
 }

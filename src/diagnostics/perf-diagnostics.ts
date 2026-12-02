@@ -17,7 +17,16 @@ export interface DiagnosticsSnapshot {
   domProcessing: NumericSeriesSummary;
   longTasks: { count: number; totalDurationMs: number; maxDurationMs: number };
   cache: { hits: number; misses: number; hitRate: number; size: number; unknownCount: number };
-  lookups: { pending: number; active: number; rateLimitEvents: number };
+  lookups: {
+    pending: number;
+    active: number;
+    rateLimitEvents: number;
+    extensionCalls: number;
+    nativeCalls: number;
+    nativeErrors: number;
+    aboutRateLimitEvents: number;
+    otherRateLimitEvents: number;
+  };
   filtering: {
     preRenderBlocked: number;
     preRenderAllowed: number;
@@ -90,6 +99,11 @@ export class PerfDiagnostics {
   pendingLookups = 0;
   activeLookups = 0;
   rateLimitEvents = 0;
+  extensionAboutCalls = 0;
+  nativeAboutCalls = 0;
+  nativeAboutErrors = 0;
+  aboutRateLimitEvents = 0;
+  otherRateLimitEvents = 0;
 
   preRenderBlocked = 0;
   preRenderAllowed = 0;
@@ -127,6 +141,11 @@ export class PerfDiagnostics {
     this.cacheMisses = 0;
     this.unknownCount = 0;
     this.rateLimitEvents = 0;
+    this.extensionAboutCalls = 0;
+    this.nativeAboutCalls = 0;
+    this.nativeAboutErrors = 0;
+    this.aboutRateLimitEvents = 0;
+    this.otherRateLimitEvents = 0;
     this.preRenderBlocked = 0;
     this.preRenderAllowed = 0;
     this.strictWithheld = 0;
@@ -182,6 +201,11 @@ export class PerfDiagnostics {
         pending: this.pendingLookups,
         active: this.activeLookups,
         rateLimitEvents: this.rateLimitEvents,
+        extensionCalls: this.extensionAboutCalls,
+        nativeCalls: this.nativeAboutCalls,
+        nativeErrors: this.nativeAboutErrors,
+        aboutRateLimitEvents: this.aboutRateLimitEvents,
+        otherRateLimitEvents: this.otherRateLimitEvents,
       },
       filtering: {
         preRenderBlocked: this.preRenderBlocked,

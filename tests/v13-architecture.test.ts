@@ -310,4 +310,159 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
     expect(diag.snapshot().networkTransform.lastMs).toBe(2.4);
     diag.setEnabled(false);
   });
+
+  it('classifies broad umbrella X regions (Europe, Africa, West Asia) without infinite lookup loops', () => {
+    const now = 1_700_000_000_000;
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = ['IN', 'PK'];
+    prefs.country.blockedRegions = ['south_asia'];
+    prefs.country.requireConfirmedLocation = true;
+    prefs.country.filteringMode = 'strict';
+
+    const cache = new L1CountryCache(100);
+    const seed = (id: string, handle: string, loc: string) => {
+      const e = toL1GeoEntry(buildGeoMetadata({ accountId: id, handle, platformLocation: loc, locationAccurate: true }));
+      e.updatedAt = now;
+      e.nextRefreshAt = now + 86_400_000;
+      cache.set(e);
+    };
+    seed('1', 'euro_user', 'Europe');
+    seed('2', 'africa_user', 'Africa');
+    seed('3', 'west_asia_user', 'West Asia');
+    seed('4', 'cs_asia_user', 'Central & South Asia');
+
+    expect(cache.classify('1', 'euro_user', prefs.country, now)).toMatchObject({ status: 'allowed', needsLookup: false });
+    expect(cache.classify('2', 'africa_user', prefs.country, now)).toMatchObject({ status: 'allowed', needsLookup: false });
+    expect(cache.classify('3', 'west_asia_user', prefs.country, now)).toMatchObject({ status: 'allowed', needsLookup: false });
+    expect(cache.classify('4', 'cs_asia_user', prefs.country, now)).toMatchObject({ status: 'excluded', needsLookup: false });
+
+    // If an African country is blocked in strict mode, Africa overlaps and must be withheld/excluded
+    const strictNigeria = { ...prefs.country, excludedCodes: ['NG'], blockedRegions: [] };
+    expect(cache.classify('2', 'africa_user', strictNigeria, now)).toMatchObject({ status: 'excluded', needsLookup: false });
+  });
+
+  it('retains confirmed blocked L1 entries ahead of unknowns during eviction and tuple encoding', () => {
+    const now = Date.now();
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = ['IN'];
+
+    const cache = new L1CountryCache(10);
+    cache.setProtectedCountry(prefs.country);
+    const blocked = toL1GeoEntry(buildGeoMetadata({ accountId: '9001', handle: 'in_pinned', platformLocation: 'India', locationAccurate: true }));
+    blocked.updatedAt = now - 100_000;
+    blocked.nextRefreshAt = now + 86_400_000;
+    cache.set(blocked);
+
+    // Flood cache with 25 cold/unknown entries
+    for (let i = 0; i < 25; i++) {
+      cache.set(toL1GeoEntry(buildGeoMetadata({ accountId: `u_${i}`, handle: `unknown_${i}`, profileLocation: 'Earth' })));
+    }
+    expect(cache.size).toBeLessThanOrEqual(10);
+    expect(cache.get('9001', 'in_pinned')?.code).toBe('IN');
+
+    // encodeL1Tuples maxCount cap also preserves confirmed blocked entries first
+    const tuples = encodeL1Tuples(cache.values(), 2, prefs.country);
+    expect(tuples.some((t) => t[1] === 'in_pinned' && t[2] === 'IN')).toBe(true);
+  });
+
+  it('unwraps nested TweetWithVisibilityResults wrappers on primary and quoted tweets', () => {
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = ['IN'];
+    const cache = new L1CountryCache(50);
+    const blocked = toL1GeoEntry(buildGeoMetadata({ accountId: '13', handle: 'kaizen_sama__', platformLocation: 'South Asia', locationAccurate: true }));
+    blocked.nextRefreshAt = Date.now() + 86_400_000;
+    cache.set(blocked);
+    const allowed = toL1GeoEntry(buildGeoMetadata({ accountId: '10', handle: 'jp_ok', platformLocation: 'Japan', locationAccurate: true }));
+    allowed.nextRefreshAt = Date.now() + 86_400_000;
+    cache.set(allowed);
+
+    const wrapped = buildGraphqlEntry({ id: '771', authorId: '10', handle: 'jp_ok', text: 'Nested quote' });
+    wrapped.content.itemContent.tweet_results.result = {
+      __typename: 'TweetWithVisibilityResults',
+      tweet: {
+        ...wrapped.content.itemContent.tweet_results.result,
+        quoted_status_result: {
+          result: {
+            __typename: 'TweetWithVisibilityResults',
+            tweet: buildGraphqlEntry({ id: '772', authorId: '13', handle: 'kaizen_sama__', text: 'Inner' }).content.itemContent.tweet_results.result,
+          },
+        },
+      },
+    };
+    const payload = { data: { home: { home_timeline_urt: { instructions: [{ type: 'TimelineAddEntries', entries: [wrapped] }] } } } };
+    const res = transformTimelinePayload({
+      payload,
+      source: 'for_you',
+      opName: 'HomeTimeline',
+      config: extractPreRenderConfig(prefs, 1),
+      cache,
+    });
+    expect(res.blocked).toHaveLength(1);
+    expect(res.emittedTweetCount).toBe(0);
+  });
+
+  it('resets tab generation on reload, enforces rolling budget & native priority, and halts 429 retry loops', async () => {
+    let clock = 1_000_000;
+    const executed: string[] = [];
+    const outcomes: Array<{ handle: string; outcome: string }> = [];
+
+    const scheduler = new GeoLookupScheduler({
+      minIntervalMs: 0,
+      maxConcurrency: 1,
+      rollingShortWindowMs: 5000,
+      rollingShortLimit: 2,
+      rollingLongWindowMs: 60_000,
+      rollingLongLimit: 6,
+      rateLimitFallbackMs: 60_000,
+      now: () => clock,
+      random: () => 0,
+      execute: async (handle) => {
+        executed.push(handle);
+        if (handle === 'rl_user') {
+          return { ok: false, status: 429, retryAt: clock + 120_000 };
+        }
+        return { ok: true, status: 200, about: { accountId: `id_${handle}`, handle, accountBasedIn: 'Japan', locationAccurate: true } };
+      },
+      onOutcome: (o) => {
+        outcomes.push({ handle: o.handle, outcome: o.outcome });
+      },
+    });
+
+    // Simulate reload: previous page had generation=3, new page session restarts at generation=1
+    scheduler.enqueue([{ handle: 'old_user', priority: 'batch', tabId: 5, generation: 3, sessionEpoch: 'sess-1' }]);
+    await vi.waitFor(() => expect(executed).toContain('old_user'), { timeout: 2000 });
+    scheduler.cancelTab(5, 3);
+
+    // Advance past short window so budget test starts cleanly at 0/2
+    clock += 6000;
+    scheduler.enqueue([{ handle: 'reloaded_user', priority: 'viewport', tabId: 5, generation: 1, sessionEpoch: 'sess-2' }]);
+    await vi.waitFor(() => expect(executed).toContain('reloaded_user'), { timeout: 2000 });
+
+    // Rolling budget: 2nd request executes in window, 3rd waits until window passes
+    scheduler.enqueue([{ handle: 'second_ok', priority: 'viewport', tabId: 5, generation: 1, sessionEpoch: 'sess-2' }]);
+    await vi.waitFor(() => expect(executed).toContain('second_ok'), { timeout: 2000 });
+    expect(scheduler.stats().shortWindowUsed).toBe(2);
+
+    scheduler.enqueue([{ handle: 'third_budgeted', priority: 'viewport', tabId: 5, generation: 1, sessionEpoch: 'sess-2' }]);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(executed).not.toContain('third_budgeted');
+    expect(scheduler.stats().budgetPaused).toBe(true);
+
+    // Advance virtual clock past short window and preempt for native About check
+    clock += 6000;
+    scheduler.pauseForNative(5000);
+    expect(scheduler.stats().nativePaused).toBe(true);
+    expect(scheduler.stats().totalNativePreemptions).toBe(1);
+
+    // Advance past native pause so third_budgeted completes, then hit 429 -> zero retry storm
+    clock += 6000;
+    scheduler.enqueue([{ handle: 'rl_user', priority: 'batch', tabId: 5, generation: 1, sessionEpoch: 'sess-2' }]);
+    await vi.waitFor(() => expect(outcomes.some((o) => o.handle === 'rl_user' && o.outcome === 'rate_limited')).toBe(true), { timeout: 2000 });
+    expect(scheduler.stats().rateLimited).toBe(true);
+    expect(scheduler.stats().queued).toBe(0); // 429 item is NOT re-looped!
+    scheduler.dispose();
+  });
 });

@@ -53,26 +53,45 @@ function extractUserIds(rawUser: any): { id: string; handle: string } | null {
   return { id: id || `handle:${handle}`, handle };
 }
 
+function unwrapTweetResult(rawResult: any): any {
+  let node = rawResult;
+  for (let depth = 0; depth < 4 && node && typeof node === 'object'; depth++) {
+    if (node.tweet && typeof node.tweet === 'object') {
+      node = node.tweet;
+      continue;
+    }
+    if (node.result && typeof node.result === 'object' && node.result !== node) {
+      node = node.result;
+      continue;
+    }
+    break;
+  }
+  return node;
+}
+
 function extractAuthorsFromTweetResult(rawResult: any, isPromotedHint = false): BatchPostAuthors | null {
   if (!rawResult || typeof rawResult !== 'object') return null;
-  const tweetNode = rawResult.tweet || rawResult;
-  const legacy = tweetNode?.legacy;
-  if (!legacy) return null;
-
-  const primaryAuthor = extractUserIds(tweetNode.core?.user_results);
-  const repostResult = legacy.retweeted_status_result?.result || tweetNode.retweeted_status_result?.result;
-  const isRepost = Boolean(repostResult || legacy.retweeted_status_id_str);
-  const targetTweet = isRepost ? repostResult?.tweet || repostResult : tweetNode;
+  const tweetNode = unwrapTweetResult(rawResult);
+  if (!tweetNode || typeof tweetNode !== 'object') return null;
+  if (tweetNode.__typename === 'TweetTombstone' || tweetNode.__typename === 'TweetUnavailable') return null;
+  const legacy = tweetNode.legacy;
+  const primaryAuthor = extractUserIds(tweetNode.core?.user_results || rawResult.core?.user_results);
+  const repostResult =
+    legacy?.retweeted_status_result?.result ||
+    tweetNode.retweeted_status_result?.result ||
+    rawResult.retweeted_status_result?.result;
+  const isRepost = Boolean(repostResult || legacy?.retweeted_status_id_str);
+  const targetTweet = isRepost ? unwrapTweetResult(repostResult) : tweetNode;
   const targetAuthor = isRepost ? extractUserIds(targetTweet?.core?.user_results) : primaryAuthor;
-  const id = String(tweetNode.rest_id || legacy.id_str || '');
+  const id = String(tweetNode.rest_id || rawResult.rest_id || legacy?.id_str || '');
   if (!id || !targetAuthor) return null;
 
   const authors: Array<{ id: string; handle: string }> = [targetAuthor];
   if (isRepost && primaryAuthor && primaryAuthor.handle !== targetAuthor.handle) {
     authors.push(primaryAuthor);
   }
-  const quotedRaw = targetTweet?.quoted_status_result?.result;
-  const quotedTweet = quotedRaw?.tweet || quotedRaw;
+  const quotedRaw = targetTweet?.quoted_status_result?.result || tweetNode.quoted_status_result?.result;
+  const quotedTweet = unwrapTweetResult(quotedRaw);
   const quotedAuthor = extractUserIds(quotedTweet?.core?.user_results);
   if (quotedAuthor && !authors.some((a) => a.handle === quotedAuthor.handle)) {
     authors.push(quotedAuthor);
