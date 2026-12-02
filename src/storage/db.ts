@@ -14,7 +14,7 @@ import type {
 import { BUILTIN_PRESETS, createDefaultPreferences } from '../presets/defaults';
 
 const DB_NAME = 'XAlgorithmDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 export interface EmbeddingRecord {
   key: string; // `${postId}:${modelId}`
@@ -98,11 +98,17 @@ export function openDatabase(): Promise<IDBDatabase> {
         store.createIndex('handle', 'handle', { unique: false });
         store.createIndex('updatedAt', 'updatedAt', { unique: false });
       }
+      let geoStore: IDBObjectStore;
       if (!db.objectStoreNames.contains('geo')) {
-        const store = db.createObjectStore('geo', { keyPath: 'accountId' });
-        store.createIndex('handle', 'handle', { unique: false });
-        store.createIndex('code', 'code', { unique: false });
-        store.createIndex('nextRefreshAt', 'nextRefreshAt', { unique: false });
+        geoStore = db.createObjectStore('geo', { keyPath: 'accountId' });
+        geoStore.createIndex('handle', 'handle', { unique: false });
+        geoStore.createIndex('code', 'code', { unique: false });
+        geoStore.createIndex('nextRefreshAt', 'nextRefreshAt', { unique: false });
+      } else {
+        geoStore = req.transaction!.objectStore('geo');
+      }
+      if (!geoStore.indexNames.contains('updatedAt')) {
+        geoStore.createIndex('updatedAt', 'updatedAt', { unique: false });
       }
       if (!db.objectStoreNames.contains('clusters')) {
         db.createObjectStore('clusters', { keyPath: 'id' });
@@ -310,6 +316,82 @@ export async function getGeoMetadataMap(): Promise<Map<string, GeoMetadata>> {
   return map;
 }
 
+/**
+ * Bounded startup hydration from IndexedDB L2 into L1 without unbounded getAll().
+ * Uses bounded index getAll(query, count) transfers so cold L1 hydration stays fast (~20-60ms)
+ * even when L2 holds 50,000+ accounts.
+ */
+export async function getTopGeoMetadataForL1(limit = 10_000, priorityCodes: string[] = []): Promise<GeoMetadata[]> {
+  if (limit <= 0) return [];
+  const db = await openDatabase();
+  const tx = db.transaction('geo', 'readonly');
+  const store = tx.objectStore('geo');
+
+  const collected = new Map<string, GeoMetadata>();
+  const recordRow = (row: GeoMetadata | undefined): void => {
+    if (!row?.accountId) return;
+    const existing = collected.get(row.accountId);
+    collected.set(row.accountId, preferredGeo(existing, row) ?? row);
+  };
+
+  // Pass 1: Immediately pull confirmed accounts matching excluded/priority country codes in bulk IPC reads
+  if (store.indexNames.contains('code')) {
+    const codeIdx = store.index('code');
+    const uniquePriority = Array.from(new Set(priorityCodes.filter(Boolean))).slice(0, 24);
+    if (uniquePriority.length) {
+      const perCodeRows = await Promise.all(
+        uniquePriority.map((c) => reqPromise<GeoMetadata[]>(codeIdx.getAll(c, limit)).catch(() => [])),
+      );
+      for (const rows of perCodeRows) {
+        for (const r of rows) recordRow(r);
+      }
+    }
+
+    // Pass 2: Pull remaining confirmed accounts (null codes are excluded from IDB `code` index)
+    if (collected.size < limit) {
+      const remaining = Math.max(0, limit - collected.size);
+      const generalConfirmed = await reqPromise<GeoMetadata[]>(codeIdx.getAll(undefined, remaining)).catch(() => []);
+      for (const r of generalConfirmed) recordRow(r);
+    }
+  }
+
+  // Pass 3: Bounded recent window (max 1,200 steps) to recover recent umbrella/unknown entries
+  if (collected.size < limit) {
+    const cursorTarget = store.indexNames.contains('updatedAt')
+      ? store.index('updatedAt').openCursor(null, 'prev')
+      : store.openCursor();
+    await new Promise<void>((resolve, reject) => {
+      let steps = 0;
+      const maxSteps = Math.min(1200, Math.max(200, limit - collected.size + 400));
+      cursorTarget.onsuccess = () => {
+        const cursor = cursorTarget.result;
+        if (!cursor || steps >= maxSteps || collected.size >= limit) {
+          resolve();
+          return;
+        }
+        steps++;
+        recordRow(cursor.value as GeoMetadata);
+        cursor.continue();
+      };
+      cursorTarget.onerror = () => reject(cursorTarget.error);
+    });
+  }
+
+  if (collected.size <= limit) {
+    return Array.from(collected.values());
+  }
+
+  const prioritySet = new Set(priorityCodes);
+  return Array.from(collected.values())
+    .sort((a, b) => {
+      const aPrio = a.code && prioritySet.has(a.code) ? 2 : a.provenance === 'platform_inferred' || a.code ? 1 : 0;
+      const bPrio = b.code && prioritySet.has(b.code) ? 2 : b.provenance === 'platform_inferred' || b.code ? 1 : 0;
+      if (aPrio !== bPrio) return bPrio - aPrio;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    })
+    .slice(0, limit);
+}
+
 const recentGeoRows = new Map<string, { record: GeoMetadata | null; expiresAt: number }>();
 let geoWriteRevision = 0;
 
@@ -352,17 +434,90 @@ export async function upsertGeoMetadata(items: GeoMetadata[]): Promise<void> {
   const db = await openDatabase();
   const tx = db.transaction('geo', 'readwrite');
   const store = tx.objectStore('geo');
+  const invalidatedHandles = new Set<string>();
   for (const item of items) {
     const existing = await reqPromise<GeoMetadata | undefined>(store.get(item.accountId));
-    const next = preferredGeo(existing, item);
+    if (existing?.handle) invalidatedHandles.add(existing.handle.toLowerCase());
+    if (item.handle) invalidatedHandles.add(item.handle.toLowerCase());
+    // When storing a real numeric accountId, merge/remove any superseded synthetic handle:... record
+    let merged: GeoMetadata | null | undefined = existing;
+    if (!/^handle:/i.test(item.accountId) && item.handle) {
+      const syntheticKey = `handle:${item.handle.toLowerCase()}`;
+      const synthetic = await reqPromise<GeoMetadata | undefined>(store.get(syntheticKey));
+      if (synthetic) {
+        merged = preferredGeo(merged, synthetic);
+        await reqPromise(store.delete(syntheticKey));
+      }
+    }
+    const next = preferredGeo(merged, item);
     if (next === item) await reqPromise(store.put(item));
   }
   await txDone(tx);
   geoWriteRevision += 1;
   for (const item of items) {
     recentGeoRows.delete(item.accountId);
-    if (item.handle) recentGeoRows.delete('@' + item.handle.toLowerCase());
   }
+  for (const handle of invalidatedHandles) {
+    recentGeoRows.delete('@' + handle);
+  }
+}
+
+export async function pruneGeoMetadata(maxRows = 50_000, maxAgeMs = 120 * 86_400_000): Promise<number> {
+  const db = await openDatabase();
+  const countTx = db.transaction('geo', 'readonly');
+  const total = await reqPromise<number>(countTx.objectStore('geo').count());
+  if (total <= maxRows) return 0;
+
+  const targetDeletes = total - maxRows;
+  const now = Date.now();
+  const keysToDelete: string[] = [];
+  const fallbackConfirmed: string[] = [];
+
+  const readTx = db.transaction('geo', 'readonly');
+  const store = readTx.objectStore('geo');
+  const cursorReq = store.indexNames.contains('updatedAt')
+    ? store.index('updatedAt').openCursor(null, 'next')
+    : store.openCursor();
+
+  await new Promise<void>((resolve, reject) => {
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      const row = cursor.value as GeoMetadata;
+      const isConfirmed = row.provenance === 'platform_inferred' || Boolean(row.code);
+      const isExpired = now - (row.updatedAt || 0) > maxAgeMs;
+      if (!isConfirmed || isExpired) {
+        keysToDelete.push(row.accountId);
+      } else if (fallbackConfirmed.length < targetDeletes) {
+        fallbackConfirmed.push(row.accountId);
+      }
+      if (keysToDelete.length >= targetDeletes) {
+        resolve();
+        return;
+      }
+      cursor.continue();
+    };
+    cursorReq.onerror = () => reject(cursorReq.error);
+  });
+
+  while (keysToDelete.length < targetDeletes && fallbackConfirmed.length > 0) {
+    const next = fallbackConfirmed.shift();
+    if (next) keysToDelete.push(next);
+  }
+  if (!keysToDelete.length) return 0;
+
+  const delTx = db.transaction('geo', 'readwrite');
+  const delStore = delTx.objectStore('geo');
+  for (const key of keysToDelete) {
+    delStore.delete(key);
+  }
+  await txDone(delTx);
+  geoWriteRevision += 1;
+  recentGeoRows.clear();
+  return keysToDelete.length;
 }
 
 export async function upsertAnalyses(items: SemanticAnalysis[]): Promise<void> {
@@ -550,19 +705,52 @@ export const L1_GEO_STORAGE_KEY = 'x_algorithm_l1_geo_v1';
 export const RATE_LIMIT_STORAGE_KEY = 'x_algorithm_rate_limit_v1';
 export const LOOKUP_BUDGET_STORAGE_KEY = 'x_algorithm_lookup_budget_v1';
 
-export async function loadLookupBudgetHistoryFromStorage(): Promise<number[]> {
+export interface PersistedBudgetState {
+  history: number[];
+  degradeLevel: number;
+}
+
+export async function loadLookupBudgetStateFromStorage(): Promise<PersistedBudgetState> {
   if (hasChromeStorage()) {
     const res = await chrome.storage.local.get(LOOKUP_BUDGET_STORAGE_KEY);
     const raw = res?.[LOOKUP_BUDGET_STORAGE_KEY];
-    return Array.isArray(raw) ? raw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v)) : [];
+    if (Array.isArray(raw)) {
+      return {
+        history: raw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v)),
+        degradeLevel: 0,
+      };
+    }
+    if (raw && typeof raw === 'object') {
+      const obj = raw as { history?: unknown; degradeLevel?: unknown };
+      const history = Array.isArray(obj.history)
+        ? obj.history.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+        : [];
+      const degradeLevel = typeof obj.degradeLevel === 'number' && Number.isFinite(obj.degradeLevel)
+        ? Math.max(0, Math.min(2, Math.floor(obj.degradeLevel)))
+        : 0;
+      return { history, degradeLevel };
+    }
   }
-  return [];
+  return { history: [], degradeLevel: 0 };
+}
+
+export async function saveLookupBudgetStateToStorage(history: number[], degradeLevel = 0): Promise<void> {
+  if (hasChromeStorage()) {
+    await chrome.storage.local.set({
+      [LOOKUP_BUDGET_STORAGE_KEY]: {
+        history: history.slice(-100),
+        degradeLevel: Math.max(0, Math.min(2, Math.floor(degradeLevel))),
+      },
+    });
+  }
+}
+
+export async function loadLookupBudgetHistoryFromStorage(): Promise<number[]> {
+  return (await loadLookupBudgetStateFromStorage()).history;
 }
 
 export async function saveLookupBudgetHistoryToStorage(history: number[]): Promise<void> {
-  if (hasChromeStorage()) {
-    await chrome.storage.local.set({ [LOOKUP_BUDGET_STORAGE_KEY]: history.slice(-100) });
-  }
+  await saveLookupBudgetStateToStorage(history, 0);
 }
 
 function hasChromeStorage(): boolean {

@@ -1,7 +1,9 @@
+import { resolvePlatformLocation } from '../geo/countries';
 import {
   evaluatePostPreRender,
   type BatchPostAuthors,
   type L1CountryCache,
+  type L1GeoEntry,
   type PreRenderFilterConfig,
   type PreRenderVerdict,
 } from '../geo/country-cache';
@@ -32,6 +34,7 @@ export interface TransformTimelineResult {
   blocked: TransformerBlockedRecord[];
   withheld: BufferedStrictEntry[];
   unknownAuthors: Array<{ id: string; handle: string }>;
+  inlineGeoEntries: L1GeoEntry[];
   bottomCursor: string | null;
   topCursor: string | null;
   pausedForStrictBuffer: boolean;
@@ -69,19 +72,72 @@ function unwrapTweetResult(rawResult: any): any {
   return node;
 }
 
-function extractAuthorsFromTweetResult(rawResult: any, isPromotedHint = false): BatchPostAuthors | null {
+function seedInlineAboutGeo(
+  rawUser: any,
+  cache: L1CountryCache | undefined,
+  now: number,
+  collected?: Map<string, L1GeoEntry>,
+): void {
+  if (!cache) return;
+  const user = rawUser?.result || rawUser;
+  if (!user || typeof user !== 'object') return;
+  const about = user.about_profile ?? user.aboutProfile;
+  if (!about || typeof about !== 'object') return;
+  const rawLoc = about.account_based_in ?? about.accountBasedIn ?? about.based_in_country;
+  const platformLocation = typeof rawLoc === 'string' ? rawLoc.trim() : '';
+  if (!platformLocation) return;
+
+  const id = String(user.rest_id || '');
+  const handle = normalizeHandle(user.core?.screen_name || user.legacy?.screen_name);
+  if (!handle) return;
+
+  const existing = cache.get(id || null, handle);
+  if (existing?.provenance === 'platform_inferred' && existing.code && existing.nextRefreshAt > now) return;
+
+  const resolved = resolvePlatformLocation(platformLocation);
+  const accurate = about.location_accurate ?? about.locationAccurate;
+  const entry: L1GeoEntry = {
+    accountId: id || `handle:${handle}`,
+    handle,
+    code: resolved.code,
+    label: resolved.label,
+    macroRegion: resolved.macroRegion,
+    provenance: 'platform_inferred',
+    locationAccurate: typeof accurate === 'boolean' ? accurate : null,
+    updatedAt: now,
+    nextRefreshAt: now + 7 * 86_400_000,
+    negativeUntil: null,
+    lastFailureAt: null,
+    consecutiveFailures: 0,
+  };
+  cache.set(entry);
+  collected?.set(handle, entry);
+}
+
+function extractAuthorsFromTweetResult(
+  rawResult: any,
+  isPromotedHint = false,
+  cache?: L1CountryCache,
+  now = Date.now(),
+  collectedGeo?: Map<string, L1GeoEntry>,
+): BatchPostAuthors | null {
   if (!rawResult || typeof rawResult !== 'object') return null;
   const tweetNode = unwrapTweetResult(rawResult);
   if (!tweetNode || typeof tweetNode !== 'object') return null;
   if (tweetNode.__typename === 'TweetTombstone' || tweetNode.__typename === 'TweetUnavailable') return null;
   const legacy = tweetNode.legacy;
-  const primaryAuthor = extractUserIds(tweetNode.core?.user_results || rawResult.core?.user_results);
+  const primaryUserRaw = tweetNode.core?.user_results || rawResult.core?.user_results;
+  seedInlineAboutGeo(primaryUserRaw, cache, now, collectedGeo);
+  const primaryAuthor = extractUserIds(primaryUserRaw);
   const repostResult =
     legacy?.retweeted_status_result?.result ||
     tweetNode.retweeted_status_result?.result ||
     rawResult.retweeted_status_result?.result;
   const isRepost = Boolean(repostResult || legacy?.retweeted_status_id_str);
   const targetTweet = isRepost ? unwrapTweetResult(repostResult) : tweetNode;
+  if (isRepost && targetTweet?.core?.user_results) {
+    seedInlineAboutGeo(targetTweet.core.user_results, cache, now, collectedGeo);
+  }
   const targetAuthor = isRepost ? extractUserIds(targetTweet?.core?.user_results) : primaryAuthor;
   const id = String(tweetNode.rest_id || rawResult.rest_id || legacy?.id_str || '');
   if (!id || !targetAuthor) return null;
@@ -92,6 +148,9 @@ function extractAuthorsFromTweetResult(rawResult: any, isPromotedHint = false): 
   }
   const quotedRaw = targetTweet?.quoted_status_result?.result || tweetNode.quoted_status_result?.result;
   const quotedTweet = unwrapTweetResult(quotedRaw);
+  if (quotedTweet?.core?.user_results) {
+    seedInlineAboutGeo(quotedTweet.core.user_results, cache, now, collectedGeo);
+  }
   const quotedAuthor = extractUserIds(quotedTweet?.core?.user_results);
   if (quotedAuthor && !authors.some((a) => a.handle === quotedAuthor.handle)) {
     authors.push(quotedAuthor);
@@ -205,6 +264,7 @@ export function transformTimelinePayload(params: {
     blocked: [],
     withheld: [],
     unknownAuthors: [],
+    inlineGeoEntries: [],
     bottomCursor: null,
     topCursor: null,
     pausedForStrictBuffer: false,
@@ -229,6 +289,7 @@ export function transformTimelinePayload(params: {
   const blocked: TransformerBlockedRecord[] = [];
   const withheld: BufferedStrictEntry[] = [];
   const unknownMap = new Map<string, { id: string; handle: string }>();
+  const inlineGeoMap = new Map<string, L1GeoEntry>();
   let emittedTweetCount = 0;
   let allowedCount = 0;
   let bottomCursor: string | null = null;
@@ -252,7 +313,7 @@ export function transformTimelinePayload(params: {
       }
       return { verdict: 'allow', meta: null };
     }
-    const meta = extractAuthorsFromTweetResult(rawResult, promoted);
+    const meta = extractAuthorsFromTweetResult(rawResult, promoted, cache, now, inlineGeoMap);
     if (!meta) return { verdict: 'allow', meta: null };
 
     const res = evaluatePostPreRender(meta, effectiveConfig, cache, now);
@@ -547,6 +608,7 @@ export function transformTimelinePayload(params: {
     blocked,
     withheld,
     unknownAuthors: Array.from(unknownMap.values()),
+    inlineGeoEntries: Array.from(inlineGeoMap.values()),
     bottomCursor,
     topCursor,
     pausedForStrictBuffer,

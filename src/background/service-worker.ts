@@ -14,19 +14,21 @@ import {
   getFilteredLog,
   getGeoMetadataMap,
   getGeoMetadataForAccounts,
+  getTopGeoMetadataForL1,
   getIdbTransactionCount,
   getLearnedInterests,
   loadAllPresets,
   loadL1GeoTuplesFromStorage,
-  loadLookupBudgetHistoryFromStorage,
+  loadLookupBudgetStateFromStorage,
   loadPreferences,
   loadRateLimitUntilFromStorage,
+  pruneGeoMetadata,
   pruneStorage,
   saveClusters,
   saveCustomPresets,
   saveFilteredLog,
   saveL1GeoTuplesToStorage,
-  saveLookupBudgetHistoryToStorage,
+  saveLookupBudgetStateToStorage,
   savePreferences,
   saveRateLimitUntilToStorage,
   updatePostViewerState,
@@ -38,8 +40,20 @@ import {
   upsertPosts,
   addTelemetry,
 } from '../storage/db';
-import { evaluateContentFilters, evaluateHardFilters, locationBlock } from '../filters/filter-engine';
-import { buildGeoMetadata, geoForPost, hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
+import {
+  evaluateContentFilters,
+  evaluateDeterministicContentRules,
+  evaluateHardFilters,
+  locationBlock,
+} from '../filters/filter-engine';
+import {
+  buildGeoMetadata,
+  geoForPost,
+  getCountryCodesInRegion,
+  hasLocationExclusions,
+  relatedLocationAuthors,
+  type MacroRegionId,
+} from '../geo/countries';
 import {
   L1CountryCache,
   decodeL1Tuples,
@@ -75,8 +89,7 @@ const swL1Cache = new L1CountryCache(10_000);
 let l1HydratePromise: Promise<void> | null = null;
 let l1Revision = 1;
 let l1PersistTimer: ReturnType<typeof setTimeout> | null = null;
-let budgetPersistTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingBudgetHistory: number[] | null = null;
+let l1HydrateMs = 0;
 let l2CacheHits = 0;
 let aboutRateLimitEvents = 0;
 let otherRateLimitEvents = 0;
@@ -117,11 +130,12 @@ async function readGeoMetadataMap(): Promise<Map<string, GeoMetadata>> {
 async function ensureL1Hydrated(): Promise<void> {
   if (l1HydratePromise) return l1HydratePromise;
   l1HydratePromise = (async () => {
+    const t0 = Date.now();
     try {
-      const [storedL1, persistedRl, persistedHistory, prefs] = await Promise.all([
+      const [storedL1, persistedRl, persistedBudget, prefs] = await Promise.all([
         loadL1GeoTuplesFromStorage().catch(() => ({ revision: 0, tuples: [] })),
         loadRateLimitUntilFromStorage().catch(() => 0),
-        loadLookupBudgetHistoryFromStorage().catch(() => []),
+        loadLookupBudgetStateFromStorage().catch(() => ({ history: [] as number[], degradeLevel: 0 })),
         getPrefs().catch(() => null),
       ]);
       if (prefs) swL1Cache.setProtectedCountry(prefs.country);
@@ -129,25 +143,37 @@ async function ensureL1Hydrated(): Promise<void> {
         swL1Cache.hydrate(decodeL1Tuples(storedL1.tuples));
         l1Revision = Math.max(l1Revision, storedL1.revision || 1);
       }
-      if (persistedHistory.length) {
-        scheduler.hydrateDispatchHistory(persistedHistory);
+      if (persistedBudget.history.length || persistedBudget.degradeLevel > 0) {
+        scheduler.hydrateBudgetState(persistedBudget);
       }
       if (persistedRl > rateLimitedUntil) {
         rateLimitedUntil = persistedRl;
         scheduler.setExternalBackoff(rateLimitedUntil);
       }
-      // Also hydrate from full IndexedDB geo store (in case storage cache was pruned or cold)
-      if (typeof indexedDB !== 'undefined') {
-        const geoMap = await getGeoMetadataMap().catch(() => new Map<string, GeoMetadata>());
-        for (const geo of geoMap.values()) {
+      // Only hydrate from bounded L2 cursor when compact storage snapshot is cold/empty (avoids full getAll scan on large L2 stores)
+      if (typeof indexedDB !== 'undefined' && storedL1.tuples.length === 0) {
+        const priorityCodes: string[] = [];
+        if (prefs?.country) {
+          priorityCodes.push(...prefs.country.excludedCodes);
+          for (const reg of prefs.country.blockedRegions) {
+            priorityCodes.push(`REG:${reg}`, ...getCountryCodesInRegion(reg as MacroRegionId));
+          }
+          for (const [c, p] of Object.entries(prefs.country.preferences || {})) {
+            if (p === 0) priorityCodes.push(c);
+          }
+        }
+        const topRows = await getTopGeoMetadataForL1(10_000, priorityCodes).catch(() => [] as GeoMetadata[]);
+        for (const geo of topRows) {
           swL1Cache.setFromGeoMetadata(geo);
         }
-        if (geoMap.size > 0 && storedL1.tuples.length === 0) {
+        if (topRows.length > 0) {
           scheduleL1Persist();
         }
       }
     } catch {
       // ignore hydration failures in unit-test environments without IDB
+    } finally {
+      l1HydrateMs = Date.now() - t0;
     }
   })();
   return l1HydratePromise;
@@ -158,6 +184,7 @@ async function flushL1Persist(): Promise<void> {
     clearTimeout(l1PersistTimer);
     l1PersistTimer = null;
   }
+  await ensureL1Hydrated();
   const prefs = await getPrefs().catch(() => null);
   await saveL1GeoTuplesToStorage(
     l1Revision,
@@ -170,19 +197,6 @@ function scheduleL1Persist(): void {
   l1PersistTimer = setTimeout(() => {
     void flushL1Persist();
   }, 40);
-}
-
-function scheduleBudgetPersist(history: number[]): void {
-  pendingBudgetHistory = history;
-  if (budgetPersistTimer) return;
-  budgetPersistTimer = setTimeout(() => {
-    budgetPersistTimer = null;
-    if (pendingBudgetHistory) {
-      const toSave = pendingBudgetHistory;
-      pendingBudgetHistory = null;
-      void saveLookupBudgetHistoryToStorage(toSave).catch(() => {});
-    }
-  }, 400);
 }
 
 async function rehydrateMissingFromL2(
@@ -209,7 +223,9 @@ async function rehydrateMissingFromL2(
   if (!dbMap.size) return;
   const recovered: L1GeoEntry[] = [];
   const seenAccountIds = new Set<string>();
-  for (const geo of dbMap.values()) {
+  for (const item of missing) {
+    const geo = geoForPost(dbMap, item.id, item.handle);
+    if (!geo) continue;
     const k = `${geo.accountId}:${geo.handle}`;
     if (seenAccountIds.has(k)) continue;
     seenAccountIds.add(k);
@@ -243,12 +259,15 @@ const scheduler = new GeoLookupScheduler({
   rollingLongWindowMs: 15 * 60_000,
   rollingLongLimit: 45,
   rateLimitFallbackMs: 10 * 60_000,
-  onDispatch: (history) => {
-    scheduleBudgetPersist(history);
+  onDispatch: (history, _external, degradeLevel) => {
+    void saveLookupBudgetStateToStorage(history, degradeLevel).catch(() => {});
   },
   execute: async (handle, preferredTabIds) => {
     await ensureL1Hydrated();
     const prefs = await getPrefs();
+    if (!prefs.filterEnabled || !prefs.country.lookupPlatformMetadata) {
+      return { ok: false, status: 0, cancelled: true, error: 'Country lookup disabled' };
+    }
     await rehydrateMissingFromL2([{ handle }], prefs.country, Date.now());
     const cached = swL1Cache.get(null, handle);
     if (cached && cached.provenance === 'platform_inferred' && cached.nextRefreshAt > Date.now()) {
@@ -303,7 +322,9 @@ const scheduler = new GeoLookupScheduler({
         previous: existing ? { ...existing, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null,
       });
       enqueueGeoDbWrite(geo);
+      await flushGeoDbWrites();
       await publishGeoUpdates([toL1GeoEntry(geo)]);
+      await flushL1Persist();
       return;
     }
 
@@ -329,7 +350,9 @@ const scheduler = new GeoLookupScheduler({
         consecutiveFailures: 0,
       };
       enqueueGeoDbWrite(geo);
+      await flushGeoDbWrites();
       await publishGeoUpdates([toL1GeoEntry(geo)]);
+      await flushL1Persist();
       return;
     }
 
@@ -447,7 +470,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== 'x-algorithm-maintenance') return;
   const prefs = await getPrefs();
   await pruneStorage(prefs.engine.maxPoolAgeDays, prefs.engine.maxStoredPosts).catch(() => {});
-
+  await pruneGeoMetadata(50_000, 120 * 86_400_000).catch(() => 0);
 });
 
 async function runIncrementalAnalysis(
@@ -728,6 +751,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ok: true,
         l1Size: swL1Cache.size,
         l1Revision,
+        l1HydrateMs,
         rateLimitedUntil,
         timelineRateLimitUntil,
         l2CacheHits,
@@ -744,12 +768,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!prefs.filterEnabled || !prefs.country.lookupPlatformMetadata) {
         return { ok: true, queued: 0, stats: scheduler.stats() };
       }
-      const items = (message.payload?.items || []) as Array<{ handle: string; accountId?: string; priority?: LookupPriority }>;
+      const items = (message.payload?.items || []) as Array<{ handle: string; accountId?: string; priority?: LookupPriority; hits?: number }>;
       const generation = Number(message.payload?.generation) || 1;
       const sessionEpoch = typeof message.payload?.sessionEpoch === 'string' ? message.payload.sessionEpoch : undefined;
       const now = Date.now();
       await rehydrateMissingFromL2(items.map((i) => ({ id: i.accountId, handle: i.handle })), prefs.country, now);
-      const filtered: Array<{ handle: string; accountId?: string; priority: LookupPriority; tabId: number; generation: number; sessionEpoch?: string }> = [];
+      const filtered: Array<{ handle: string; accountId?: string; priority: LookupPriority; hits?: number; tabId: number; generation: number; sessionEpoch?: string }> = [];
       for (const item of items) {
         const handle = String(item.handle || '').toLowerCase();
         if (!handle) continue;
@@ -759,6 +783,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             handle,
             accountId: item.accountId,
             priority: item.priority === 'viewport' ? 'viewport' : 'batch',
+            hits: item.hits,
             tabId,
             generation,
             sessionEpoch,
@@ -770,18 +795,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'xalg:cancel_tab_lookups') {
-      if (message.payload?.reset) {
+      const sessionEpoch = typeof message.payload?.sessionEpoch === 'string'
+        ? message.payload.sessionEpoch
+        : undefined;
+      if (message.payload?.reset && !sessionEpoch) {
         scheduler.resetTab(tabId);
       } else {
         const generation = message.payload?.generation !== undefined ? Number(message.payload.generation) : undefined;
-        scheduler.cancelTab(tabId, generation);
+        scheduler.cancelTab(tabId, generation, sessionEpoch);
       }
       return { ok: true };
     }
 
     if (type === 'xalg:native_about_started') {
       nativeAboutEvents++;
-      scheduler.pauseForNative(12_000);
+      const reqId = typeof message.payload?.requestId === 'string' && message.payload.requestId
+        ? message.payload.requestId
+        : `nat_${Date.now()}_${nativeAboutEvents}`;
+      scheduler.beginNativeRequest(reqId, 12_000, 30_000);
+      void broadcastToXTabs('xalg:rate_limit_updated', {
+        rateLimitedUntil,
+        schedulerStats: scheduler.stats(),
+      });
+      return { ok: true, schedulerStats: scheduler.stats() };
+    }
+
+    if (type === 'xalg:native_about_finished') {
+      const reqId = typeof message.payload?.requestId === 'string' ? message.payload.requestId : '';
+      const status = Number(message.payload?.status) || 0;
+      if (reqId) {
+        scheduler.endNativeRequest(reqId, status >= 200 && status < 300 ? 6_000 : 10_000);
+      }
       void broadcastToXTabs('xalg:rate_limit_updated', {
         rateLimitedUntil,
         schedulerStats: scheduler.stats(),
@@ -872,20 +916,52 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       if (prefs.filterEnabled && prefs.country.lookupPlatformMetadata && unknownAuthors.length) {
         const now = Date.now();
+        // Skip country lookups for posts already excluded by deterministic content filters,
+        // and weight repeating authors across eligible posts.
+        const allParsedHandles = new Set<string>();
+        const eligibleHandles = new Set<string>();
+        const eligibleHits = new Map<string, number>();
+        for (const post of posts) {
+          const postHandles = [post.authorHandle, ...relatedLocationAuthors(post).map((a) => a.handle)]
+            .map((h) => String(h || '').toLowerCase())
+            .filter(Boolean);
+          for (const h of postHandles) allParsedHandles.add(h);
+          const bypassed = prefs.accountOverrides[post.authorHandle]?.mode === 'whitelist_bypass';
+          const detExcluded = !bypassed && (
+            evaluateDeterministicContentRules(post, prefs).length > 0 ||
+            Boolean(prefs.filters.hideAiGeneratedContent && disclosedAiReason(post))
+          );
+          if (!detExcluded) {
+            for (const h of postHandles) {
+              eligibleHandles.add(h);
+              eligibleHits.set(h, (eligibleHits.get(h) || 0) + 1);
+            }
+          }
+        }
+
         await rehydrateMissingFromL2(unknownAuthors, prefs.country, now);
         const sessionEpoch = typeof (message.payload as any)?.sessionEpoch === 'string'
           ? String((message.payload as any).sessionEpoch)
           : undefined;
         const items = unknownAuthors
-          .filter((a) => swL1Cache.classify(a.id, a.handle, prefs.country, now).needsLookup)
-          .map((a) => ({
-            handle: a.handle,
-            accountId: a.id,
-            priority: 'batch' as const,
-            tabId,
-            generation,
-            sessionEpoch,
-          }));
+          .filter((a) => {
+            const h = String(a.handle || '').toLowerCase();
+            if (!h) return false;
+            if (allParsedHandles.has(h) && !eligibleHandles.has(h)) return false;
+            return swL1Cache.classify(a.id, h, prefs.country, now).needsLookup;
+          })
+          .map((a) => {
+            const h = a.handle.toLowerCase();
+            return {
+              handle: h,
+              accountId: a.id,
+              priority: 'batch' as const,
+              hits: eligibleHits.get(h) || 1,
+              tabId,
+              generation,
+              sessionEpoch,
+            };
+          });
         if (items.length) scheduler.enqueue(items);
       }
 
@@ -975,6 +1051,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'xalg:ingest_timeline') {
+      await ensureL1Hydrated();
       const { posts = [], accounts = [] } = message.payload as {
         posts: PostCandidate[];
         accounts: AccountProfile[];
@@ -1036,6 +1113,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'xalg:ingest_about_account') {
+      await ensureL1Hydrated();
       const { accountId, handle, accountBasedIn, locationAccurate } = message.payload || {};
       if (typeof handle !== 'string' || !/^[a-z0-9_]{1,15}$/i.test(handle) ||
           typeof accountBasedIn !== 'string' || !accountBasedIn.trim()) return { ok: false };
@@ -1058,6 +1136,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'xalg:ingest_account_profile') {
+      await ensureL1Hydrated();
       const acc = message.payload as AccountProfile;
       await upsertAccounts([acc]);
       const prev = geoForPost(await getGeoMetadataForAccounts([acc]), acc.id, acc.handle);
@@ -1081,7 +1160,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (opName === 'AboutAccountQuery') {
         aboutRateLimitEvents++;
         rateLimitedUntil = Math.max(rateLimitedUntil, retryAt);
-        scheduler.setExternalBackoff(rateLimitedUntil);
+        scheduler.setExternalBackoff(rateLimitedUntil, true);
         void saveRateLimitUntilToStorage(rateLimitedUntil).catch(() => {});
         void broadcastToXTabs('xalg:rate_limit_updated', {
           rateLimitedUntil,
@@ -1236,6 +1315,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'xalg:update_preferences') {
+      await ensureL1Hydrated();
       const next = message.payload as UserPreferences;
       prefsCache = next;
       swL1Cache.setProtectedCountry(next.country);
@@ -1377,8 +1457,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'xalg:prune_now') {
-      const removed = await pruneStorage(prefs.engine.maxPoolAgeDays, prefs.engine.maxStoredPosts);
-      return { ok: true, removed };
+      const removedPosts = await pruneStorage(prefs.engine.maxPoolAgeDays, prefs.engine.maxStoredPosts);
+      const removedGeo = await pruneGeoMetadata(50_000, 120 * 86_400_000).catch(() => 0);
+      return { ok: true, removed: removedPosts + removedGeo };
     }
 
     if (type === 'xalg:ml_benchmark' || type === 'xalg:ml_capabilities' || type === 'xalg:ml_init') {

@@ -7,6 +7,7 @@ import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
 import {
   L1CountryCache,
   decodeL1Tuples,
+  encodeL1Tuples,
   evaluatePostPreRender,
   warmCountryRules,
   type CompactL1Tuple,
@@ -85,9 +86,34 @@ import type { FeedSource } from '../types/domain';
   // v1.3.0 L1 cache, pre-render config, strict buffer, and diagnostics
   const l1Cache = new L1CountryCache(10_000);
   let l1Hydrated = false;
+  const l1ReadyWaiters: Array<() => void> = [];
+  let initialHydrationWaited = false;
+  let nativeReqSeq = 0;
   let filterConfig: PreRenderFilterConfig | null = null;
   const strictBuffer = new Map<string, BufferedStrictEntry>();
   const MAX_STRICT_BUFFER = 120;
+
+  function resolveL1Ready(): void {
+    while (l1ReadyWaiters.length) {
+      l1ReadyWaiters.shift()?.();
+    }
+  }
+
+  function waitForInitialHydration(timeoutMs = 1500): Promise<boolean> {
+    if (l1Hydrated || initialHydrationWaited) return Promise.resolve(l1Hydrated);
+    initialHydrationWaited = true;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(l1Hydrated);
+      };
+      const timer = setTimeout(done, timeoutMs);
+      l1ReadyWaiters.push(done);
+    });
+  }
   let pausedStrictCursor: { opName: string; cursor: string; source: FeedSource } | null = null;
   const diagnostics = new PerfDiagnostics();
   let networkFilteredTotal = 0;
@@ -428,6 +454,12 @@ import type { FeedSource } from '../types/domain';
       return { text: rawText, payload: parsedObj, modified: false, fallbackNeeded: true, result: res };
     }
 
+    if (res.inlineGeoEntries.length) {
+      emit('l1_inline_delta', {
+        tuples: encodeL1Tuples(res.inlineGeoEntries, res.inlineGeoEntries.length),
+      });
+    }
+
     for (const id of res.consumedStrictIds) strictBuffer.delete(id);
     for (const item of res.withheld) {
       strictBuffer.set(item.id, item);
@@ -563,6 +595,12 @@ import type { FeedSource } from '../types/domain';
         }
         if (!res.ok) return res;
 
+        // Wait briefly for initial extension L1 hydration on cold startup so first timeline batch pre-filters cleanly
+        // (0ms delay on warm loads or when disabled; waits up to 2.5s only on cold SW + cleared storage mirror)
+        if (!l1Hydrated) {
+          await waitForInitialHydration(2500);
+        }
+
         // Zero-overhead pass-through when filtering is explicitly disabled
         if (l1Hydrated && filterConfig && !filterConfig.filterEnabled) {
           if (diagnostics.enabled) {
@@ -615,21 +653,27 @@ import type { FeedSource } from '../types/domain';
 
     // Non-timeline GraphQL (AboutAccountQuery, UserByScreenName, CreateTweet, etc.)
     // Native X AboutAccountQuery passes through untouched and preempts background lookups.
-    if (info.opName === 'AboutAccountQuery') {
+    const isNativeAbout = info.opName === 'AboutAccountQuery';
+    const nativeReqId = isNativeAbout ? `nat_${++nativeReqSeq}` : '';
+    let nativeStatus = 0;
+    let nativeRetryAt = 0;
+    if (isNativeAbout) {
       if (diagnostics.enabled) {
         diagnostics.nativeAboutCalls++;
         updateDiagnosticExposure();
       }
-      emit('native_about_started', { opName: info.opName });
+      emit('native_about_started', { opName: info.opName, requestId: nativeReqId });
     }
     void fetchPromise
       .then(async (res) => {
+        nativeStatus = res.status;
         recordOpMetadata(info, method, reqHeaders, res.status);
-        if (info.opName === 'AboutAccountQuery' && !res.ok && diagnostics.enabled) {
+        if (isNativeAbout && !res.ok && diagnostics.enabled) {
           diagnostics.nativeAboutErrors++;
           updateDiagnosticExposure();
         }
         if (res.status === 429) {
+          nativeRetryAt = parseRetryAt((n) => res.headers.get(n), 10 * 60_000);
           handleNonTimelineGraphQL(info, res.status, (n) => res.headers.get(n), null);
           return;
         }
@@ -637,9 +681,19 @@ import type { FeedSource } from '../types/domain';
         handleNonTimelineGraphQL(info, res.status, (n) => res.headers.get(n), payload);
       })
       .catch(() => {
-        if (info.opName === 'AboutAccountQuery' && diagnostics.enabled) {
+        if (isNativeAbout && diagnostics.enabled) {
           diagnostics.nativeAboutErrors++;
           updateDiagnosticExposure();
+        }
+      })
+      .finally(() => {
+        if (isNativeAbout) {
+          emit('native_about_finished', {
+            opName: info.opName,
+            requestId: nativeReqId,
+            status: nativeStatus,
+            retryAt: nativeRetryAt,
+          });
         }
       });
 
@@ -779,18 +833,23 @@ import type { FeedSource } from '../types/domain';
       meta.startedAt = performance.now();
       if (meta.info) {
         const info = meta.info;
-        if (!info.source && info.opName === 'AboutAccountQuery') {
+        const isNativeAbout = !info.source && info.opName === 'AboutAccountQuery';
+        const nativeReqId = isNativeAbout ? `nat_${++nativeReqSeq}` : '';
+        let nativeStatus = 0;
+        let nativeRetryAt = 0;
+        if (isNativeAbout) {
           if (diagnostics.enabled) {
             diagnostics.nativeAboutCalls++;
             updateDiagnosticExposure();
           }
-          emit('native_about_started', { opName: info.opName });
+          emit('native_about_started', { opName: info.opName, requestId: nativeReqId });
         }
         this.addEventListener(
           'load',
           () => {
             try {
               const status = getNativeStatus(this);
+              nativeStatus = status;
               recordOpMetadata(info, meta.method, meta.headers, status);
               if (info.source) {
                 // Ensure async ingest triggers even if page only listened without reading getter yet
@@ -799,11 +858,12 @@ import type { FeedSource } from '../types/domain';
                 }
                 return;
               }
-              if (info.opName === 'AboutAccountQuery' && status >= 400 && diagnostics.enabled) {
+              if (isNativeAbout && status >= 400 && diagnostics.enabled) {
                 diagnostics.nativeAboutErrors++;
                 updateDiagnosticExposure();
               }
               if (status === 429) {
+                nativeRetryAt = parseRetryAt((n) => this.getResponseHeader(n), 10 * 60_000);
                 handleNonTimelineGraphQL(info, status, (n) => this.getResponseHeader(n), null);
                 return;
               }
@@ -822,6 +882,20 @@ import type { FeedSource } from '../types/domain';
           },
           { once: true },
         );
+        if (isNativeAbout) {
+          this.addEventListener(
+            'loadend',
+            () => {
+              emit('native_about_finished', {
+                opName: info.opName,
+                requestId: nativeReqId,
+                status: nativeStatus,
+                retryAt: nativeRetryAt,
+              });
+            },
+            { once: true },
+          );
+        }
       }
     }
     return origSend.call(this, body as any);
@@ -927,6 +1001,7 @@ import type { FeedSource } from '../types/domain';
         warmCountryRules(config.country);
       }
       l1Hydrated = true;
+      resolveL1Ready();
       diagnostics.setEnabled(Boolean(diagnosticsEnabled));
       updateDiagnosticExposure();
       emitStrictBufferStatus();

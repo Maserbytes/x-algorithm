@@ -157,27 +157,35 @@ export function encodeL1Tuples(
 ): CompactL1Tuple[] {
   const now = Date.now();
   const rules = country ? compileCountryRules(country) : null;
-  const sorted = Array.from(entries)
-    .sort((a, b) => {
-      const tierDiff = l1RetentionTier(b, rules, now) - l1RetentionTier(a, rules, now);
-      if (tierDiff !== 0) return tierDiff;
-      return b.updatedAt - a.updatedAt;
-    })
-    .slice(0, maxCount);
-  return sorted.map((e) => [
-    e.accountId,
-    e.handle,
-    e.code,
-    e.label,
-    e.macroRegion,
-    provenanceToChar(e.provenance),
-    e.locationAccurate === true ? 1 : e.locationAccurate === false ? 0 : -1,
-    e.updatedAt,
-    e.nextRefreshAt,
-    e.negativeUntil ?? 0,
-    e.lastFailureAt ?? 0,
-    e.consecutiveFailures ?? 0,
-  ]);
+  const decorated = Array.from(entries, (entry) => ({
+    entry,
+    tier: l1RetentionTier(entry, rules, now),
+  }));
+  decorated.sort((a, b) => {
+    const tierDiff = b.tier - a.tier;
+    if (tierDiff !== 0) return tierDiff;
+    return b.entry.updatedAt - a.entry.updatedAt;
+  });
+  const limit = Math.min(decorated.length, maxCount);
+  const out: CompactL1Tuple[] = new Array(limit);
+  for (let i = 0; i < limit; i++) {
+    const e = decorated[i]!.entry;
+    out[i] = [
+      e.accountId,
+      e.handle,
+      e.code,
+      e.label,
+      e.macroRegion,
+      provenanceToChar(e.provenance),
+      e.locationAccurate === true ? 1 : e.locationAccurate === false ? 0 : -1,
+      e.updatedAt,
+      e.nextRefreshAt,
+      e.negativeUntil ?? 0,
+      e.lastFailureAt ?? 0,
+      e.consecutiveFailures ?? 0,
+    ];
+  }
+  return out;
 }
 
 export function decodeL1Tuples(tuples: CompactL1Tuple[]): L1GeoEntry[] {
@@ -306,7 +314,7 @@ export function checkLocationRule(
   }
   if (!rules.requireConfirmed || !rules.hasExclusions) {
     if (umbrellaCheck?.overlapsBlocked) {
-      return 'Blocked/overlapping region (' + umbrellaCheck.umbrella.label + ')';
+      return 'Broad region overlaps excluded country/region (' + umbrellaCheck.umbrella.label + ')';
     }
     return null;
   }
@@ -324,10 +332,10 @@ export function checkLocationRule(
   }
   if (trusted && umbrellaCheck) {
     if (!umbrellaCheck.overlapsBlocked) return null;
-    return 'Blocked/overlapping region (' + umbrellaCheck.umbrella.label + ')';
+    return 'Broad region overlaps excluded country/region (' + umbrellaCheck.umbrella.label + ')';
   }
   if (umbrellaCheck?.overlapsBlocked) {
-    return 'Blocked/overlapping region (' + umbrellaCheck.umbrella.label + ')';
+    return 'Broad region overlaps excluded country/region (' + umbrellaCheck.umbrella.label + ')';
   }
   return 'Location could not be cleared against your country and region blocks';
 }
@@ -340,9 +348,15 @@ function pickBetterL1(a: L1GeoEntry | undefined, b: L1GeoEntry): L1GeoEntry {
   if (!a) return b;
   const ra = l1Rank(a);
   const rb = l1Rank(b);
-  if (rb > ra) return b;
-  if (ra > rb) return a;
-  return b.updatedAt >= a.updatedAt ? b : a;
+  if (rb !== ra) return rb > ra ? b : a;
+  if (b.updatedAt !== a.updatedAt) return b.updatedAt > a.updatedAt ? b : a;
+  const aCode = a.code ? 1 : 0;
+  const bCode = b.code ? 1 : 0;
+  if (bCode !== aCode) return bCode > aCode ? b : a;
+  const aNum = NUMERIC_ID_RE.test(a.accountId) ? 1 : 0;
+  const bNum = NUMERIC_ID_RE.test(b.accountId) ? 1 : 0;
+  if (bNum !== aNum) return bNum > aNum ? b : a;
+  return b;
 }
 
 export class L1CountryCache {
@@ -412,6 +426,9 @@ export class L1CountryCache {
         } else {
           this.byHandle.delete(chosen.handle);
           this.byHandle.set(chosen.handle, pickBetterL1(existingAlias, chosen));
+        }
+        if (NUMERIC_ID_RE.test(chosen.accountId)) {
+          this.byId.delete(`handle:${chosen.handle}`);
         }
       }
     } else if (handle) {

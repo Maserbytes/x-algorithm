@@ -53,6 +53,51 @@ export function evaluateFilters(params: {
   return evaluateHardFilters(params.post, params.geo, params.prefs, params.related) ?? evaluateContentFilters(params);
 }
 
+export function evaluateDeterministicContentRules(
+  post: PostCandidate,
+  prefs: UserPreferences,
+): Array<{ category: FilteredPostRecord['category']; reason: string }> {
+  const override: AccountOverride | undefined = prefs.accountOverrides[post.authorHandle.toLowerCase()];
+  if (override?.mode === 'whitelist_bypass') return [];
+
+  const matches: Array<{ category: FilteredPostRecord['category']; reason: string }> = [];
+  const lang = post.language;
+  if (prefs.filters.blockedLanguages.includes(lang)) {
+    matches.push({ category: 'language', reason: `Blocked language (${lang})` });
+  }
+  if (
+    prefs.filters.allowedLanguages.length > 0 &&
+    lang !== 'und' &&
+    !prefs.filters.allowedLanguages.includes(lang)
+  ) {
+    matches.push({ category: 'language', reason: `Language (${lang}) outside allowed list` });
+  }
+
+  const f = prefs.filters;
+  const checks: Array<[enabled: boolean, fails: boolean, reason: string]> = [
+    [!f.includeReposts, post.kind === 'repost', 'Reposts excluded'],
+    [!f.includeQuotes, post.kind === 'quote', 'Quote posts excluded'],
+    [!f.includeReplies, post.kind === 'reply' && !post.isThread, 'Replies excluded'],
+    [!f.includeImages, post.formats.includes('image'), 'Image posts excluded'],
+    [!f.includeVideos, post.formats.includes('video'), 'Video posts excluded'],
+    [!f.includeGifs, post.formats.includes('gif'), 'GIF posts excluded'],
+    [!f.includePolls, post.formats.includes('poll'), 'Polls excluded'],
+    [!f.includeTextOnly, post.formats.length === 1 && post.formats[0] === 'text', 'Text-only posts excluded'],
+    [!f.includeLongForm, post.isLongForm, 'Long-form posts excluded'],
+    [f.verifiedFilter === 'verified_only', !post.authorVerified, 'Unverified account excluded'],
+    [f.verifiedFilter === 'unverified_only', post.authorVerified, 'Verified account excluded'],
+    [f.relationshipFilter === 'mutuals_only', post.isMutual !== true, 'Non-mutual account excluded'],
+    [f.relationshipFilter === 'following_only', post.isFollowing !== true, 'Non-followed account excluded'],
+    [f.relationshipFilter === 'unfamiliar_only', post.isFollowing === true || post.isMutual === true, 'Followed/mutual account excluded'],
+  ];
+  const activeChecks = checks.filter(([enabled]) => enabled);
+  const failures = activeChecks.filter(([, fails]) => fails);
+  if (f.logic === 'all' || (activeChecks.length > 0 && failures.length === activeChecks.length)) {
+    for (const [, , reason] of failures) matches.push({ category: 'format', reason });
+  }
+  return matches;
+}
+
 export function evaluateContentFilters(params: {
   post: PostCandidate;
   analysis: SemanticAnalysis;
@@ -73,17 +118,9 @@ export function evaluateContentFilters(params: {
     if (!primaryCategory) primaryCategory = cat;
   };
 
-  // 1. Language filters
-  const lang = post.language;
-  if (prefs.filters.blockedLanguages.includes(lang)) {
-    mark('language', `Blocked language (${lang})`);
-  }
-  if (
-    prefs.filters.allowedLanguages.length > 0 &&
-    lang !== 'und' &&
-    !prefs.filters.allowedLanguages.includes(lang)
-  ) {
-    mark('language', `Language (${lang}) outside allowed list`);
+  // 1 & 4. Deterministic language & structural / verification / relationship filters
+  for (const hit of evaluateDeterministicContentRules(post, prefs)) {
+    mark(hit.category, hit.reason);
   }
 
   // 2. Topic & custom category strict exclusions (0 preference or explicit strict list)
@@ -96,30 +133,6 @@ export function evaluateContentFilters(params: {
     if ((strict || (isZeroStrict && t.confidence >= 0.36)) && t.confidence >= 0.32) {
       mark('topic', `Suppressed topic: ${t.label}`);
     }
-  }
-
-  // 4. Content type / structural / verification / relationship conditions
-  const f = prefs.filters;
-  const checks: Array<[enabled: boolean, fails: boolean, reason: string]> = [
-    [!f.includeReposts, post.kind === 'repost', 'Reposts excluded'],
-    [!f.includeQuotes, post.kind === 'quote', 'Quote posts excluded'],
-    [!f.includeReplies, post.kind === 'reply' && !post.isThread, 'Replies excluded'],
-    [!f.includeImages, post.formats.includes('image'), 'Image posts excluded'],
-    [!f.includeVideos, post.formats.includes('video'), 'Video posts excluded'],
-    [!f.includeGifs, post.formats.includes('gif'), 'GIF posts excluded'],
-    [!f.includePolls, post.formats.includes('poll'), 'Polls excluded'],
-    [!f.includeTextOnly, post.formats.length === 1 && post.formats[0] === 'text', 'Text-only posts excluded'],
-    [!f.includeLongForm, post.isLongForm, 'Long-form posts excluded'],
-    [f.verifiedFilter === 'verified_only', !post.authorVerified, 'Unverified account excluded'],
-    [f.verifiedFilter === 'unverified_only', post.authorVerified, 'Verified account excluded'],
-    [f.relationshipFilter === 'mutuals_only', post.isMutual !== true, 'Non-mutual account excluded'],
-    [f.relationshipFilter === 'following_only', post.isFollowing !== true, 'Non-followed account excluded'],
-    [f.relationshipFilter === 'unfamiliar_only', post.isFollowing === true || post.isMutual === true, 'Followed/mutual account excluded'],
-  ];
-  const activeChecks = checks.filter(([enabled]) => enabled);
-  const failures = activeChecks.filter(([, fails]) => fails);
-  if (f.logic === 'all' || failures.length === activeChecks.length) {
-    for (const [, , reason] of failures) mark('format', reason);
   }
 
   // 5. Special safety & spam flags

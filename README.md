@@ -89,21 +89,20 @@ Defaults are intentionally mild: ads/promotional spam, suspected AI spam, giveaw
 ---
 
 ## Privacy and performance
-
-- Posts, embeddings, analyses, preferences, and feedback stay in browser IndexedDB.
+- Posts, embeddings, analyses, preferences, and feedback stay in browser IndexedDB (`XAlgorithmDB` v2).
 - Network requests go only to the X endpoints the logged-in page already uses, plus optional model files from Hugging Face when you enable a neural feature. Posts and photos are analyzed on the device. The default engine downloads no models.
 - No telemetry leaves the browser. Adaptive learning never performs automatic likes, follows, reposts, or replies.
-- The page load path was reduced to a small DOM observer (9.12 KB JS / 1.31 KB CSS, ~3.5 KB / 0.6 KB gzipped) instead of a full second timeline renderer. Transformers.js (582 KB) is now lazy-loaded only for neural models.
+- Pre-render filtering runs via a dedicated `MAIN`-world bridge (`x-bridge.js`, `62.79 kB` / `20.71 kB` gzipped) paired with a slim `ISOLATED`-world companion (`timeline-app.js`, `64.10 kB` / `21.58 kB` gzipped; `timeline-app.css`, `2.52 kB`). Transformers.js (`582.40 kB`) is lazy-loaded only for neural models.
 
 ---
 
 ## Verification and benchmarks
 
-- `npm run typecheck` — clean.
-- `npm test` — 6 files, 15 tests passing (including region-block regression).
-- 500-post pipeline benchmark: analyze **246.1 ms** (0.492 ms/post), rank **63.3 ms**.
-- Local model benchmark: `local-semantic-v1`, 256 dims, **0.9 ms / 4 posts** after warm-up; WASM SIMD available, WebGPU unavailable in the test environment.
-- Live Chrome verification of v1.1.0: no Your Algorithm tab is injected, the On/Off pill appears beside the X tabs, visible posts are evaluated in place, unwanted posts are hidden with the count shown on the pill, and toggling Off restores the feed instantly. Typecheck, all tests, and both production builds pass.
+- `npm run typecheck` — clean (`0` errors).
+- `npm test` — 10 files, 37 unit/regression tests passing.
+- `npm run test:browser` — 9 Playwright Chromium E2E tests passing (warm pre-render, cold Smooth, Strict buffering/429, XHR/fallback/For You & Following, multi-tab/toggle, mobile 4x CPU, deep scroll L1→L2 & umbrella regions, native `AboutAccountQuery` isolation/reuse).
+- `npm run test:stress` — 6 extended stress & benchmark suites passing (220 consecutive batches / 3,520 posts across 12,000+ L2 rows and SW restart: **0 leaked blocked posts**, **0 wasted lookups**, `avg 0.58 ms` transform; 50,500-row L2 bounded hydration & pruning; concurrent native `AboutAccountQuery` protection; persistent browser restart; Strict DOM fallback; disabled vs Smooth/Strict 60-batch comparison).
+- Live Chrome verification on signed-in `x.com/home`: pre-render filtering active (`On · 55 hidden`, `avg 4.7 ms` live GraphQL transform) and native `AboutAccountQuery` (`x.com/elonmusk/about`) returned `HTTP 200` alongside background lookups.
 
 ---
 

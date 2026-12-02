@@ -119,6 +119,42 @@ export const UMBRELLA_PLATFORM_REGIONS: Record<string, UmbrellaRegionDefinition>
     label: 'Americas',
     regions: ['north_america', 'latin_america'],
   },
+  east_asia_and_pacific: {
+    label: 'East Asia & Pacific',
+    regions: ['east_asia', 'southeast_asia', 'oceania'],
+  },
+  east_asia_pacific: {
+    label: 'East Asia & Pacific',
+    regions: ['east_asia', 'southeast_asia', 'oceania'],
+  },
+  europe_and_central_asia: {
+    label: 'Europe & Central Asia',
+    regions: ['western_europe', 'eastern_europe', 'central_asia'],
+  },
+  europe_central_asia: {
+    label: 'Europe & Central Asia',
+    regions: ['western_europe', 'eastern_europe', 'central_asia'],
+  },
+  latin_america_and_the_caribbean: {
+    label: 'Latin America & Caribbean',
+    regions: ['latin_america'],
+  },
+  latin_america_and_caribbean: {
+    label: 'Latin America & Caribbean',
+    regions: ['latin_america'],
+  },
+  middle_east_and_north_africa: {
+    label: 'Middle East & North Africa',
+    regions: ['middle_east_north_africa'],
+  },
+  east_and_south_asia: {
+    label: 'East & South Asia',
+    regions: ['east_asia', 'south_asia'],
+  },
+  east_south_asia: {
+    label: 'East & South Asia',
+    regions: ['east_asia', 'south_asia'],
+  },
   south_america: {
     label: 'South America',
     regions: ['latin_america'],
@@ -133,12 +169,45 @@ export const UMBRELLA_PLATFORM_REGIONS: Record<string, UmbrellaRegionDefinition>
   },
 };
 
+const LATIN_SPECIAL_CHAR_MAP: Record<string, string> = {
+  ı: 'i',
+  İ: 'i',
+  ł: 'l',
+  Ł: 'l',
+  ø: 'o',
+  Ø: 'o',
+  æ: 'ae',
+  Æ: 'ae',
+  œ: 'oe',
+  Œ: 'oe',
+  ß: 'ss',
+  đ: 'd',
+  Đ: 'd',
+};
+
+/**
+ * Normalizes geographic labels safely across accents, smart quotes, dashes, ampersands, and spacing,
+ * while preserving CJK/Hangul/Cyrillic scripts intact.
+ */
+export function normalizeGeoText(raw: string): string {
+  const replaced = String(raw || '')
+    .replace(/[\u2018\u2019\u02bc`]/g, "'")
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/[ıİłŁøØæÆœŒßđĐ]/g, (ch) => LATIN_SPECIAL_CHAR_MAP[ch] ?? ch);
+  const decomposed = replaced.normalize('NFD');
+  const folded = decomposed.replace(/([A-Za-z])[\u0300-\u036f]+/g, '$1').normalize('NFC');
+  return folded
+    .replace(/&/g, ' and ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 export function resolveUmbrellaPlatformRegions(codeOrLabel: string | null | undefined): UmbrellaRegionDefinition | null {
   if (!codeOrLabel) return null;
   const trimmed = codeOrLabel.trim();
   if (!trimmed) return null;
-  const normalized = (trimmed.startsWith('RAW:') ? trimmed.slice(4) : trimmed)
-    .toLowerCase()
+  const normalized = normalizeGeoText(trimmed.startsWith('RAW:') ? trimmed.slice(4) : trimmed)
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '');
   if (!normalized) return null;
@@ -187,25 +256,27 @@ const REGION_CODES: Record<MacroRegionId, string[]> = {
 };
 
 const COUNTRY_OVERRIDES: Record<string, { name?: string; aliases: string[] }> = {
-  US: { name: 'United States', aliases: ['usa', 'u.s.', 'u.s.a.', 'united states of america', 'america', 'new york', 'nyc', 'san francisco', 'sf', 'bay area', 'los angeles', 'seattle', 'austin', 'chicago', 'boston', 'miami', 'silicon valley', 'texas', 'california'] },
-  GB: { name: 'United Kingdom', aliases: ['uk', 'u.k.', 'britain', 'great britain', 'england', 'scotland', 'wales', 'northern ireland', 'london', 'manchester', 'edinburgh'] },
+  US: { name: 'United States', aliases: ['usa', 'u.s.', 'u.s.a.', 'united states of america', 'the united states', 'america', 'new york', 'nyc', 'san francisco', 'sf', 'bay area', 'los angeles', 'seattle', 'austin', 'chicago', 'boston', 'miami', 'silicon valley', 'texas', 'california'] },
+  GB: { name: 'United Kingdom', aliases: ['uk', 'u.k.', 'united kingdom of great britain and northern ireland', 'britain', 'great britain', 'england', 'scotland', 'wales', 'northern ireland', 'london', 'manchester', 'edinburgh'] },
   CA: { aliases: ['toronto', 'vancouver', 'montreal', 'ottawa', 'ontario', 'british columbia'] },
-  DE: { aliases: ['deutschland', 'berlin', 'munich', 'münchen', 'hamburg', 'frankfurt'] },
-  FR: { aliases: ['paris', 'lyon', 'marseille'] },
+  DE: { aliases: ['deutschland', 'federal republic of germany', 'berlin', 'munich', 'münchen', 'hamburg', 'frankfurt'] },
+  FR: { aliases: ['french republic', 'paris', 'lyon', 'marseille'] },
   JP: { aliases: ['nihon', 'nippon', 'tokyo', 'osaka', 'kyoto', '日本', '東京'] },
-  KR: { name: 'South Korea', aliases: ['korea', 'republic of korea', 'seoul', 'busan', '한국', '서울'] },
-  IN: { aliases: ['bharat', 'mumbai', 'bengaluru', 'bangalore', 'new delhi', 'delhi', 'hyderabad', 'pune', 'chennai', 'kolkata', 'india'] },
+  KR: { name: 'South Korea', aliases: ['korea', 'republic of korea', 'korea, republic of', 'seoul', 'busan', '한국', '서울'] },
+  KP: { name: 'North Korea', aliases: ["democratic people's republic of korea", 'korea, democratic people\'s republic of', 'dprk', 'pyongyang'] },
+  IN: { aliases: ['bharat', 'republic of india', 'mumbai', 'bengaluru', 'bangalore', 'new delhi', 'delhi', 'hyderabad', 'pune', 'chennai', 'kolkata', 'india'] },
   BR: { aliases: ['brasil', 'são paulo', 'sao paulo', 'rio de janeiro'] },
   ES: { aliases: ['españa', 'espana', 'madrid', 'barcelona'] },
   IT: { aliases: ['italia', 'rome', 'roma', 'milan', 'milano'] },
-  NL: { aliases: ['nederland', 'holland', 'amsterdam', 'rotterdam'] },
+  NL: { aliases: ['nederland', 'the netherlands', 'holland', 'amsterdam', 'rotterdam'] },
   AU: { aliases: ['sydney', 'melbourne', 'brisbane', 'perth'] },
-  SG: { aliases: ['singapore'] },
-  TW: { aliases: ['taipei', '台灣', '臺灣'] },
-  HK: { aliases: ['hong kong', '香港'] },
-  AE: { name: 'United Arab Emirates', aliases: ['uae', 'dubai', 'abu dhabi'] },
-  SA: { aliases: ['riyadh', 'jeddah', 'ksa'] },
-  TR: { name: 'Turkey', aliases: ['türkiye', 'turkiye', 'istanbul', 'ankara'] },
+  SG: { aliases: ['singapore', 'republic of singapore'] },
+  TW: { aliases: ['taiwan', 'taiwan, province of china', 'chinese taipei', 'republic of china', 'taipei', '台灣', '臺灣'] },
+  HK: { aliases: ['hong kong', 'hong kong sar china', 'hong kong sar', '香港'] },
+  MO: { aliases: ['macao', 'macau', 'macao sar china', 'macau sar china', 'macao sar', 'macau sar', '澳門'] },
+  AE: { name: 'United Arab Emirates', aliases: ['uae', 'u.a.e.', 'dubai', 'abu dhabi'] },
+  SA: { aliases: ['saudi arabia', 'kingdom of saudi arabia', 'riyadh', 'jeddah', 'ksa'] },
+  TR: { name: 'Turkey', aliases: ['türkiye', 'turkiye', 'republic of turkiye', 'republic of turkey', 'istanbul', 'ankara'] },
   RU: { aliases: ['russia', 'russian federation', 'moscow', 'saint petersburg', 'россия', 'москва'] },
   UA: { aliases: ['kyiv', 'kiev', 'ukraine', 'україна'] },
   PL: { aliases: ['polska', 'warsaw', 'krakow'] },
@@ -213,7 +284,10 @@ const COUNTRY_OVERRIDES: Record<string, { name?: string; aliases: string[] }> = 
   CH: { aliases: ['switzerland', 'zurich', 'zürich', 'geneva', 'schweiz', 'suisse'] },
   IL: { aliases: ['tel aviv', 'jerusalem'] },
   ID: { aliases: ['jakarta', 'bali'] },
-  PH: { aliases: ['manila'] },
+  PH: { aliases: ['the philippines', 'manila'] },
+  VN: { name: 'Vietnam', aliases: ['viet nam', 'ho chi minh city', 'saigon', 'hanoi'] },
+  TH: { aliases: ['bangkok'] },
+  MY: { aliases: ['kuala lumpur'] },
   MX: { aliases: ['méxico', 'mexico city', 'cdmx'] },
   AR: { aliases: ['buenos aires'] },
   NG: { aliases: ['lagos', 'abuja'] },
@@ -222,9 +296,29 @@ const COUNTRY_OVERRIDES: Record<string, { name?: string; aliases: string[] }> = 
   PK: { aliases: ['karachi', 'lahore', 'islamabad'] },
   BD: { aliases: ['dhaka'] },
   EG: { aliases: ['cairo'] },
-  CN: { aliases: ['china', 'beijing', 'shanghai', 'shenzhen', 'hangzhou', '中国'] },
+  CN: { aliases: ['china', "people's republic of china", 'prc', 'beijing', 'shanghai', 'shenzhen', 'hangzhou', '中国'] },
+  CZ: { name: 'Czechia', aliases: ['czech republic', 'prague', 'praha'] },
+  CI: { name: "Côte d'Ivoire", aliases: ['ivory coast', "cote d'ivoire", 'cote divoire', 'abidjan'] },
+  CV: { aliases: ['cabo verde', 'cape verde'] },
+  SZ: { aliases: ['eswatini', 'swaziland'] },
+  MK: { aliases: ['north macedonia', 'macedonia', 'republic of north macedonia'] },
+  MM: { aliases: ['myanmar', 'burma', 'myanmar (burma)'] },
+  TL: { aliases: ['timor-leste', 'east timor'] },
+  CD: { aliases: ['democratic republic of the congo', 'congo, democratic republic of the', 'dr congo', 'drc', 'congo-kinshasa', 'congo (kinshasa)', 'kinshasa'] },
+  CG: { aliases: ['republic of the congo', 'congo, republic of the', 'congo-brazzaville', 'congo (brazzaville)', 'brazzaville'] },
+  IR: { aliases: ['iran', 'islamic republic of iran', 'iran, islamic republic of', 'tehran'] },
+  SY: { aliases: ['syria', 'syrian arab republic'] },
+  VE: { aliases: ['venezuela', 'bolivarian republic of venezuela'] },
+  BO: { aliases: ['bolivia', 'plurinational state of bolivia'] },
+  TZ: { aliases: ['tanzania', 'united republic of tanzania'] },
+  MD: { aliases: ['moldova', 'republic of moldova'] },
+  LA: { aliases: ['laos', 'lao pdr', "lao people's democratic republic"] },
+  BN: { aliases: ['brunei', 'brunei darussalam'] },
+  VA: { aliases: ['vatican city', 'holy see', 'vatican'] },
+  GM: { aliases: ['gambia', 'the gambia'] },
+  BS: { aliases: ['bahamas', 'the bahamas'] },
   XK: { name: 'Kosovo', aliases: ['kosova'] },
-  PS: { name: 'Palestine', aliases: ['palestinian territories'] },
+  PS: { name: 'Palestine', aliases: ['state of palestine', 'palestinian territories', 'west bank and gaza'] },
 };
 
 const displayNames = typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function'
@@ -268,16 +362,20 @@ const REGION_ALIAS_INDEX = new Map<string, { id: MacroRegionId; label: string }>
 
 for (const c of COUNTRIES) {
   EXACT_NAME_INDEX.set(c.name.toLowerCase(), c);
+  EXACT_NAME_INDEX.set(normalizeGeoText(c.name), c);
   EXACT_NAME_INDEX.set(c.code.toLowerCase(), c);
   for (const alias of c.aliases || []) {
     ALIAS_INDEX.set(alias.toLowerCase(), c);
+    ALIAS_INDEX.set(normalizeGeoText(alias), c);
   }
 }
 
 for (const r of MACRO_REGIONS) {
   REGION_ALIAS_INDEX.set(r.label.toLowerCase(), { id: r.id, label: r.label });
+  REGION_ALIAS_INDEX.set(normalizeGeoText(r.label), { id: r.id, label: r.label });
   for (const alias of r.platformAliases) {
     REGION_ALIAS_INDEX.set(alias.toLowerCase(), { id: r.id, label: r.label });
+    REGION_ALIAS_INDEX.set(normalizeGeoText(alias), { id: r.id, label: r.label });
   }
 }
 
@@ -322,8 +420,13 @@ export function resolvePlatformLocation(raw: string | null | undefined): {
   const cleaned = String(raw || '').trim();
   if (!cleaned) return { code: null, label: null, macroRegion: null };
   const lower = cleaned.toLowerCase();
+  const normalized = normalizeGeoText(cleaned);
 
-  const exactCountry = EXACT_NAME_INDEX.get(lower) || ALIAS_INDEX.get(lower);
+  const exactCountry =
+    EXACT_NAME_INDEX.get(lower) ||
+    ALIAS_INDEX.get(lower) ||
+    EXACT_NAME_INDEX.get(normalized) ||
+    ALIAS_INDEX.get(normalized);
   if (exactCountry) {
     return {
       code: exactCountry.code,
@@ -332,7 +435,7 @@ export function resolvePlatformLocation(raw: string | null | undefined): {
     };
   }
 
-  const macro = REGION_ALIAS_INDEX.get(lower);
+  const macro = REGION_ALIAS_INDEX.get(lower) || REGION_ALIAS_INDEX.get(normalized);
   if (macro) {
     return {
       code: `REG:${macro.id}`,
@@ -342,7 +445,7 @@ export function resolvePlatformLocation(raw: string | null | undefined): {
   }
 
   // Accept a country followed by a qualifier, without guessing across multiple locations.
-  const qualifiedName = lower.match(/^([^()]+)\s*\([^()]+\)$/)?.[1]?.trim();
+  const qualifiedName = normalized.match(/^([^()]+)\s*\([^()]+\)$/)?.[1]?.trim();
   const qualifiedCountry = qualifiedName && (EXACT_NAME_INDEX.get(qualifiedName) || ALIAS_INDEX.get(qualifiedName));
   if (qualifiedCountry) {
     return { code: qualifiedCountry.code, label: qualifiedCountry.name, macroRegion: qualifiedCountry.region };
@@ -350,8 +453,8 @@ export function resolvePlatformLocation(raw: string | null | undefined): {
 
   // Unknown or new X region string: preserve literal label without guessing ISO code
   return {
-    code: `RAW:${lower.replace(/[^a-z0-9]+/g, '_').slice(0, 32)}`,
-    label: cleaned,
+    code: `RAW:${normalized.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32)}`,
+    label: cleaned.replace(/\s+/g, ' ').trim(),
     macroRegion: null,
   };
 }
@@ -367,13 +470,13 @@ export function parseSelfReportedLocation(raw: string | null | undefined): {
 } {
   const cleaned = String(raw || '').trim();
   if (!cleaned || cleaned.length > 80) return { code: null, label: null, macroRegion: null };
-  const lower = cleaned.toLowerCase().replace(/[|•·]/g, ',');
+  const lower = normalizeGeoText(cleaned).replace(/[|•·]/g, ',');
   if (NON_GEO_DENYLIST.has(lower)) return { code: null, label: null, macroRegion: null };
 
   // Strip trailing/leading emojis & punctuation carefully
   const parts = lower
     .split(',')
-    .map((p) => p.replace(/[^\p{L}\p{N}\s.'-]/gu, '').trim())
+    .map((p) => p.replace(/[^\p{L}\p{N}\s.'-]/gu, '').replace(/\s+/g, ' ').trim())
     .filter(Boolean);
 
   // Check from most-specific rightmost token (e.g. "Austin, TX, USA" -> check USA, then Austin)
@@ -389,7 +492,7 @@ export function parseSelfReportedLocation(raw: string | null | undefined): {
   }
 
   // Whole-string exact check (excluding short 2-letter codes that collide with common words like "in", "is", "me", "to", "no", "it")
-  const whole = lower.replace(/[^\p{L}\p{N}\s.'-]/gu, '').trim();
+  const whole = lower.replace(/[^\p{L}\p{N}\s.'-]/gu, '').replace(/\s+/g, ' ').trim();
   if (whole.length >= 3) {
     const match = EXACT_NAME_INDEX.get(whole) || ALIAS_INDEX.get(whole);
     if (match) {
@@ -496,7 +599,17 @@ export function preferredGeo(a?: GeoMetadata | null, b?: GeoMetadata | null): Ge
   if (!b) return a;
   const rank = (geo: GeoMetadata) => geo.provenance === 'platform_inferred' ? 2
     : geo.provenance === 'profile_self_reported' ? 1 : 0;
-  return rank(a) > rank(b) || (rank(a) === rank(b) && a.updatedAt > b.updatedAt) ? a : b;
+  const ra = rank(a);
+  const rb = rank(b);
+  if (ra !== rb) return ra > rb ? a : b;
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
+  const aCode = a.code ? 1 : 0;
+  const bCode = b.code ? 1 : 0;
+  if (aCode !== bCode) return aCode > bCode ? a : b;
+  const aNum = /^\d+$/.test(a.accountId) ? 1 : 0;
+  const bNum = /^\d+$/.test(b.accountId) ? 1 : 0;
+  if (aNum !== bNum) return aNum > bNum ? a : b;
+  return b;
 }
 
 export function relatedLocationAuthors(post: PostCandidate): { id: string; handle: string }[] {

@@ -141,6 +141,11 @@ export function setupPageBridgeListeners(): void {
       return;
     }
 
+    if (msg.type === 'l1_inline_delta' && Array.isArray(msg.payload?.tuples)) {
+      onL1Delta?.(msg.payload.tuples as CompactL1Tuple[], 0);
+      return;
+    }
+
     if (msg.type === 'timeline_fallback') {
       onTimelineFallback?.(msg.payload);
       return;
@@ -173,6 +178,11 @@ export function setupPageBridgeListeners(): void {
 
     if (msg.type === 'native_about_started') {
       void sendBg('xalg:native_about_started', msg.payload);
+      return;
+    }
+
+    if (msg.type === 'native_about_finished') {
+      void sendBg('xalg:native_about_finished', msg.payload);
       return;
     }
   });

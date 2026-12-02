@@ -37,6 +37,7 @@ export interface DiagnosticsSnapshot {
     fallbackBatches: number;
     paginationBatches: number;
     idbTransactions: number;
+    adaptiveDegradedEvents: number;
   };
 }
 
@@ -114,6 +115,7 @@ export class PerfDiagnostics {
   fallbackBatches = 0;
   paginationBatches = 0;
   idbTransactions = 0;
+  adaptiveDegradedEvents = 0;
 
   private observer: PerformanceObserver | null = null;
 
@@ -154,6 +156,7 @@ export class PerfDiagnostics {
     this.duplicateEvaluations = 0;
     this.fallbackBatches = 0;
     this.paginationBatches = 0;
+    this.adaptiveDegradedEvents = 0;
   }
 
   recordTransform(parseMs: number, transformMs: number, stringifyMs: number, nativeMs?: number): void {
@@ -217,6 +220,7 @@ export class PerfDiagnostics {
         fallbackBatches: this.fallbackBatches,
         paginationBatches: this.paginationBatches,
         idbTransactions: this.idbTransactions,
+        adaptiveDegradedEvents: this.adaptiveDegradedEvents,
       },
     };
   }

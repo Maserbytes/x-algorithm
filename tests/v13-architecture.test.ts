@@ -465,4 +465,124 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
     expect(scheduler.stats().queued).toBe(0); // 429 item is NOT re-looped!
     scheduler.dispose();
   });
+
+  it('prioritizes repeating authors and aged entries, honors outstanding native checks, adapts on 429, and guards sessionEpoch unload races', async () => {
+    let clock = 2_000_000;
+    const executed: string[] = [];
+
+    const scheduler = new GeoLookupScheduler({
+      minIntervalMs: 0,
+      maxConcurrency: 1,
+      rollingShortWindowMs: 60_000,
+      rollingShortLimit: 10,
+      rollingLongWindowMs: 15 * 60_000,
+      rollingLongLimit: 45,
+      rateLimitFallbackMs: 60_000,
+      now: () => clock,
+      random: () => 0,
+      execute: async (handle) => {
+        executed.push(handle);
+        if (handle === 'trigger_429') return { ok: false, status: 429, retryAt: clock + 5_000 };
+        if (handle === 'cancelled_user') return { ok: false, status: 0, cancelled: true };
+        return { ok: true, status: 200, about: { accountId: `id_${handle}`, handle, accountBasedIn: 'Japan', locationAccurate: true } };
+      },
+      onOutcome: () => {},
+    });
+
+    // Outstanding native request halts scheduling until endNativeRequest + cooldown, not merely a short timeout
+    scheduler.beginNativeRequest('nat_1', 2_000, 30_000);
+    scheduler.enqueue([
+      { handle: 'single_user', priority: 'batch', hits: 1, tabId: 1, generation: 1, sessionEpoch: 's-new' },
+      { handle: 'repeat_user', priority: 'batch', hits: 3, tabId: 1, generation: 1, sessionEpoch: 's-new' },
+    ]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(executed).toHaveLength(0);
+
+    // Delayed unload from older session must NOT remove s-new entries!
+    scheduler.cancelTab(1, undefined, 's-old');
+    expect(scheduler.stats().queued).toBe(2);
+
+    // Even after 5s, native request nat_1 is still outstanding -> still paused!
+    clock += 5_000;
+    expect(scheduler.stats().activeNativeCount).toBe(1);
+    expect(scheduler.stats().nativePaused).toBe(true);
+
+    // End native request -> cooldown 3s pauses scheduler, then advance past cooldown -> repeat_user (hits=3) executes before single_user (hits=1)
+    scheduler.endNativeRequest('nat_1', 3_000);
+    expect(scheduler.stats().activeNativeCount).toBe(0);
+    expect(scheduler.stats().nativePaused).toBe(true);
+    clock += 3_100;
+    scheduler.enqueue([{ handle: 'third_user', priority: 'batch', hits: 1, tabId: 1, generation: 1, sessionEpoch: 's-new' }]);
+    await vi.waitFor(() => expect(executed).toContain('third_user'), { timeout: 2000 });
+    expect(executed.slice(0, 3)).toEqual(['repeat_user', 'single_user', 'third_user']);
+
+    // Verify anti-starvation aging allows older batch entries to beat brand-new single entries after waiting
+    clock += 65_000;
+    scheduler.enqueue([{ handle: 'aged_batch', priority: 'batch', hits: 1, tabId: 1, generation: 1, sessionEpoch: 's-new' }]);
+    await vi.waitFor(() => expect(executed).toContain('aged_batch'), { timeout: 2000 });
+
+    // Cancelled lookup refunds rolling budget slot
+    const beforeCancelUsed = scheduler.stats().shortWindowUsed;
+    scheduler.enqueue([{ handle: 'cancelled_user', priority: 'viewport', tabId: 1, generation: 1, sessionEpoch: 's-new' }]);
+    await vi.waitFor(() => expect(executed).toContain('cancelled_user'), { timeout: 2000 });
+    expect(scheduler.stats().shortWindowUsed).toBe(beforeCancelUsed);
+
+    // 429 adaptively halves/tightens rolling limits (10 -> 6, 45 -> 27) and recovers after 12 clean calls
+    scheduler.enqueue([{ handle: 'trigger_429', priority: 'viewport', tabId: 1, generation: 1, sessionEpoch: 's-new' }]);
+    await vi.waitFor(() => expect(scheduler.stats().degradeLevel).toBe(1), { timeout: 2000 });
+    expect(scheduler.stats().shortWindowLimit).toBe(6);
+    expect(scheduler.stats().longWindowLimit).toBe(27);
+
+    // Advance past 429 backoff and execute 12 clean lookups (across windows) to verify recovery 1 -> 0
+    clock += 65_000;
+    for (let i = 0; i < 12; i++) {
+      clock += 65_000;
+      scheduler.enqueue([{ handle: `ok_${i}`, priority: 'batch', tabId: 1, generation: 1, sessionEpoch: 's-new' }]);
+      await vi.waitFor(() => expect(executed).toContain(`ok_${i}`), { timeout: 2000 });
+    }
+    expect(scheduler.stats().degradeLevel).toBe(0);
+    expect(scheduler.stats().shortWindowLimit).toBe(10);
+    scheduler.dispose();
+  });
+
+  it('extracts and reuses inline about_profile metadata during pre-render transform with zero unknown queuing', () => {
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = ['IN'];
+    const cache = new L1CountryCache(100);
+
+    const inlineIndia = buildGraphqlEntry({ id: '9901', authorId: '8801', handle: 'inline_in', text: 'Inline country' });
+    inlineIndia.content.itemContent.tweet_results.result.core.user_results.result.about_profile = {
+      account_based_in: 'India',
+      location_accurate: true,
+    };
+    const inlineJapan = buildGraphqlEntry({ id: '9902', authorId: '8802', handle: 'inline_jp', text: 'Inline allowed' });
+    inlineJapan.content.itemContent.tweet_results.result.core.user_results.result.about_profile = {
+      account_based_in: 'Japan',
+      location_accurate: true,
+    };
+
+    const payload = {
+      data: {
+        home: {
+          home_timeline_urt: {
+            instructions: [{ type: 'TimelineAddEntries', entries: [inlineIndia, inlineJapan] }],
+          },
+        },
+      },
+    };
+    const res = transformTimelinePayload({
+      payload,
+      source: 'for_you',
+      opName: 'HomeTimeline',
+      config: extractPreRenderConfig(prefs, 1),
+      cache,
+    });
+    expect(res.blocked).toHaveLength(1);
+    expect(res.blocked[0]?.authorHandle).toBe('inline_in');
+    expect(res.emittedTweetCount).toBe(1);
+    expect(res.unknownAuthors).toHaveLength(0);
+    expect(cache.get('8801', 'inline_in')?.code).toBe('IN');
+    expect(cache.get('8802', 'inline_jp')?.code).toBe('JP');
+  });
 });

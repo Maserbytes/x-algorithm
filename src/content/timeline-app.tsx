@@ -8,6 +8,7 @@
  * single On/Off toggle + honest status controls.
  */
 import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
+import { evaluateDeterministicContentRules } from '../filters/filter-engine';
 import { hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
 import {
   L1CountryCache,
@@ -82,6 +83,13 @@ let showedReloadHintForNetworkFilter = false;
 let fallbackActive = false;
 let rateLimitedUntil = 0;
 let schedulerStats: SchedulerStatusInfo | null = null;
+let adaptiveDegradedUntil = 0;
+let slowFrameStreak = 0;
+let fastFrameStreak = 0;
+
+function isAdaptiveOverloaded(now = Date.now()): boolean {
+  return adaptiveDegradedUntil > now;
+}
 
 function formatPauseRemaining(until: number): string {
   const sec = Math.max(1, Math.ceil((until - Date.now()) / 1000));
@@ -642,11 +650,19 @@ async function flushContentPending(): Promise<void> {
     }
     updateStatusControls();
     if (prefs?.filters.hideAiGeneratedContent && aiCandidates.length) {
-      checkAiContent(batch, aiCandidates, applies);
+      if (isAdaptiveOverloaded()) {
+        window.setTimeout(() => {
+          if (currentPrefsRev === prefsRevision && enabled && onFeed) {
+            checkAiContent(batch, aiCandidates, applies);
+          }
+        }, 300);
+      } else {
+        checkAiContent(batch, aiCandidates, applies);
+      }
     }
   } finally {
     evaluatingContent = false;
-    scheduleContentFlush(0);
+    scheduleContentFlush(isAdaptiveOverloaded() ? 180 : 0);
   }
 }
 
@@ -772,6 +788,12 @@ function evaluateSingleArticle(
   };
   cardStates.set(article, state);
 
+  const deterministicExcluded = Boolean(
+    prefs &&
+      prefs.accountOverrides[post.authorHandle]?.mode !== 'whitelist_bypass' &&
+      (aiLabel || evaluateDeterministicContentRules(post, prefs).length > 0),
+  );
+
   // Critical path: synchronous L1 + hard-filter evaluation (reads precede deferred DOM writes)
   const unknownToQueue: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }> = [];
   if (filterConfig && enabled) {
@@ -782,7 +804,7 @@ function evaluateSingleArticle(
       now,
     );
 
-    if (hardRes.unknownAuthors.length) {
+    if (hardRes.unknownAuthors.length && !deterministicExcluded) {
       const inView = viewportVisible.has(article);
       for (const u of hardRes.unknownAuthors) {
         unknownToQueue.push({ handle: u.handle, accountId: u.id, priority: inView ? 'viewport' : 'batch' });
@@ -965,7 +987,7 @@ function applyPreferences(next: UserPreferences): void {
 
   if (wasEnabled && !enabled) {
     lookupGeneration++;
-    void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration });
+    void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration, sessionEpoch: PAGE_SESSION_ID });
     showedReloadHintForNetworkFilter = networkBlockedCount > 0;
     strictStatus = { readyCount: 0, pendingCount: 0, pausedCursor: false };
   } else if (!wasEnabled && enabled) {
@@ -1000,7 +1022,10 @@ function scheduleScan(): void {
   window.requestAnimationFrame(() => {
     scanScheduled = false;
     attachTimelineObserver();
-    const t0 = diagnostics.enabled ? performance.now() : 0;
+    const frameStart = performance.now();
+    const now = Date.now();
+    const overloaded = isAdaptiveOverloaded(now) || dirtyCards.size > 60;
+    const frameCardLimit = overloaded ? 12 : MAX_CARDS_PER_FRAME;
     const pendingWrites: Array<() => void> = [];
     const adCardMap = new Map<HTMLElement, boolean>();
 
@@ -1023,7 +1048,7 @@ function scheduleScan(): void {
       onFeed = feed;
       feedRoute = path;
       lookupGeneration++;
-      void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration - 1 });
+      void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration - 1, sessionEpoch: PAGE_SESSION_ID });
       clearFrozenArticles();
       if (enabled) refreshCards();
     }
@@ -1034,13 +1059,12 @@ function scheduleScan(): void {
 
     const toLookup: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }> = [];
     let evaluatedCards: HTMLElement[] = [];
+    let processed = 0;
     if (enabled && dirtyCards.size > 0) {
       const source = activeSource();
-      const now = Date.now();
-      let processed = 0;
 
       for (const card of dirtyCards) {
-        if (processed >= MAX_CARDS_PER_FRAME) break;
+        if (processed >= frameCardLimit) break;
         dirtyCards.delete(card);
         if (!card.isConnected) continue;
         const unknown = evaluateSingleArticle(card, source, now, pendingWrites, adCardMap.get(card));
@@ -1059,11 +1083,35 @@ function scheduleScan(): void {
       applyFreeze(evaluatedCards);
     }
     if (toLookup.length) enqueueUnknownAuthors(toLookup);
-    if (contentPending.size) scheduleContentFlush(40);
+
+    const frameElapsedMs = performance.now() - frameStart;
+    if (processed > 0 || pendingWrites.length > 0) {
+      if (frameElapsedMs > 18 || dirtyCards.size > 60) {
+        slowFrameStreak++;
+        fastFrameStreak = 0;
+        if (slowFrameStreak >= 2 || dirtyCards.size > 60) {
+          if (!isAdaptiveOverloaded(now) && diagnostics.enabled) {
+            diagnostics.adaptiveDegradedEvents++;
+          }
+          adaptiveDegradedUntil = Math.max(adaptiveDegradedUntil, now + 8_000);
+        }
+      } else if (frameElapsedMs < 9) {
+        fastFrameStreak++;
+        slowFrameStreak = 0;
+        if (fastFrameStreak >= 4) {
+          adaptiveDegradedUntil = 0;
+        }
+      } else {
+        slowFrameStreak = 0;
+      }
+    }
+
+    const activeOverload = isAdaptiveOverloaded(now);
+    if (contentPending.size) scheduleContentFlush(activeOverload ? 220 : 40);
     if (enabled && dirtyCards.size > 0) scheduleScan();
 
     updateStatusControls();
-    if (diagnostics.enabled) diagnostics.recordDomBatch(performance.now() - t0);
+    if (diagnostics.enabled) diagnostics.recordDomBatch(frameElapsedMs);
   });
 }
 
@@ -1187,9 +1235,9 @@ function hydrateFastFromLocalStorage(): void {
         }
         if (storedPrefs && !prefs) {
           const cfg = extractPreRenderConfig(storedPrefs, prefsRevision);
-          if (hasStoredTuples) {
+          if (hasStoredTuples || !storedPrefs.filterEnabled) {
             l1SentToPage = true;
-            sendL1Hydrate(storedL1!.tuples!, cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled));
+            sendL1Hydrate(hasStoredTuples ? storedL1!.tuples! : [], cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled));
           } else {
             sendConfigUpdateToPage(cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled));
           }
@@ -1201,6 +1249,8 @@ function hydrateFastFromLocalStorage(): void {
     // ignore storage access errors in test stubs
   }
 }
+
+let bootstrapRetryCount = 0;
 
 function bootstrapFromBackground(): void {
   void sendBg<{
@@ -1214,16 +1264,23 @@ function bootstrapFromBackground(): void {
       rateLimitedUntil = Number(res.rateLimitedUntil) || 0;
       schedulerStats = res.schedulerStats || null;
     }
-    if (res.ok && res.tuples?.length) {
-      l1Cache.hydrate(decodeL1Tuples(res.tuples));
-    }
     if (res.ok && res.prefs) {
+      bootstrapRetryCount = 0;
       const cfg = extractPreRenderConfig(res.prefs, prefsRevision);
       l1SentToPage = true;
       sendL1Hydrate(res.tuples ?? [], cfg, Boolean(res.prefs.engine?.diagnosticsEnabled));
+      if (res.tuples?.length) {
+        l1Cache.hydrate(decodeL1Tuples(res.tuples));
+      }
       applyPreferences(res.prefs);
       scheduleScan();
       return;
+    }
+    // Retry rapidly if SW was cold-starting (even if storage prefs already populated UI)
+    if (!l1SentToPage && chrome.runtime?.id && bootstrapRetryCount < 6) {
+      const delayMs = Math.min(1500, 100 * 2 ** bootstrapRetryCount);
+      bootstrapRetryCount++;
+      window.setTimeout(bootstrapFromBackground, delayMs);
     }
     // Fallback for test mocks that only handle xalg:get_prefs
     void sendBg<{ ok: boolean; prefs?: UserPreferences }>('xalg:get_prefs').then((prefRes) => {
@@ -1234,9 +1291,6 @@ function bootstrapFromBackground(): void {
           sendL1Hydrate([], cfg, Boolean(prefRes.prefs.engine?.diagnosticsEnabled));
         }
         applyPreferences(prefRes.prefs);
-      } else if (!prefs && chrome.runtime?.id) {
-        window.setTimeout(bootstrapFromBackground, 1500);
-        return;
       }
       scheduleScan();
     });
@@ -1320,7 +1374,11 @@ function bootstrap(): void {
   window.addEventListener('popstate', scheduleScan);
   window.addEventListener('pageshow', scheduleScan);
   window.addEventListener('beforeunload', () => {
-    void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration, reset: true });
+    void sendBg('xalg:cancel_tab_lookups', {
+      generation: lookupGeneration,
+      reset: true,
+      sessionEpoch: PAGE_SESSION_ID,
+    });
   });
 
   if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {

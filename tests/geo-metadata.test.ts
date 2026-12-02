@@ -71,5 +71,48 @@ describe('Geographic Metadata Engine', () => {
     expect(second.provenance).toBe('platform_inferred');
     expect(second.code).toBe('GB');
   });
+
+  it('normalizes Unicode diacritics, smart punctuation, spacing, and official country/region aliases without misclassifying broad regions', () => {
+    const cases: Array<[string, string]> = [
+      ['Viet Nam', 'VN'],
+      ['Türkiye', 'TR'],
+      ['Turkiye', 'TR'],
+      ["Côte d’Ivoire", 'CI'],
+      ["Cote d'Ivoire", 'CI'],
+      ['Czechia', 'CZ'],
+      ['Czech Republic', 'CZ'],
+      ['Eswatini', 'SZ'],
+      ['Cabo Verde', 'CV'],
+      ['North Macedonia', 'MK'],
+      ['Myanmar', 'MM'],
+      ['Burma', 'MM'],
+      ['Timor–Leste', 'TL'],
+      ['DR Congo', 'CD'],
+      ['Republic of the Congo', 'CG'],
+      ['Macao', 'MO'],
+      ['Macau', 'MO'],
+      ['Hong Kong', 'HK'],
+      ['Taiwan, Province of China', 'TW'],
+      ['The Gambia', 'GM'],
+      ['Holy See', 'VA'],
+      ['Palestine', 'PS'],
+      ['The Netherlands', 'NL'],
+      ['South   Asia', 'REG:south_asia'],
+    ];
+    for (const [input, expectedCode] of cases) {
+      expect(resolvePlatformLocation(input).code, `Expected "${input}" -> ${expectedCode}`).toBe(expectedCode);
+    }
+
+    // Preserve Hangul and Cyrillic normalization cleanly
+    expect(resolvePlatformLocation('한국').code).toBe('KR');
+    expect(resolvePlatformLocation('україна').code).toBe('UA');
+
+    // Broad X regions must NEVER collapse to a single ISO country code
+    for (const broad of ['East Asia & Pacific', 'Europe & Central Asia', 'Africa', 'Europe', 'Asia', 'West Asia']) {
+      const resolved = resolvePlatformLocation(broad);
+      expect(resolved.code).toMatch(/^RAW:/);
+      expect(resolved.macroRegion).toBeNull();
+    }
+  });
 });
 

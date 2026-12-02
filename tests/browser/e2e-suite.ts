@@ -102,9 +102,13 @@ await runTest('1. Warm startup & pre-render filtering + sustained infinite scrol
     }), 'Blocked/ad posts must not enter X renderer on warm cache');
 
     // Scroll through all 4 consecutive batches
-    for (let s = 0; s < 6; s++) {
-      await h.page.evaluate(() => window.scrollBy(0, 1400));
-      await h.page.waitForTimeout(220);
+    for (let s = 0; s < 12; s++) {
+      const done = await h.page.evaluate(() => {
+        window.scrollBy(0, 1600);
+        return Boolean((window as any).__xMockStats?.terminated);
+      });
+      await h.page.waitForTimeout(200);
+      if (done) break;
     }
 
     const after = await h.page.evaluate(() => ({

@@ -33,7 +33,10 @@ export interface FixtureTweetSpec {
   handle: string;
   name?: string;
   text: string;
+  lang?: string;
+  verified?: boolean;
   country?: string | null;
+  aboutProfile?: { accountBasedIn?: string | null; locationAccurate?: boolean };
   locationAccurate?: boolean;
   isPromoted?: boolean;
   isFollowing?: boolean;
@@ -60,8 +63,16 @@ export function buildGraphqlEntry(spec: FixtureTweetSpec): any {
       user_results: {
         result: {
           rest_id: spec.authorId,
-          is_blue_verified: true,
+          is_blue_verified: spec.verified ?? true,
           core: { screen_name: spec.handle, name: spec.name || spec.handle },
+          ...(spec.aboutProfile
+            ? {
+                about_profile: {
+                  account_based_in: spec.aboutProfile.accountBasedIn ?? null,
+                  location_accurate: spec.aboutProfile.locationAccurate ?? true,
+                },
+              }
+            : {}),
           relationship_perspectives: {
             following: spec.isFollowing ?? false,
             followed_by: spec.isMutual ?? false,
@@ -80,7 +91,7 @@ export function buildGraphqlEntry(spec: FixtureTweetSpec): any {
       id_str: spec.id,
       created_at: 'Wed Dec 02 10:00:00 +0000 2026',
       full_text: spec.text,
-      lang: 'en',
+      lang: spec.lang ?? 'en',
       favorite_count: 120,
       retweet_count: 15,
       reply_count: 4,
@@ -186,7 +197,13 @@ export function buildTimelinePayload(batch: TimelinePageBatch, opName = 'HomeTim
     return {
       data: {
         custom_feed_v99: {
-          items: batch.tweets.map((t) => ({ id: t.id, handle: t.handle, body: t.text })),
+          items: batch.tweets.map((t) => ({
+            id: t.id,
+            handle: t.handle,
+            body: t.text,
+            verified: t.verified ?? true,
+            lang: t.lang ?? 'en',
+          })),
         },
       },
     };
@@ -302,6 +319,7 @@ export function buildMockXHtml(options: {
         <a role="tab" id="tab-following" aria-selected="false">Following</a>
       </div>
     </div>
+    <div id="top-spacer" style="height:0px"></div>
     <div id="timeline-list" aria-label="Timeline: Your Home Timeline"></div>
     <div id="sentinel" role="progressbar">Loading...</div>
   </div>
@@ -318,6 +336,8 @@ export function buildMockXHtml(options: {
     timelineRequests: 0,
     timelineLatencies: [],
     renderedIds: [],
+    renderedHandles: {},
+    exposedItems: [],
     visibleIdsAtFirstPaint: null,
     firstPaintMs: null,
     loadingLoops: 0,
@@ -371,7 +391,16 @@ export function buildMockXHtml(options: {
       if (Array.isArray(custom)) {
         return {
           items: custom.map((c) => ({
-            id: c.id, handle: c.handle, name: c.handle, text: c.body, isPromoted: false, hasMedia: false, quoted: null, repostBy: null,
+            id: c.id,
+            handle: c.handle,
+            name: c.handle,
+            text: c.body,
+            verified: c.verified !== false,
+            lang: c.lang || 'en',
+            isPromoted: false,
+            hasMedia: false,
+            quoted: null,
+            repostBy: null,
           })),
           bottomCursor: null,
           terminated: true,
@@ -401,6 +430,8 @@ export function buildMockXHtml(options: {
         handle: String(handle),
         name: String(targetUser?.core?.name || handle),
         text: String(target.legacy?.full_text || ''),
+        verified: Boolean(targetUser?.is_blue_verified ?? true),
+        lang: String(target.legacy?.lang || 'en'),
         isPromoted: Boolean(itemContent.promotedMetadata),
         hasMedia: Boolean(target.legacy?.extended_entities?.media?.length),
         repostBy: repost ? String(primaryHandle) : null,
@@ -452,13 +483,14 @@ export function buildMockXHtml(options: {
       : '';
     const mediaHtml = item.hasMedia ? '<div class="tweet-media"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="></div>' : '';
     const promoHtml = item.isPromoted ? '<span data-testid="promotedIndicator">Promoted</span>' : '';
+    const verifiedHtml = item.verified !== false ? '<svg data-testid="icon-verified" aria-label="Verified account"></svg>' : '';
     article.innerHTML =
       socialHtml +
       '<div data-testid="User-Name">' +
-        '<a href="/' + item.handle + '"><span>' + item.name + '</span></a>' +
+        '<a href="/' + item.handle + '"><span>' + item.name + '</span>' + verifiedHtml + '</a>' +
         '<a href="/' + item.handle + '/status/' + item.id + '"><time datetime="2026-12-02T10:00:00Z">2h</time></a>' +
       '</div>' +
-      '<div data-testid="tweetText" lang="en">' + item.text + '</div>' +
+      '<div data-testid="tweetText" lang="' + (item.lang || 'en') + '">' + item.text + '</div>' +
       mediaHtml +
       quoteHtml +
       promoHtml +
@@ -481,20 +513,37 @@ export function buildMockXHtml(options: {
       const frag = document.createDocumentFragment();
       for (const item of parsed.items) {
         window.__xMockStats.renderedIds.push(item.id);
+        const normHandle = String(item.handle || '').toLowerCase();
+        window.__xMockStats.renderedHandles[normHandle] = (window.__xMockStats.renderedHandles[normHandle] || 0) + 1;
+        window.__xMockStats.exposedItems.push({
+          id: item.id,
+          handle: normHandle,
+          quotedHandle: item.quoted?.handle ? String(item.quoted.handle).toLowerCase() : null,
+          repostBy: item.repostBy ? String(item.repostBy).toLowerCase() : null,
+          isPromoted: Boolean(item.isPromoted),
+          ts: performance.now(),
+        });
         const cell = renderArticleNode(item);
         renderedNodes.push(cell);
         frag.appendChild(cell);
       }
       list.appendChild(frag);
-      // Simulate X virtualizer recycling top offscreen nodes when list grows very large
+      // Simulate X virtualizer recycling top offscreen nodes while maintaining virtualized spacer height
       if (RECYCLE && renderedNodes.length > 36) {
         const dropCount = renderedNodes.length - 36;
+        const spacer = document.getElementById('top-spacer');
+        let addedSpacerPx = Number(spacer?.dataset.px || '0');
         for (let i = 0; i < dropCount; i++) {
           const old = renderedNodes.shift();
           if (old && old.parentNode) {
+            addedSpacerPx += old.offsetHeight || 190;
             old.remove();
             recycledPool.push(old);
           }
+        }
+        if (spacer) {
+          spacer.dataset.px = String(addedSpacerPx);
+          spacer.style.height = addedSpacerPx + 'px';
         }
       }
       cursor = parsed.bottomCursor;
@@ -552,6 +601,11 @@ export function buildMockXHtml(options: {
       if (RECYCLE) recycledPool.push(n);
     }
     list.innerHTML = '';
+    const spacer = document.getElementById('top-spacer');
+    if (spacer) {
+      spacer.dataset.px = '0';
+      spacer.style.height = '0px';
+    }
     void loadNextPage();
   }
   document.getElementById('tab-foryou').addEventListener('click', () => switchTab('for_you'));
@@ -602,11 +656,25 @@ export function buildMockXHtml(options: {
 </html>`;
 }
 
+export interface AboutMockSpec {
+  status: number;
+  accountId?: string;
+  accountBasedIn?: string | null;
+  locationAccurate?: boolean;
+  delayMs?: number;
+  retryAfterSec?: number;
+  unavailable?: boolean;
+}
+
 export interface HarnessServerConfig {
   batchesByOp: Record<string, TimelinePageBatch[]>;
-  aboutResponses: Record<string, { status: number; accountId?: string; accountBasedIn?: string | null; locationAccurate?: boolean; delayMs?: number; retryAfterSec?: number; unavailable?: boolean }>;
+  batchGenerator?: (opName: string, cursor: string | null, requestIndex: number) => TimelinePageBatch | null;
+  aboutResponses: Record<string, AboutMockSpec>;
+  aboutHandler?: (handle: string, attemptIndex: number) => AboutMockSpec | undefined;
   extraOpStatuses?: Record<string, { status: number; retryAfterSec?: number; body?: any }>;
   htmlOptions?: Parameters<typeof buildMockXHtml>[0];
+  userDataDir?: string;
+  preserveUserDataDir?: boolean;
 }
 
 export async function launchExtensionHarness(
@@ -617,14 +685,17 @@ export async function launchExtensionHarness(
   context: BrowserContext;
   page: Page;
   extensionId: string | null;
-  aboutCallLog: Array<{ handle: string; ts: number }>;
+  userDataDir: string;
+  aboutCallLog: Array<{ handle: string; ts: number; finishedTs: number; status: number }>;
   timelineCallLog: Array<{ opName: string; cursor: string | null; ts: number }>;
   setPreferences: (prefsPatch: Record<string, unknown>) => Promise<void>;
   seedGeoCache: (records: any[]) => Promise<void>;
   sendExtMessage: (type: string, payload?: unknown) => Promise<any>;
+  stopServiceWorkers: () => Promise<void>;
   cleanup: () => Promise<void>;
 }> {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xalg-pw-'));
+  const ownsUserDataDir = !config.userDataDir;
+  const userDataDir = config.userDataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'xalg-pw-'));
   const args = [
     '--headless=new',
     '--no-first-run',
@@ -652,9 +723,9 @@ export async function launchExtensionHarness(
     extensionId = new URL(sw.url()).host;
   }
 
-  const aboutCallLog: Array<{ handle: string; ts: number }> = [];
+  const aboutCallLog: Array<{ handle: string; ts: number; finishedTs: number; status: number }> = [];
   const timelineCallLog: Array<{ opName: string; cursor: string | null; ts: number }> = [];
-  const batchIdxByOp = new Map<string, number>();
+  const batchReqCountByOp = new Map<string, number>();
 
   await context.route('https://x.com/**', async (route) => {
     const url = new URL(route.request().url());
@@ -676,11 +747,15 @@ export async function launchExtensionHarness(
 
       if (opName === 'AboutAccountQuery') {
         const handle = String(vars.screenName || '').toLowerCase();
-        aboutCallLog.push({ handle, ts: Date.now() });
-        const spec = config.aboutResponses[handle];
+        const startedAt = Date.now();
+        const attemptIndex = aboutCallLog.length;
+        const spec = config.aboutHandler?.(handle, attemptIndex) ?? config.aboutResponses[handle];
         if (spec?.delayMs) await new Promise((r) => setTimeout(r, spec.delayMs));
+        const finishedAt = Date.now();
+        const status = spec?.status ?? 404;
+        aboutCallLog.push({ handle, ts: startedAt, finishedTs: finishedAt, status });
         if (!spec || spec.status === 404) {
-          await route.fulfill({ status: spec?.status ?? 404, contentType: 'application/json', body: '{}' });
+          await route.fulfill({ status, contentType: 'application/json', body: '{}' });
           return;
         }
         if (spec.status === 429) {
@@ -738,9 +813,13 @@ export async function launchExtensionHarness(
 
       if (opName === 'HomeTimeline' || opName === 'HomeLatestTimeline') {
         const cur = typeof vars.cursor === 'string' ? vars.cursor : null;
+        const reqIdx = batchReqCountByOp.get(opName) ?? 0;
+        batchReqCountByOp.set(opName, reqIdx + 1);
         timelineCallLog.push({ opName, cursor: cur, ts: Date.now() });
         const batches = config.batchesByOp[opName] ?? config.batchesByOp['HomeTimeline'] ?? [];
-        const batch = cur
+        const batch = config.batchGenerator
+          ? config.batchGenerator(opName, cur, reqIdx)
+          : cur
           ? batches.find((b) => b.cursor === cur)
           : batches[0];
         if (!batch) {
@@ -823,20 +902,35 @@ export async function launchExtensionHarness(
     await extPage.close();
   };
 
+  const stopServiceWorkers = async () => {
+    try {
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('ServiceWorker.enable');
+      await cdp.send('ServiceWorker.stopAllWorkers');
+      await cdp.detach();
+    } catch {
+      // ignore if worker already suspended
+    }
+  };
+
   const cleanup = async () => {
     await context.close();
-    fs.rmSync(userDataDir, { recursive: true, force: true });
+    if (!config.preserveUserDataDir && ownsUserDataDir) {
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    }
   };
 
   return {
     context,
     page,
     extensionId,
+    userDataDir,
     aboutCallLog,
     timelineCallLog,
     setPreferences,
     seedGeoCache,
     sendExtMessage,
+    stopServiceWorkers,
     cleanup,
   };
 }
