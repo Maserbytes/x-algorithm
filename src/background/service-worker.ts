@@ -1,0 +1,794 @@
+import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
+import { disclosedAiReason, photosForAiDetection, textForAiDetection } from '../ml/ai-content';
+import type { AiDetectorKind } from '../ml/ai-content-worker';
+import {
+  clearLearnedInterests,
+  getAllPosts,
+  getPostsById,
+  countPosts,
+  getAnalysesMap,
+  getClusters,
+  getEmbeddingsForModel,
+  getFeedbackEvents,
+  getFilteredLog,
+  getGeoMetadataMap,
+  getGeoMetadataForAccounts,
+  getLearnedInterests,
+  loadAllPresets,
+  loadPreferences,
+  pruneStorage,
+  saveClusters,
+  saveCustomPresets,
+  saveFilteredLog,
+  savePreferences,
+  updatePostViewerState,
+  upsertAccounts,
+  upsertAnalyses,
+  upsertEmbeddings,
+  upsertGeoMetadata,
+  upsertLearnedInterests,
+  upsertPosts,
+  addTelemetry,
+} from '../storage/db';
+import { evaluateContentFilters, evaluateHardFilters, locationBlock } from '../filters/filter-engine';
+import { buildGeoMetadata, geoForPost, hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
+import { analyzePostLocally, buildCustomInterestVectors } from '../ml/semantic-engine';
+import { discoverEmergingClusters } from '../ml/clustering';
+import { encodeLocalSemanticVector } from '../ml/local-encoder';
+import { rankCandidatePool } from '../ranking/ranker';
+import { buildAnalyticsSummary } from '../analytics/analytics-engine';
+import { applyExplicitFeedback, recordObservedInteraction, type ExplicitFeedbackAction } from '../learning/adaptive-learner';
+import { decodeAlgorithmCode, encodeAlgorithmCode } from '../presets/defaults';
+import type {
+  AccountProfile,
+  AlgorithmPreset,
+  GeoMetadata,
+  PostCandidate,
+  SemanticAnalysis,
+  UserPreferences,
+} from '../types/domain';
+
+let prefsCache: UserPreferences | null = null;
+let offscreenCreating: Promise<void> | null = null;
+let rateLimitedUntil = 0;
+
+async function getPrefs(): Promise<UserPreferences> {
+  if (!prefsCache) prefsCache = await loadPreferences();
+  return prefsCache;
+}
+
+async function ensureOffscreen(): Promise<boolean> {
+  try {
+    if (typeof chrome.offscreen?.createDocument !== 'function') return false;
+    if (await chrome.offscreen.hasDocument()) return true;
+    if (offscreenCreating) {
+      await offscreenCreating;
+      return true;
+    }
+    offscreenCreating = chrome.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: [chrome.offscreen.Reason.WORKERS],
+      justification: 'Run local ONNX Runtime Web / Transformers.js embeddings in a Web Worker.',
+    });
+    await offscreenCreating;
+    offscreenCreating = null;
+    return true;
+  } catch {
+    offscreenCreating = null;
+    return false;
+  }
+}
+
+async function askOffscreenML(payload: Record<string, unknown>): Promise<any> {
+  const ready = await ensureOffscreen();
+  if (!ready) return { ok: false, error: 'Offscreen ML worker unavailable in this browser environment' };
+  try {
+    return await chrome.runtime.sendMessage({ target: 'offscreen-ml', payload });
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Offscreen message failed' };
+  }
+}
+
+async function broadcastToXTabs(type: string, payload?: unknown): Promise<void> {
+  try {
+    const tabs = await chrome.tabs.query({ url: ['https://x.com/*', 'https://twitter.com/*'] });
+    await Promise.allSettled(
+      tabs.map((tab) => (tab.id ? chrome.tabs.sendMessage(tab.id, { type, payload }) : Promise.resolve()))
+    );
+  } catch {
+    // ignore
+  }
+}
+
+async function ensureAlarm(): Promise<void> {
+  try {
+    const existing = await chrome.alarms.get('x-algorithm-maintenance');
+    if (!existing) {
+      await chrome.alarms.create('x-algorithm-maintenance', { periodInMinutes: 5 });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+void ensureAlarm();
+
+chrome.runtime.onInstalled.addListener(() => {
+  void ensureAlarm();
+});
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name !== 'x-algorithm-maintenance') return;
+  const prefs = await getPrefs();
+  await pruneStorage(prefs.engine.maxPoolAgeDays, prefs.engine.maxStoredPosts).catch(() => {});
+
+});
+
+async function runIncrementalAnalysis(
+  postsToAnalyze: PostCandidate[],
+  prefs: UserPreferences,
+  forceReanalyze = false
+): Promise<{ analyzed: number; clustersUpdated: boolean }> {
+  if (!postsToAnalyze.length) return { analyzed: 0, clustersUpdated: false };
+
+  const [existingAnalyses, clusters, feedback, allPosts] = await Promise.all([
+    getAnalysesMap(),
+    getClusters(),
+    getFeedbackEvents(150),
+    getAllPosts(1000),
+  ]);
+
+  const targetModel =
+    prefs.engine.performanceMode === 'lightweight'
+      ? 'local-semantic-v1'
+      : prefs.engine.modelChoice;
+
+  const customVecs = buildCustomInterestVectors(prefs.customInterests);
+  const hashCounts = new Map<string, number>();
+  const authorRageCounts = new Map<string, number>();
+
+  for (const p of allPosts) {
+    hashCounts.set(p.textHash, (hashCounts.get(p.textHash) || 0) + 1);
+    const a = existingAnalyses.get(p.id);
+    if (a && a.ragebait.triggeredCategories.length > 0) {
+      authorRageCounts.set(p.authorHandle, (authorRageCounts.get(p.authorHandle) || 0) + 1);
+    }
+  }
+
+  const positiveRagebaitVecs = feedback
+    .filter((f) => f.type === 'mark_ragebait' && f.vector?.length)
+    .map((f) => f.vector!);
+  const negativeBenignVecs = feedback
+    .filter((f) => f.type === 'correct_classification' && f.isNotRagebait && f.vector?.length)
+    .map((f) => f.vector!);
+
+  const pendingPosts = postsToAnalyze.filter(
+    (p) => forceReanalyze || !existingAnalyses.has(p.id) || existingAnalyses.get(p.id)?.modelId !== targetModel
+  );
+  if (!pendingPosts.length) return { analyzed: 0, clustersUpdated: false };
+
+  // Compute local vectors immediately; optionally enrich with ONNX embeddings in Balanced/Max mode
+  let neuralMap = new Map<string, number[]>();
+  if (targetModel !== 'local-semantic-v1') {
+    const existingEmb = await getEmbeddingsForModel(targetModel);
+    const missingForNeural = pendingPosts.filter((p) => !existingEmb.has(p.id)).slice(0, prefs.engine.batchSize || 12);
+    if (missingForNeural.length) {
+      const mlRes = await askOffscreenML({
+        type: 'embed_batch',
+        modelChoice: targetModel,
+        preferWebGPU: prefs.engine.preferWebGPU,
+        texts: missingForNeural.map((p) => p.text),
+      });
+      if (mlRes?.ok && Array.isArray(mlRes.result?.vectors)) {
+        const toStore = missingForNeural.map((p, idx) => ({
+          key: `${p.id}:${targetModel}`,
+          postId: p.id,
+          modelId: targetModel,
+          dim: mlRes.result.vectors[idx]?.length || 384,
+          vector: mlRes.result.vectors[idx] as number[],
+          createdAt: Date.now(),
+        }));
+        await upsertEmbeddings(toStore);
+        for (const rec of toStore) existingEmb.set(rec.postId, rec.vector);
+      }
+    }
+    neuralMap = existingEmb;
+  }
+
+  const newAnalyses: SemanticAnalysis[] = [];
+  const localVecCache = new Map<string, number[]>();
+
+  for (const post of pendingPosts) {
+    const neuralVec = neuralMap.get(post.id) || null;
+    const analysis = analyzePostLocally({
+      post,
+      prefs,
+      customInterestVecs: customVecs,
+      clusters,
+      recentHashCounts: hashCounts,
+      authorRecentRagebaitCount: authorRageCounts.get(post.authorHandle) || 0,
+      feedbackPrototypes: { positiveRagebaitVecs, negativeBenignVecs },
+      neuralVector: neuralVec,
+      modelId: neuralVec ? targetModel : 'local-semantic-v1',
+    });
+    newAnalyses.push(analysis);
+    localVecCache.set(post.id, neuralVec || encodeLocalSemanticVector(post.text));
+  }
+
+  await upsertAnalyses(newAnalyses);
+
+  // Refresh emerging topic clusters periodically
+  let clustersUpdated = false;
+  if (pendingPosts.length >= 6 || !clusters.length) {
+    for (const p of allPosts.slice(0, 450)) {
+      if (!localVecCache.has(p.id)) {
+        localVecCache.set(p.id, neuralMap.get(p.id) || encodeLocalSemanticVector(p.text));
+      }
+    }
+    const nextClusters = discoverEmergingClusters({
+      posts: allPosts.slice(0, 450),
+      vectorsByPostId: localVecCache,
+      existingClusters: clusters,
+    });
+    if (nextClusters.length) {
+      await saveClusters(nextClusters);
+      clustersUpdated = true;
+    }
+  }
+
+  return { analyzed: newAnalyses.length, clustersUpdated };
+}
+
+async function computeFeedResponse(limit = 80, offset = 0) {
+  const [prefs, posts, analyses, geoMap, learnedInterests, feedbackEvents, clusters] =
+    await Promise.all([
+      getPrefs(),
+      getAllPosts(1500),
+      getAnalysesMap(),
+      getGeoMetadataMap(),
+      getLearnedInterests(),
+      getFeedbackEvents(200),
+      getClusters(),
+    ]);
+
+  // Ensure every post in candidate pool has an up-to-date local analysis
+  const missing = posts.filter((p) => !analyses.has(p.id));
+  if (missing.length) {
+    await runIncrementalAnalysis(missing.slice(0, 250), prefs);
+    const freshAnalyses = await getAnalysesMap();
+    for (const [k, v] of freshAnalyses.entries()) analyses.set(k, v);
+  }
+
+  const { ranked, filtered, analyzedCount } = rankCandidatePool({
+    posts,
+    analyses,
+    geoMap,
+    prefs,
+    learnedInterests,
+    feedbackEvents,
+  });
+
+  if (filtered.length) {
+    await saveFilteredLog(filtered.slice(0, 300)).catch(() => {});
+  }
+
+  const analytics = buildAnalyticsSummary({
+    posts,
+    analyses,
+    geoMap,
+    ranked,
+    filtered,
+    learnedInterests,
+  });
+
+  return {
+    items: ranked.slice(offset, offset + limit),
+    totalRanked: ranked.length,
+    totalPool: posts.length,
+    analyzedCount,
+    filteredCount: filtered.length,
+    clusters,
+    analytics,
+    prefs,
+    rateLimitedUntil,
+  };
+}
+
+function locationRulesActive(prefs: UserPreferences): boolean {
+  return hasLocationExclusions(prefs.country) || prefs.country.unknownPolicy === 'hide';
+}
+
+async function preparePostLocations(posts: PostCandidate[], prefs: UserPreferences) {
+  if (!locationRulesActive(prefs)) return new Map<string, { handle: string; geo: GeoMetadata | null }[]>();
+  const subjects = new Map(posts.map((post) => [post.id, [
+    { id: post.authorId, handle: post.authorHandle }, ...relatedLocationAuthors(post),
+  ]]));
+  const geoMap = await getGeoMetadataForAccounts([...subjects.values()].flat());
+  return new Map([...subjects].map(([id, authors]) => [id, authors.map((author) => ({
+    handle: author.handle, geo: geoForPost(geoMap, author.id, author.handle),
+  }))]));
+}
+
+function handlesNeedingLocation(
+  subjects: { handle: string; geo: GeoMetadata | null }[], prefs: UserPreferences,
+  now: number, checkedHandles: Set<string>,
+): string[] {
+  if (!prefs.country.lookupPlatformMetadata) return [];
+  return [...new Set(subjects.filter(({ handle, geo }) =>
+    /^[a-z0-9_]{1,15}$/.test(handle) && handle !== 'unknown' && !checkedHandles.has(handle) &&
+    (geo?.provenance !== 'platform_inferred' || geo.nextRefreshAt <= now)
+  ).map(({ handle }) => handle))];
+}
+
+function hasFreshLocationBlock(
+  subjects: { handle: string; geo: GeoMetadata | null }[], prefs: UserPreferences, now: number,
+): boolean {
+  return subjects.some(({ geo }) => geo?.provenance === 'platform_inferred' &&
+    geo.nextRefreshAt > now && Boolean(locationBlock(geo, prefs)));
+}
+
+function batchContentFilter(posts: PostCandidate[], prefs: UserPreferences) {
+  const recentHashCounts = new Map<string, number>();
+  for (const post of posts) recentHashCounts.set(post.textHash, (recentHashCounts.get(post.textHash) ?? 0) + 1);
+  let analysisInputs: Promise<{ clusters: Awaited<ReturnType<typeof getClusters>>; customInterestVecs: ReturnType<typeof buildCustomInterestVectors> }> | undefined;
+  return async (post: PostCandidate) => {
+    analysisInputs ??= getClusters().then((clusters) => ({
+      clusters, customInterestVecs: buildCustomInterestVectors(prefs.customInterests),
+    }));
+    const inputs = await analysisInputs;
+    const analysis = analyzePostLocally({ post, prefs, ...inputs, recentHashCounts, authorRecentRagebaitCount: 0 });
+    return evaluateContentFilters({ post, analysis, prefs });
+  };
+}
+
+async function planFeedCountries(posts: PostCandidate[], prefs: UserPreferences, checkedHandles: Set<string>): Promise<FeedCountryPlan | null> {
+  if (!posts.length || !prefs.filterEnabled || !locationRulesActive(prefs)) return null;
+  const subjectsByPost = await preparePostLocations(posts, prefs);
+  const now = Date.now();
+  const result: FeedCountryPlan = { rules: JSON.stringify(prefs.country), filterRules: liveFilterSettings(prefs), ready: [], lookupHandles: [], retryAt: rateLimitedUntil, blocked: [] };
+  const evaluateContent = batchContentFilter(posts, prefs);
+  const missing = new Set<string>();
+  for (const post of posts) {
+    const subjects = subjectsByPost.get(post.id) ?? [];
+    const [primary, ...related] = subjects;
+    const verdict = evaluateHardFilters(post, primary?.geo ?? null, prefs, related);
+    if (verdict && verdict.primaryCategory !== 'country') continue;
+    const lookups = verdict && hasFreshLocationBlock(subjects, prefs, now) ? [] : handlesNeedingLocation(subjects, prefs, now, checkedHandles);
+    for (const handle of lookups) missing.add(handle);
+    if (!lookups.length) {
+      let validUntil = now + 60_000;
+      for (const { geo } of subjects) {
+        if (geo?.nextRefreshAt && geo.nextRefreshAt > now) validUntil = Math.min(validUntil, geo.nextRefreshAt);
+      }
+      if (!verdict) {
+        if (prefs.filters.hideAiGeneratedContent && disclosedAiReason(post)) continue;
+        const content = await evaluateContent(post);
+        if (content.passed && !content.collapseReason) result.ready.push({
+          id: post.id, signature: feedContentSignature(post), identity: feedCountryIdentity(post), validUntil,
+        });
+        continue;
+      }
+      result.blocked.push({ id: post.id, identity: feedCountryIdentity(post), reason: verdict.reasons[0]!, validUntil });
+    }
+  }
+  result.lookupHandles = [...missing];
+  return result;
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  const type = message?.type;
+  if (!type || message?.target === 'offscreen-ml') return false;
+
+  (async () => {
+    const prefs = await getPrefs();
+
+    if (type === 'xalg:ingest_timeline') {
+      const { posts = [], accounts = [] } = message.payload as {
+        posts: PostCandidate[];
+        accounts: AccountProfile[];
+      };
+      const changedHandles = new Set<string>();
+      const changedPostIds = new Set<string>();
+      const changedLocationPostIds = new Set<string>();
+      if (accounts.length) {
+        await upsertAccounts(accounts);
+        // Update self-reported geo conservatively for accounts without platform_inferred
+        const existingGeo = await getGeoMetadataForAccounts(accounts);
+        const geoUpdates: GeoMetadata[] = [];
+        for (const acc of accounts) {
+          const prev = geoForPost(existingGeo, acc.id, acc.handle);
+          const platformChanged = Boolean(acc.platformLocation && (
+            prev?.rawPlatformLocation !== acc.platformLocation || prev?.locationAccurate !== acc.locationAccurate ||
+            prev.nextRefreshAt <= Date.now()
+          ));
+          const profileChanged = prev?.provenance !== 'platform_inferred' && acc.selfReportedLocation &&
+            acc.selfReportedLocation !== prev?.rawProfileLocation;
+          if (platformChanged || profileChanged) {
+            changedHandles.add(acc.handle);
+            geoUpdates.push(
+              buildGeoMetadata({
+                accountId: acc.id,
+                handle: acc.handle,
+                platformLocation: acc.platformLocation,
+                locationAccurate: acc.locationAccurate,
+                profileLocation: acc.selfReportedLocation,
+                refreshDays: prefs.country.refreshDays,
+                previous: prev,
+              })
+            );
+          }
+        }
+        if (geoUpdates.length) await upsertGeoMetadata(geoUpdates);
+      }
+
+      const checked = new Set<string>(Array.isArray(message.payload.checkedHandles)
+        ? message.payload.checkedHandles.slice(0, 400) : []);
+      const [updated, countryPlan] = await Promise.all([
+        upsertPosts(posts), message.payload.planCountries ? planFeedCountries(posts, prefs, checked) : null,
+      ]);
+      for (const { previous, post } of updated) {
+        if (previous && feedCountryIdentity(previous) !== feedCountryIdentity(post)) changedLocationPostIds.add(post.id);
+        if (!previous || previous.authorId !== post.authorId || previous.text !== post.text ||
+            previous.language !== post.language || previous.isFollowing !== post.isFollowing ||
+            previous.isMutual !== post.isMutual || previous.isPromoted !== post.isPromoted ||
+            feedCountryIdentity(previous) !== feedCountryIdentity(post)) {
+          changedPostIds.add(post.id);
+        }
+      }
+      return { ok: true, ingested: posts.length, changedHandles: [...changedHandles], changedPostIds: [...changedPostIds], changedLocationPostIds: [...changedLocationPostIds], countryPlan };
+    }
+
+    if (type === 'xalg:ingest_about_account') {
+      const { accountId, handle, accountBasedIn, locationAccurate } = message.payload || {};
+      if (typeof handle !== 'string' || !/^[a-z0-9_]{1,15}$/i.test(handle) ||
+          typeof accountBasedIn !== 'string' || !accountBasedIn.trim()) return { ok: false };
+      const existingGeo = await getGeoMetadataForAccounts([{ id: String(accountId || ""), handle }]);
+      const prev = geoForPost(existingGeo, String(accountId || ''), handle);
+      const geo = buildGeoMetadata({
+        accountId: accountId || prev?.accountId || 'handle:' + handle,
+        handle,
+        platformLocation: accountBasedIn,
+        locationAccurate: typeof locationAccurate === 'boolean' ? locationAccurate : null,
+        profileLocation: prev?.rawProfileLocation,
+        refreshDays: prefs.country.refreshDays,
+        previous: prev,
+      });
+      await upsertGeoMetadata([geo]);
+      return { ok: true, geo, changedHandles: prev?.code === geo.code && prev?.provenance === geo.provenance &&
+        prev?.locationAccurate === geo.locationAccurate ? [] : [geo.handle] };
+    }
+
+    if (type === 'xalg:ingest_account_profile') {
+      const acc = message.payload as AccountProfile;
+      await upsertAccounts([acc]);
+      const prev = geoForPost(await getGeoMetadataForAccounts([acc]), acc.id, acc.handle);
+      if (!acc.selfReportedLocation || acc.selfReportedLocation === prev?.rawProfileLocation ||
+          prev?.provenance === 'platform_inferred') return { ok: true };
+      const geo = buildGeoMetadata({
+        accountId: acc.id,
+        handle: acc.handle,
+        profileLocation: acc.selfReportedLocation,
+        refreshDays: prefs.country.refreshDays,
+        previous: prev,
+      });
+      await upsertGeoMetadata([geo]);
+      return { ok: true, geo, changedHandles: [acc.handle] };
+    }
+
+    if (type === 'xalg:rate_limit') {
+      rateLimitedUntil = Math.max(rateLimitedUntil, Number(message.payload?.retryAt) || Date.now() + 600_000);
+      await addTelemetry('warn', 'collector', `X rate limit hit on ${message.payload?.opName || 'API'}`);
+      return { ok: true, rateLimitedUntil };
+    }
+
+    if (type === 'xalg:refresh_sources' || type === 'xalg:restore_timeline') {
+      const refreshSources = type === 'xalg:refresh_sources';
+      if (refreshSources && Date.now() < rateLimitedUntil) return { ok: false, error: 'X has paused requests temporarily' };
+      const tabs = await chrome.tabs.query({ url: ['https://x.com/*', 'https://twitter.com/*'] });
+      const tab = tabs.find((candidate) => candidate.active) ?? tabs[0];
+      if (tab?.id == null) return { ok: false, error: 'Open an X feed to use this control' };
+      return await chrome.tabs.sendMessage(tab.id, {
+        type: refreshSources ? 'xalg:collect_sources' : 'xalg:restore_timeline',
+      });
+    }
+
+    if (type === 'xalg:get_ranked_feed') {
+      const { limit = 80, offset = 0 } = message.payload || {};
+      const data = await computeFeedResponse(limit, offset);
+      return { ok: true, ...data };
+    }
+
+    // Lightweight in-place evaluation for posts currently visible on X's own
+    // For You / Following timeline. Returns only keep/hide decisions so the
+    // content script never needs to render a second timeline.
+    if (type === 'xalg:evaluate_posts') {
+      const incoming = ((message.payload?.posts || []) as PostCandidate[]).slice(0, 40);
+      if (!incoming.length || !prefs.filterEnabled) return { ok: true, decisions: [] };
+      const saved = await upsertPosts(incoming);
+      const posts = incoming.map((post, index) => {
+        const cached = saved[index]?.post;
+        return cached?.authorHandle === post.authorHandle ? cached : post;
+      });
+      const subjectsByPost = await preparePostLocations(posts, prefs);
+      const evaluateContent = batchContentFilter(posts, prefs);
+      const decisions = [];
+      const filtered = [];
+      const now = Date.now();
+      const checkedHandles = new Set<string>(Array.isArray(message.payload?.checkedHandles)
+        ? message.payload.checkedHandles.slice(0, 120) : []);
+      for (const post of posts) {
+        const handle = post.authorHandle;
+        const subjects = subjectsByPost.get(post.id) ?? [];
+        const [primary, ...related] = subjects;
+        const hard = evaluateHardFilters(post, primary?.geo ?? null, prefs, related);
+        const geoLookups = (!hard || (hard.primaryCategory === 'country' && !hasFreshLocationBlock(subjects, prefs, now)))
+          ? handlesNeedingLocation(subjects, prefs, now, checkedHandles) : [];
+        if (geoLookups.length) {
+          decisions.push({ id: post.id, keep: false, reasons: [], geoLookups });
+          continue;
+        }
+        let verdict = hard;
+        if (!verdict) {
+          verdict = await evaluateContent(post);
+        }
+        const disclosure = prefs.filters.hideAiGeneratedContent && verdict.passed &&
+          prefs.accountOverrides[handle]?.mode !== 'whitelist_bypass' ? disclosedAiReason(post) : null;
+        if (disclosure) {
+          verdict.passed = false;
+          verdict.collapseReason = null;
+          verdict.reasons = [disclosure];
+          verdict.primaryCategory = 'spam_safety';
+        }
+        decisions.push({ id: post.id, keep: verdict.passed, reasons: verdict.reasons, collapseReason: verdict.collapseReason, category: verdict.primaryCategory });
+        if (verdict.primaryCategory) filtered.push({
+          postId: post.id, authorHandle: handle, reasons: verdict.reasons, category: verdict.primaryCategory,
+          sources: post.sources, timestamp: now,
+        });
+      }
+      if (filtered.length) void saveFilteredLog(filtered).catch(() => {});
+      return { ok: true, decisions, geoRetryAt: rateLimitedUntil };
+    }
+
+    if (type === 'xalg:evaluate_ai_content') {
+      if (!prefs.filterEnabled || !prefs.filters.hideAiGeneratedContent) return { ok: true, matches: [] };
+      const kind = message.payload?.detector as AiDetectorKind;
+      if (kind !== 'text' && kind !== 'image') return { ok: false };
+      const incoming = (message.payload?.posts as PostCandidate[]).slice(0, 20);
+      const stored = await getPostsById(incoming.map((post) => post.id));
+      const reason = kind === 'text' ? 'Likely AI-generated text' : 'Likely AI-generated image';
+      const items = incoming.flatMap((post, index) => {
+        const candidate = stored[index] ?? post;
+        if (prefs.accountOverrides[candidate.authorHandle]?.mode === 'whitelist_bypass') return [];
+        const text = kind === 'text' ? textForAiDetection(candidate) : null;
+        const values = kind === 'image' ? photosForAiDetection(candidate) : text ? [text] : [];
+        return values.length ? [{ id: post.id, values }] : [];
+      });
+      if (!items.length) return { ok: true, matches: [] };
+      const result = await askOffscreenML({ type: 'detect_ai', detector: kind, items });
+      if (!result?.ok) return { ok: false, matches: [], error: result?.error };
+      const matches = (result.result.ids as string[]).map((id) => ({ id, reason }));
+      if (matches.length) {
+        const matched = new Set(matches.map(({ id }) => id));
+        await saveFilteredLog(incoming.filter((post) => matched.has(post.id)).map((post) => ({
+          postId: post.id, authorHandle: post.authorHandle, reasons: [reason], category: 'spam_safety',
+          sources: post.sources, timestamp: Date.now(),
+        }))).catch(() => {});
+      }
+      return { ok: true, matches };
+    }
+
+    if (type === 'xalg:get_popup_state') {
+      const [presets, poolCount] = await Promise.all([loadAllPresets(), countPosts()]);
+      return { ok: true, prefs, presets, poolCount };
+    }
+
+    if (type === 'xalg:get_prefs') {
+      return { ok: true, prefs };
+    }
+
+    if (type === 'xalg:get_state') {
+      const [presets, clusters, learnedInterests, posts, geoMap] = await Promise.all([
+        loadAllPresets(),
+        getClusters(),
+        getLearnedInterests(),
+        getAllPosts(500),
+        getGeoMetadataMap(),
+      ]);
+      const data = await computeFeedResponse(40, 0);
+      return {
+        ok: true,
+        prefs,
+        presets,
+        clusters,
+        learnedInterests,
+        poolCount: posts.length,
+        knownGeoCount: Array.from(geoMap.values()).filter((g) => g.provenance !== 'unknown').length,
+        analytics: data.analytics,
+        previewItems: data.items.slice(0, 8),
+        rateLimitedUntil,
+      };
+    }
+
+    if (type === 'xalg:set_filter_enabled') {
+      const next = { ...prefs, filterEnabled: message.payload?.enabled === true };
+      prefsCache = next;
+      await savePreferences(next);
+      await broadcastToXTabs('xalg:prefs_updated', next);
+      return { ok: true };
+    }
+
+    if (type === 'xalg:update_preferences') {
+      const next = message.payload as UserPreferences;
+      prefsCache = next;
+      await savePreferences(next);
+      await broadcastToXTabs('xalg:prefs_updated', next);
+      return { ok: true };
+    }
+
+    if (type === 'xalg:apply_preset') {
+      const { presetId } = message.payload as { presetId: string };
+      const allPresets = await loadAllPresets();
+      const target = allPresets.find((p) => p.id === presetId);
+      if (!target) return { ok: false, error: 'Preset not found' };
+      const next: UserPreferences = {
+        ...prefs,
+        ...structuredClone(target.config),
+        filters: { ...prefs.filters, ...target.config.filters },
+        country: { ...prefs.country, ...target.config.country },
+        activePresetId: target.id,
+        accountOverrides: prefs.accountOverrides,
+        themeOverride: prefs.themeOverride,
+      };
+      prefsCache = next;
+      await savePreferences(next);
+      await broadcastToXTabs('xalg:prefs_updated', next);
+      const posts = await getAllPosts(300);
+      await runIncrementalAnalysis(posts, next, true);
+      const data = await computeFeedResponse(60, 0);
+      return { ok: true, ...data };
+    }
+
+    if (type === 'xalg:save_custom_preset') {
+      const preset = message.payload as AlgorithmPreset;
+      const all = await loadAllPresets();
+      const custom = all.filter((p) => !p.builtin);
+      const idx = custom.findIndex((p) => p.id === preset.id);
+      if (idx >= 0) custom[idx] = preset;
+      else custom.push(preset);
+      await saveCustomPresets(custom);
+      return { ok: true, presets: await loadAllPresets() };
+    }
+
+    if (type === 'xalg:delete_custom_preset') {
+      const { presetId } = message.payload as { presetId: string };
+      const all = await loadAllPresets();
+      const custom = all.filter((p) => !p.builtin && p.id !== presetId);
+      await saveCustomPresets(custom);
+      return { ok: true, presets: await loadAllPresets() };
+    }
+
+    if (type === 'xalg:export_code') {
+      const { name, description } = message.payload || {};
+      const code = await encodeAlgorithmCode(name || 'My X Algorithm', description || '', prefs);
+      return { ok: true, code };
+    }
+
+    if (type === 'xalg:import_code') {
+      const { code } = message.payload as { code: string };
+      const decoded = await decodeAlgorithmCode(code);
+      const id = `custom_${Date.now().toString(36)}`;
+      const preset: AlgorithmPreset = {
+        id,
+        name: decoded.name,
+        description: decoded.description,
+        builtin: false,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        config: decoded.config,
+      };
+      const all = await loadAllPresets();
+      await saveCustomPresets([...all.filter((p) => !p.builtin), preset]);
+      const next: UserPreferences = {
+        ...prefs,
+        ...structuredClone(decoded.config),
+        activePresetId: id,
+        accountOverrides: prefs.accountOverrides,
+        themeOverride: prefs.themeOverride,
+      };
+      prefsCache = next;
+      await savePreferences(next);
+      const posts = await getAllPosts(300);
+      await runIncrementalAnalysis(posts, next, true);
+      await broadcastToXTabs('xalg:prefs_updated', next);
+      return { ok: true, preset, prefs: next, presets: await loadAllPresets() };
+    }
+
+    if (type === 'xalg:explicit_feedback') {
+      const action = message.payload as ExplicitFeedbackAction;
+      const next = await applyExplicitFeedback(action, prefs);
+      prefsCache = next;
+      await savePreferences(next);
+      const posts = await getAllPosts(300);
+      await runIncrementalAnalysis(posts, next, true);
+      const data = await computeFeedResponse(80, 0);
+      await broadcastToXTabs('xalg:prefs_updated', next);
+      return { ok: true, ...data };
+    }
+
+    if (type === 'xalg:observe_interaction') {
+      const { kind, post, analysis, authorHandle, dwellMs, viewerPatch } = message.payload;
+      if (post?.id && viewerPatch) {
+        await updatePostViewerState(post.id, viewerPatch);
+      }
+      const observe = {
+        like: prefs.learning.observeLikes, reply: prefs.learning.observeReplies,
+        bookmark: prefs.learning.observeBookmarks, repost: prefs.learning.observeReposts,
+        profile_visit: prefs.learning.observeProfileVisits, dwell: prefs.learning.observeDwellTime,
+      };
+      if (!prefs.learning.enabled || !observe[kind as keyof typeof observe]) return { ok: true };
+      const stored = post?.id ? (await getPostsById([post.id]))[0] : undefined;
+      const signals = analysis ?? (stored ? analyzePostLocally({
+        post: stored, prefs, customInterestVecs: buildCustomInterestVectors(prefs.customInterests),
+        clusters: [], recentHashCounts: new Map(), authorRecentRagebaitCount: 0,
+      }) : undefined);
+      await recordObservedInteraction({
+        kind, post: stored ?? post, analysis: signals,
+        authorHandle: authorHandle || stored?.authorHandle || post?.authorHandle || '',
+        dwellMs, prefs,
+      });
+      return { ok: true };
+    }
+
+    if (type === 'xalg:edit_learned_interest') {
+      const { key, pinnedOverride } = message.payload as { key: string; pinnedOverride: number | null };
+      const list = await getLearnedInterests();
+      const target = list.find((i) => i.key === key);
+      if (target) {
+        target.pinnedOverride = pinnedOverride;
+        await upsertLearnedInterests([target]);
+      }
+      return { ok: true, learnedInterests: await getLearnedInterests() };
+    }
+
+    if (type === 'xalg:reset_learning') {
+      await clearLearnedInterests();
+      return { ok: true, learnedInterests: [] };
+    }
+
+    if (type === 'xalg:prune_now') {
+      const removed = await pruneStorage(prefs.engine.maxPoolAgeDays, prefs.engine.maxStoredPosts);
+      return { ok: true, removed };
+    }
+
+    if (type === 'xalg:ml_benchmark' || type === 'xalg:ml_capabilities' || type === 'xalg:ml_init') {
+      const workerType =
+        type === 'xalg:ml_benchmark'
+          ? 'benchmark'
+          : type === 'xalg:ml_init'
+          ? 'init'
+          : 'capabilities';
+      const res = await askOffscreenML({
+        type: workerType,
+        modelChoice: message.payload?.modelChoice || prefs.engine.modelChoice,
+        preferWebGPU: message.payload?.preferWebGPU ?? prefs.engine.preferWebGPU,
+      });
+      return res;
+    }
+
+    if (type === 'xalg:freeze_timeline') {
+      const next = { ...prefs, freezeTimeline: message.payload?.enabled !== false };
+      prefsCache = next;
+      await savePreferences(next);
+      await broadcastToXTabs('xalg:prefs_updated', next);
+      return { ok: true };
+    }
+
+    return { ok: false, error: `Unknown message type: ${type}` };
+  })()
+    .then(sendResponse)
+    .catch((err) => {
+      sendResponse({ ok: false, error: err?.message || String(err) });
+    });
+
+  return true;
+});

@@ -1,0 +1,609 @@
+import { preferredGeo } from '../geo/countries';
+import type {
+  AccountProfile,
+  AlgorithmPreset,
+  EmergingTopicCluster,
+  FilteredPostRecord,
+  GeoMetadata,
+  LearnedInterestItem,
+  PostCandidate,
+  SemanticAnalysis,
+  UserPreferences,
+} from '../types/domain';
+import { BUILTIN_PRESETS, createDefaultPreferences } from '../presets/defaults';
+
+const DB_NAME = 'XAlgorithmDB';
+const DB_VERSION = 1;
+
+export interface EmbeddingRecord {
+  key: string; // `${postId}:${modelId}`
+  postId: string;
+  modelId: string;
+  dim: number;
+  vector: number[];
+  createdAt: number;
+}
+
+export interface FeedbackEvent {
+  id: string;
+  type:
+    | 'more_like_this'
+    | 'less_like_this'
+    | 'prioritize_account'
+    | 'demote_account'
+    | 'never_topic'
+    | 'more_country'
+    | 'less_country'
+    | 'mark_ragebait'
+    | 'correct_classification';
+  postId: string;
+  authorHandle: string;
+  topicId?: string;
+  countryCode?: string;
+  correctedLabel?: string;
+  isNotRagebait?: boolean;
+  textSnippet: string;
+  vector?: number[];
+  createdAt: number;
+}
+
+export interface InteractionEvent {
+  id: string;
+  kind: 'like' | 'reply' | 'repost' | 'bookmark' | 'profile_visit' | 'dwell';
+  postId?: string;
+  authorHandle: string;
+  topicIds: string[];
+  terms: string[];
+  dwellMs?: number;
+  createdAt: number;
+}
+
+export interface TelemetryEvent {
+  id: string;
+  level: 'info' | 'warn' | 'error';
+  source: string;
+  message: string;
+  createdAt: number;
+}
+
+let dbPromise: Promise<IDBDatabase> | null = null;
+
+export function openDatabase(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+
+      if (!db.objectStoreNames.contains('posts')) {
+        const store = db.createObjectStore('posts', { keyPath: 'id' });
+        store.createIndex('createdAt', 'createdAt', { unique: false });
+        store.createIndex('lastSeenAt', 'lastSeenAt', { unique: false });
+        store.createIndex('authorHandle', 'authorHandle', { unique: false });
+        store.createIndex('authorId', 'authorId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('analyses')) {
+        const store = db.createObjectStore('analyses', { keyPath: 'postId' });
+        store.createIndex('analyzedAt', 'analyzedAt', { unique: false });
+        store.createIndex('primaryTopicId', 'primaryTopicId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('embeddings')) {
+        const store = db.createObjectStore('embeddings', { keyPath: 'key' });
+        store.createIndex('postId', 'postId', { unique: false });
+        store.createIndex('modelId', 'modelId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('accounts')) {
+        const store = db.createObjectStore('accounts', { keyPath: 'id' });
+        store.createIndex('handle', 'handle', { unique: false });
+        store.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('geo')) {
+        const store = db.createObjectStore('geo', { keyPath: 'accountId' });
+        store.createIndex('handle', 'handle', { unique: false });
+        store.createIndex('code', 'code', { unique: false });
+        store.createIndex('nextRefreshAt', 'nextRefreshAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('clusters')) {
+        db.createObjectStore('clusters', { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains('feedback')) {
+        const store = db.createObjectStore('feedback', { keyPath: 'id' });
+        store.createIndex('createdAt', 'createdAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('interactions')) {
+        const store = db.createObjectStore('interactions', { keyPath: 'id' });
+        store.createIndex('createdAt', 'createdAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('learned_interests')) {
+        db.createObjectStore('learned_interests', { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains('filtered_log')) {
+        const store = db.createObjectStore('filtered_log', { keyPath: 'postId' });
+        store.createIndex('timestamp', 'timestamp', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('telemetry')) {
+        const store = db.createObjectStore('telemetry', { keyPath: 'id' });
+        store.createIndex('createdAt', 'createdAt', { unique: false });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
+  });
+  return dbPromise;
+}
+
+function txDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+function reqPromise<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function upsertPosts(posts: PostCandidate[]): Promise<{
+  previous: PostCandidate | undefined;
+  post: PostCandidate;
+}[]> {
+  if (!posts.length) return [];
+  const db = await openDatabase();
+  const tx = db.transaction('posts', 'readwrite');
+  const store = tx.objectStore('posts');
+  const ids = [...new Set(posts.map((post) => post.id))];
+  const previousRows = await Promise.all(ids.map((id) => reqPromise<PostCandidate | undefined>(store.get(id))));
+  const rows = new Map(ids.map((id, i) => [id, previousRows[i]]));
+  const results = posts.map((incoming) => {
+    const previous = rows.get(incoming.id);
+    const post = previous ? mergePostCandidate(previous, incoming) : incoming;
+    rows.set(post.id, post);
+    return { previous, post };
+  });
+  for (const id of ids) store.put(rows.get(id)!);
+  await txDone(tx);
+  return results;
+}
+
+export function mergePostCandidate(existing: PostCandidate, incoming: PostCandidate): PostCandidate {
+  const incomingIsDom = incoming.authorId.startsWith('handle:');
+  const existingIsDom = existing.authorId.startsWith('handle:');
+  const identity = incomingIsDom && !existingIsDom ? existing : incoming;
+  const text = incoming.text.length >= existing.text.length ? incoming : existing;
+  return {
+    ...existing,
+    ...incoming,
+    authorId: identity.authorId,
+    authorHandle: identity.authorHandle,
+    authorName: identity.authorName,
+    authorAvatar: identity.authorAvatar,
+    authorVerified: identity.authorVerified,
+    authorBlueVerified: identity.authorBlueVerified,
+    collectedAt: existing.collectedAt,
+    lastSeenAt: Math.max(existing.lastSeenAt, incoming.lastSeenAt),
+    sources: Array.from(new Set([...existing.sources, ...incoming.sources])),
+    text: text.text,
+    textHash: text.textHash,
+    language: incoming.language !== 'und' ? incoming.language : existing.language,
+    kind: identity.kind,
+    isThread: existing.isThread || incoming.isThread,
+    inReplyToId: incoming.inReplyToId ?? existing.inReplyToId,
+    inReplyToHandle: incoming.inReplyToHandle ?? existing.inReplyToHandle,
+    repostedByHandle: incoming.repostedByHandle ?? existing.repostedByHandle,
+    repostedByName: incoming.repostedByName ?? existing.repostedByName,
+    isLongForm: existing.isLongForm || incoming.isLongForm,
+    isPromoted: existing.isPromoted || incoming.isPromoted,
+    aiMediaDisclosed: existing.aiMediaDisclosed || incoming.aiMediaDisclosed,
+    formats: identity.formats,
+    isFollowing: incoming.isFollowing ?? existing.isFollowing,
+    isFollowedBy: incoming.isFollowedBy ?? existing.isFollowedBy,
+    isMutual: incoming.isMutual ?? existing.isMutual,
+    metrics: {
+      views: incoming.metrics.views || existing.metrics.views,
+      likes: Math.max(existing.metrics.likes, incoming.metrics.likes),
+      reposts: Math.max(existing.metrics.reposts, incoming.metrics.reposts),
+      replies: Math.max(existing.metrics.replies, incoming.metrics.replies),
+      bookmarks: Math.max(existing.metrics.bookmarks, incoming.metrics.bookmarks),
+      quotes: Math.max(existing.metrics.quotes, incoming.metrics.quotes),
+    },
+    media: identity.media.length ? identity.media : incoming.media.length ? incoming.media : existing.media,
+    poll: incoming.poll ?? existing.poll,
+    card: incoming.card ?? existing.card,
+    quotedPost: incomingIsDom && !existingIsDom && existing.quotedPost?.id === incoming.quotedPost?.id
+      ? existing.quotedPost : incoming.quotedPost ?? existing.quotedPost,
+  };
+}
+
+export async function getPostsById(ids: string[]): Promise<Array<PostCandidate | undefined>> {
+  const db = await openDatabase();
+  const store = db.transaction('posts', 'readonly').objectStore('posts');
+  return Promise.all(ids.map((id) => reqPromise<PostCandidate | undefined>(store.get(id))));
+}
+
+export async function countPosts(): Promise<number> {
+  const db = await openDatabase();
+  return reqPromise(db.transaction('posts', 'readonly').objectStore('posts').count());
+}
+
+export async function getAllPosts(limit = 3000): Promise<PostCandidate[]> {
+  const db = await openDatabase();
+  const tx = db.transaction('posts', 'readonly');
+  const idx = tx.objectStore('posts').index('createdAt');
+  const results: PostCandidate[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const cursorReq = idx.openCursor(null, 'prev');
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (!cursor || results.length >= limit) {
+        resolve();
+        return;
+      }
+      results.push(cursor.value as PostCandidate);
+      cursor.continue();
+    };
+    cursorReq.onerror = () => reject(cursorReq.error);
+  });
+  return results;
+}
+
+export async function upsertAccounts(accounts: AccountProfile[]): Promise<void> {
+  if (!accounts.length) return;
+  const db = await openDatabase();
+  const tx = db.transaction('accounts', 'readwrite');
+  const store = tx.objectStore('accounts');
+  const ids = [...new Set(accounts.map((account) => account.id).filter(Boolean))];
+  const saved = await Promise.all(ids.map((id) => reqPromise<AccountProfile | undefined>(store.get(id))));
+  const rows = new Map(ids.map((id, index) => [id, saved[index]]));
+  for (const acc of accounts) {
+    if (!acc.id) continue;
+    const prev = rows.get(acc.id);
+    rows.set(acc.id, {
+      ...prev,
+      ...acc,
+      isFollowing: acc.isFollowing ?? prev?.isFollowing ?? null,
+      isFollowedBy: acc.isFollowedBy ?? prev?.isFollowedBy ?? null,
+      isMutual: acc.isMutual ?? prev?.isMutual ?? null,
+      selfReportedLocation: acc.selfReportedLocation ?? prev?.selfReportedLocation ?? null,
+      updatedAt: Math.max(prev?.updatedAt || 0, acc.updatedAt),
+    });
+  }
+  for (const id of ids) store.put(rows.get(id)!);
+  await txDone(tx);
+}
+
+export async function getAccountByHandle(handle: string): Promise<AccountProfile | null> {
+  const db = await openDatabase();
+  const tx = db.transaction('accounts', 'readonly');
+  const idx = tx.objectStore('accounts').index('handle');
+  const res = await reqPromise<AccountProfile | undefined>(idx.get(handle.toLowerCase()));
+  return res || null;
+}
+
+export async function getGeoMetadataMap(): Promise<Map<string, GeoMetadata>> {
+  const db = await openDatabase();
+  const tx = db.transaction('geo', 'readonly');
+  const all = await reqPromise<GeoMetadata[]>(tx.objectStore('geo').getAll());
+  const map = new Map<string, GeoMetadata>();
+  for (const item of all) {
+    map.set(item.accountId, item);
+  }
+  for (const item of all) {
+    if (!item.handle) continue;
+    const key = '@' + item.handle.toLowerCase();
+    map.set(key, preferredGeo(map.get(key), item) ?? item);
+  }
+  return map;
+}
+
+const recentGeoRows = new Map<string, { record: GeoMetadata | null; expiresAt: number }>();
+let geoWriteRevision = 0;
+
+export async function getGeoMetadataForAccounts(
+  accounts: { id: string; handle: string }[],
+): Promise<Map<string, GeoMetadata>> {
+  const result = new Map<string, GeoMetadata>();
+  const keys = new Set<string>();
+  for (const { id, handle } of accounts) {
+    if (id) keys.add(id);
+    if (handle) keys.add('@' + handle.toLowerCase());
+  }
+  const now = Date.now();
+  const missing: string[] = [];
+  for (const key of keys) {
+    const cached = recentGeoRows.get(key);
+    if (!cached || cached.expiresAt <= now) missing.push(key);
+    else if (cached.record) result.set(key, cached.record);
+  }
+  if (!missing.length) return result;
+
+  const revision = geoWriteRevision;
+  const db = await openDatabase();
+  const store = db.transaction('geo', 'readonly').objectStore('geo');
+  const index = store.index('handle');
+  await Promise.all(missing.map(async (key) => {
+    const record = key.startsWith('@')
+      ? (await reqPromise<GeoMetadata[]>(index.getAll(key.slice(1))))
+        .reduce<GeoMetadata | null>((best, row) => preferredGeo(best, row), null)
+      : (await reqPromise<GeoMetadata | undefined>(store.get(key))) ?? null;
+    if (record) result.set(key, record);
+    if (geoWriteRevision === revision) recentGeoRows.set(key, { record, expiresAt: now + 60_000 });
+  }));
+  while (recentGeoRows.size > 4000) recentGeoRows.delete(recentGeoRows.keys().next().value!);
+  return result;
+}
+
+export async function upsertGeoMetadata(items: GeoMetadata[]): Promise<void> {
+  if (!items.length) return;
+  const db = await openDatabase();
+  const tx = db.transaction('geo', 'readwrite');
+  const store = tx.objectStore('geo');
+  for (const item of items) {
+    const existing = await reqPromise<GeoMetadata | undefined>(store.get(item.accountId));
+    const next = preferredGeo(existing, item);
+    if (next === item) await reqPromise(store.put(item));
+  }
+  await txDone(tx);
+  geoWriteRevision += 1;
+  for (const item of items) {
+    recentGeoRows.delete(item.accountId);
+    if (item.handle) recentGeoRows.delete('@' + item.handle.toLowerCase());
+  }
+}
+
+export async function upsertAnalyses(items: SemanticAnalysis[]): Promise<void> {
+  if (!items.length) return;
+  const db = await openDatabase();
+  const tx = db.transaction('analyses', 'readwrite');
+  const store = tx.objectStore('analyses');
+  for (const item of items) {
+    await reqPromise(store.put(item));
+  }
+  await txDone(tx);
+}
+
+export async function getAnalysesMap(): Promise<Map<string, SemanticAnalysis>> {
+  const db = await openDatabase();
+  const tx = db.transaction('analyses', 'readonly');
+  const all = await reqPromise<SemanticAnalysis[]>(tx.objectStore('analyses').getAll());
+  return new Map(all.map((a) => [a.postId, a]));
+}
+
+export async function upsertEmbeddings(records: EmbeddingRecord[]): Promise<void> {
+  if (!records.length) return;
+  const db = await openDatabase();
+  const tx = db.transaction('embeddings', 'readwrite');
+  const store = tx.objectStore('embeddings');
+  for (const rec of records) {
+    await reqPromise(store.put(rec));
+  }
+  await txDone(tx);
+}
+
+export async function getEmbeddingsForModel(modelId: string): Promise<Map<string, number[]>> {
+  const db = await openDatabase();
+  const tx = db.transaction('embeddings', 'readonly');
+  const idx = tx.objectStore('embeddings').index('modelId');
+  const list = await reqPromise<EmbeddingRecord[]>(idx.getAll(modelId));
+  return new Map(list.map((r) => [r.postId, r.vector]));
+}
+
+export async function saveClusters(clusters: EmergingTopicCluster[]): Promise<void> {
+  const db = await openDatabase();
+  const tx = db.transaction('clusters', 'readwrite');
+  const store = tx.objectStore('clusters');
+  await reqPromise(store.clear());
+  for (const cluster of clusters) {
+    await reqPromise(store.put(cluster));
+  }
+  await txDone(tx);
+}
+
+export async function getClusters(): Promise<EmergingTopicCluster[]> {
+  const db = await openDatabase();
+  const tx = db.transaction('clusters', 'readonly');
+  return reqPromise<EmergingTopicCluster[]>(tx.objectStore('clusters').getAll());
+}
+
+export async function addFeedbackEvent(event: FeedbackEvent): Promise<void> {
+  const db = await openDatabase();
+  const tx = db.transaction('feedback', 'readwrite');
+  await reqPromise(tx.objectStore('feedback').put(event));
+  await txDone(tx);
+}
+
+export async function getFeedbackEvents(limit = 500): Promise<FeedbackEvent[]> {
+  const db = await openDatabase();
+  const tx = db.transaction('feedback', 'readonly');
+  const all = await reqPromise<FeedbackEvent[]>(tx.objectStore('feedback').getAll());
+  return all.sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
+}
+
+export async function addInteractionEvent(event: InteractionEvent): Promise<void> {
+  const db = await openDatabase();
+  const tx = db.transaction('interactions', 'readwrite');
+  await reqPromise(tx.objectStore('interactions').put(event));
+  await txDone(tx);
+}
+
+export async function getInteractionEvents(limit = 1000): Promise<InteractionEvent[]> {
+  const db = await openDatabase();
+  const tx = db.transaction('interactions', 'readonly');
+  const all = await reqPromise<InteractionEvent[]>(tx.objectStore('interactions').getAll());
+  return all.sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
+}
+
+export async function getLearnedInterests(): Promise<LearnedInterestItem[]> {
+  const db = await openDatabase();
+  const tx = db.transaction('learned_interests', 'readonly');
+  const all = await reqPromise<LearnedInterestItem[]>(tx.objectStore('learned_interests').getAll());
+  return all.sort((a, b) => Math.abs(b.score) - Math.abs(a.score));
+}
+
+export async function upsertLearnedInterests(items: LearnedInterestItem[]): Promise<void> {
+  if (!items.length) return;
+  const db = await openDatabase();
+  const tx = db.transaction('learned_interests', 'readwrite');
+  const store = tx.objectStore('learned_interests');
+  for (const item of items) {
+    await reqPromise(store.put(item));
+  }
+  await txDone(tx);
+}
+
+export async function clearLearnedInterests(): Promise<void> {
+  const db = await openDatabase();
+  const tx = db.transaction(['learned_interests', 'interactions'], 'readwrite');
+  await reqPromise(tx.objectStore('learned_interests').clear());
+  await reqPromise(tx.objectStore('interactions').clear());
+  await txDone(tx);
+}
+
+export async function saveFilteredLog(records: FilteredPostRecord[]): Promise<void> {
+  if (!records.length) return;
+  const db = await openDatabase();
+  const tx = db.transaction('filtered_log', 'readwrite');
+  const store = tx.objectStore('filtered_log');
+  for (const rec of records) {
+    await reqPromise(store.put(rec));
+  }
+  await txDone(tx);
+}
+
+export async function getFilteredLog(): Promise<FilteredPostRecord[]> {
+  const db = await openDatabase();
+  const tx = db.transaction('filtered_log', 'readonly');
+  return reqPromise<FilteredPostRecord[]>(tx.objectStore('filtered_log').getAll());
+}
+
+export async function addTelemetry(level: TelemetryEvent['level'], source: string, message: string): Promise<void> {
+  const db = await openDatabase();
+  const tx = db.transaction('telemetry', 'readwrite');
+  await reqPromise(
+    tx.objectStore('telemetry').put({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      level,
+      source,
+      message: message.slice(0, 500),
+      createdAt: Date.now(),
+    })
+  );
+  await txDone(tx);
+}
+
+export async function pruneStorage(maxAgeDays: number, maxStoredPosts: number): Promise<number> {
+  const db = await openDatabase();
+  const cutoff = Date.now() - Math.max(1, maxAgeDays) * 86400_000;
+  const posts = await getAllPosts(Math.max(maxStoredPosts + 1000, 10000));
+  const toDelete: string[] = [];
+
+  for (let i = 0; i < posts.length; i++) {
+    const p = posts[i]!;
+    if (p.lastSeenAt < cutoff || i >= maxStoredPosts) {
+      toDelete.push(p.id);
+    }
+  }
+  if (!toDelete.length) return 0;
+
+  const tx = db.transaction(['posts', 'analyses', 'filtered_log'], 'readwrite');
+  for (const id of toDelete) {
+    tx.objectStore('posts').delete(id);
+    tx.objectStore('analyses').delete(id);
+    tx.objectStore('filtered_log').delete(id);
+  }
+  await txDone(tx);
+  return toDelete.length;
+}
+
+export async function updatePostViewerState(
+  postId: string,
+  patch: Partial<PostCandidate['viewerState']>
+): Promise<void> {
+  const db = await openDatabase();
+  const tx = db.transaction('posts', 'readwrite');
+  const store = tx.objectStore('posts');
+  const existing = await reqPromise<PostCandidate | undefined>(store.get(postId));
+  if (existing) {
+    existing.viewerState = { ...existing.viewerState, ...patch };
+    await reqPromise(store.put(existing));
+  }
+  await txDone(tx);
+}
+
+const PREFS_KEY = 'x_algorithm_preferences_v1';
+const CUSTOM_PRESETS_KEY = 'x_algorithm_custom_presets_v1';
+
+function hasChromeStorage(): boolean {
+  return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
+}
+
+export async function loadPreferences(): Promise<UserPreferences> {
+  const defaults = createDefaultPreferences();
+  let stored: Partial<UserPreferences> | null = null;
+  if (hasChromeStorage()) {
+    const res = await chrome.storage.local.get(PREFS_KEY);
+    stored = (res?.[PREFS_KEY] as Partial<UserPreferences>) || null;
+  } else if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(PREFS_KEY);
+      if (raw) stored = JSON.parse(raw);
+    } catch {
+      stored = null;
+    }
+  }
+  if (!stored) return defaults;
+  return {
+    ...defaults,
+    ...stored,
+    rankingWeights: { ...defaults.rankingWeights, ...(stored.rankingWeights || {}) },
+    formatPreferences: { ...defaults.formatPreferences, ...(stored.formatPreferences || {}) },
+    filters: { ...defaults.filters, ...(stored.filters || {}) },
+    ragebait: {
+      ...defaults.ragebait,
+      ...(stored.ragebait || {}),
+      categories: { ...defaults.ragebait.categories, ...(stored.ragebait?.categories || {}) },
+    },
+    country: { ...defaults.country, ...(stored.country || {}) },
+    learning: { ...defaults.learning, ...(stored.learning || {}) },
+    engine: { ...defaults.engine, ...(stored.engine || {}) },
+  };
+}
+
+export async function savePreferences(prefs: UserPreferences): Promise<void> {
+  if (hasChromeStorage()) {
+    await chrome.storage.local.set({ [PREFS_KEY]: prefs });
+  } else if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  }
+}
+
+export async function loadAllPresets(): Promise<AlgorithmPreset[]> {
+  let custom: AlgorithmPreset[] = [];
+  if (hasChromeStorage()) {
+    const res = await chrome.storage.local.get(CUSTOM_PRESETS_KEY);
+    custom = Array.isArray(res?.[CUSTOM_PRESETS_KEY]) ? res[CUSTOM_PRESETS_KEY] : [];
+  } else if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(CUSTOM_PRESETS_KEY);
+      if (raw) custom = JSON.parse(raw);
+    } catch {
+      custom = [];
+    }
+  }
+  return [...BUILTIN_PRESETS, ...custom];
+}
+
+export async function saveCustomPresets(customPresets: AlgorithmPreset[]): Promise<void> {
+  const filtered = customPresets.filter((p) => !p.builtin);
+  if (hasChromeStorage()) {
+    await chrome.storage.local.set({ [CUSTOM_PRESETS_KEY]: filtered });
+  } else if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(CUSTOM_PRESETS_KEY, JSON.stringify(filtered));
+  }
+}

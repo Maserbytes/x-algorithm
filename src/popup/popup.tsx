@@ -1,0 +1,484 @@
+import { render } from 'preact';
+import { useEffect, useState } from 'preact/hooks';
+import { COUNTRIES, MACRO_REGIONS } from '../geo/countries';
+import type { AlgorithmPreset, AnalyticsSummary, ModelChoice, UserPreferences } from '../types/domain';
+import './popup.css';
+
+type SectionId = 'feed' | 'countries' | 'filters' | 'ranking' | 'advanced';
+
+const SECTIONS: Array<{ id: SectionId; label: string }> = [
+  { id: 'feed', label: 'Feed' },
+  { id: 'countries', label: 'Countries' },
+  { id: 'filters', label: 'Filters' },
+  { id: 'ranking', label: 'Ranking' },
+  { id: 'advanced', label: 'More' },
+];
+
+const QUICK_COUNTRIES = ['IN', 'PK', 'BD', 'LK', 'NP', 'US', 'GB', 'CA', 'AU'];
+const MODELS: ModelChoice[] = [
+  'local-semantic-v1',
+  'SmartComponents/bge-micro-v2',
+  'Xenova/all-MiniLM-L6-v2',
+  'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+  'Xenova/multilingual-e5-small',
+];
+
+function sendBg<T = any>(type: string, payload?: unknown): Promise<T> {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ type, payload }, (res) => resolve((res ?? { ok: false }) as T));
+  });
+}
+
+function Switch({ checked, onClick }: { checked: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      class={`xa-switch ${checked ? 'is-on' : ''}`}
+      role="switch"
+      aria-checked={checked}
+      onClick={onClick}
+    >
+      <span class="xa-switch-knob" />
+    </button>
+  );
+}
+
+function Slider({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <label class="xa-slider">
+      <span class="xa-slider-head">
+        <span>{label}</span>
+        <span class="xa-num">{value}</span>
+      </span>
+      <input
+        type="range"
+        min="0"
+        max="100"
+        value={value}
+        onInput={(e) => onChange(Number((e.target as HTMLInputElement).value))}
+      />
+    </label>
+  );
+}
+
+function Check({
+  label,
+  checked,
+  onClick,
+}: {
+  label: string;
+  checked: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" class={`xa-check ${checked ? 'is-on' : ''}`} onClick={onClick}>
+      <span class="xa-check-box">{checked ? '✓' : ''}</span>
+      <span>{label}</span>
+    </button>
+  );
+}
+
+function PopupApp() {
+  const [prefs, setPrefs] = useState<UserPreferences | null>(null);
+  const [presets, setPresets] = useState<AlgorithmPreset[]>([]);
+  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+  const [poolCount, setPoolCount] = useState(0);
+  const [section, setSection] = useState<SectionId>('feed');
+  const [countryQuery, setCountryQuery] = useState('');
+  const [handleInput, setHandleInput] = useState('');
+  const [status, setStatus] = useState('');
+
+  const refreshAnalytics = async (collect = false) => {
+    if (collect) {
+      setStatus('Refreshing configured sources…');
+      const sources = await sendBg<any>('xalg:refresh_sources');
+      setStatus(sources?.ok ? 'Sources refreshed' : sources?.error || 'Ranking local posts');
+    }
+    const result = await sendBg<any>('xalg:get_ranked_feed', { limit: 0 });
+    if (result?.ok) {
+      setAnalytics(result.analytics);
+      setPoolCount(result.totalPool);
+    }
+  };
+
+  useEffect(() => {
+    void sendBg<any>('xalg:get_popup_state').then((res) => {
+      if (!res?.ok) return;
+      setPrefs(res.prefs);
+      setPresets(res.presets || []);
+      setPoolCount(res.poolCount || 0);
+      const theme =
+        res.prefs.themeOverride === 'auto'
+          ? window.matchMedia('(prefers-color-scheme: light)').matches
+            ? 'light'
+            : 'dark'
+          : res.prefs.themeOverride;
+      document.documentElement.setAttribute('data-xa-theme', theme);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (section === 'advanced' && !analytics) void refreshAnalytics();
+  }, [section]);
+
+  const commit = async (next: UserPreferences, note = '') => {
+    setPrefs(next);
+    setStatus(note);
+    const res = await sendBg<any>('xalg:update_preferences', next);
+    if (!res?.ok) setStatus(res?.error || 'Could not save settings');
+  };
+
+  if (!prefs) return <div class="xa-popup">Loading…</div>;
+
+  const blockedRegions = prefs.country.blockedRegions || [];
+  const excluded = new Set(prefs.country.excludedCodes || []);
+  const blockedHandles = new Set((prefs.filters.blockedHandles || []).map((h) => h.toLowerCase()));
+
+  const toggleRegion = (id: string) => {
+    const next = blockedRegions.includes(id)
+      ? blockedRegions.filter((r) => r !== id)
+      : [...blockedRegions, id];
+    void commit(
+      { ...prefs, country: { ...prefs.country, blockedRegions: next } },
+      `${MACRO_REGIONS.find((r) => r.id === id)?.label || id} ${next.includes(id) ? 'blocked' : 'unblocked'}`
+    );
+  };
+
+  const toggleCountry = (code: string) => {
+    const next = excluded.has(code)
+      ? prefs.country.excludedCodes.filter((c) => c !== code)
+      : [...prefs.country.excludedCodes, code];
+    void commit(
+      { ...prefs, country: { ...prefs.country, excludedCodes: next } },
+      `${code} ${next.includes(code) ? 'blocked' : 'unblocked'}`
+    );
+  };
+
+  const toggleHandle = (handle: string) => {
+    const clean = handle.trim().replace(/^@/, '').toLowerCase();
+    if (!clean) return;
+    const next = blockedHandles.has(clean)
+      ? prefs.filters.blockedHandles.filter((h) => h.toLowerCase() !== clean)
+      : [...prefs.filters.blockedHandles, clean];
+    setHandleInput('');
+    void commit({ ...prefs, filters: { ...prefs.filters, blockedHandles: next } }, `@${clean} updated`);
+  };
+
+  const applyPreset = async (presetId: string) => {
+    const res = await sendBg<any>('xalg:apply_preset', { presetId });
+    if (res?.ok && res.prefs) {
+      setPrefs(res.prefs);
+      if (res.analytics) setAnalytics(res.analytics);
+      setStatus(`Preset: ${res.prefs.activePresetId}`);
+    }
+  };
+
+  const countryList = countryQuery.trim()
+    ? COUNTRIES.filter((c) => `${c.name} ${c.code}`.toLowerCase().includes(countryQuery.trim().toLowerCase())).slice(0, 30)
+    : QUICK_COUNTRIES.map((code) => COUNTRIES.find((c) => c.code === code)).filter(Boolean);
+
+  return (
+    <div class="xa-popup">
+      <div class="xa-popup-head">
+        <div class="xa-popup-brand">
+          <span class="xa-popup-logo">X</span>
+          <div>
+            <div class="xa-popup-title">X Algorithm</div>
+            <div class="xa-popup-sub">Your feed. Your rules.</div>
+          </div>
+        </div>
+        <span class="xa-pool">{poolCount} pooled</span>
+      </div>
+
+      <div class="xa-tabs">
+        {SECTIONS.map((s) => (
+          <button
+            key={s.id}
+            type="button"
+            class={section === s.id ? 'is-active' : ''}
+            onClick={() => setSection(s.id)}
+          >
+            {s.label}
+          </button>
+        ))}
+      </div>
+
+      <div class="xa-popup-body">
+        {section === 'feed' ? (
+          <div class="xa-section">
+            <div class="xa-row xa-row-primary">
+              <div>
+                <div class="xa-row-title">Filter my feed</div>
+                <div class="xa-row-desc">Hide posts you don't want in For You / Following</div>
+              </div>
+              <Switch
+                checked={prefs.filterEnabled}
+                onClick={() => void commit({ ...prefs, filterEnabled: !prefs.filterEnabled })}
+              />
+            </div>
+            <div class="xa-row">
+              <div>
+                <div class="xa-row-title">Freeze timeline</div>
+                <div class="xa-row-desc">Stop new posts from replacing your view</div>
+              </div>
+              <Switch
+                checked={prefs.freezeTimeline}
+                onClick={() =>
+                  void commit(
+                    { ...prefs, freezeTimeline: !prefs.freezeTimeline },
+                    prefs.freezeTimeline ? 'Timeline unfrozen' : 'Timeline frozen'
+                  )
+                }
+              />
+            </div>
+            <button
+              type="button"
+              class="xa-action"
+              disabled={!prefs.freezeTimeline}
+              onClick={() => void sendBg<any>('xalg:restore_timeline').then((result) =>
+                setStatus(result?.ok ? 'Restored previous timeline' : result?.error || 'No frozen X timeline found'))}
+            >
+              Bring back timeline before refresh
+            </button>
+            <div class="xa-stats">
+              <div><b>{analytics?.totalAnalyzed ?? '-'}</b><span>Analyzed</span></div>
+              <div><b>{analytics?.totalRecommended ?? '-'}</b><span>Kept</span></div>
+              <div><b>{analytics?.totalFiltered ?? '-'}</b><span>Hidden</span></div>
+            </div>
+            <button
+              type="button"
+              class="xa-action"
+              onClick={() => void refreshAnalytics(true)}
+            >
+              Re-rank now
+            </button>
+          </div>
+        ) : null}
+
+        {section === 'countries' ? (
+          <div class="xa-section">
+            <div class="xa-subhead">Block whole regions</div>
+            <div class="xa-grid">
+              {MACRO_REGIONS.map((region) => (
+                <Check
+                  key={region.id}
+                  label={region.label}
+                  checked={blockedRegions.includes(region.id)}
+                  onClick={() => toggleRegion(region.id)}
+                />
+              ))}
+            </div>
+            <div class="xa-subhead">Block countries</div>
+            <input
+              class="xa-search"
+              placeholder="Search country or ISO code"
+              value={countryQuery}
+              onInput={(e) => setCountryQuery((e.target as HTMLInputElement).value)}
+            />
+            <div class="xa-grid">
+              {countryList.map(
+                (country) =>
+                  country && (
+                    <Check
+                      key={country.code}
+                      label={`${country.code} · ${country.name}`}
+                      checked={excluded.has(country.code)}
+                      onClick={() => toggleCountry(country.code)}
+                    />
+                  )
+              )}
+            </div>
+            <label class="xa-select-row">
+              Unknown locations
+              <select
+                value={prefs.country.unknownPolicy}
+                onChange={(e) =>
+                  void commit(
+                    {
+                      ...prefs,
+                      country: {
+                        ...prefs.country,
+                        unknownPolicy: (e.target as HTMLSelectElement).value as UserPreferences['country']['unknownPolicy'],
+                      },
+                    },
+                    'Unknown-location policy updated'
+                  )
+                }
+              >
+                <option value="neutral">Leave them alone</option>
+                <option value="slight_demote">Slight demote</option>
+                <option value="slight_boost">Slight boost</option>
+                <option value="hide">Hide</option>
+              </select>
+            </label>
+            <Check label="Require a confirmed location for country blocks" checked={prefs.country.requireConfirmedLocation} onClick={() => void commit({ ...prefs, country: { ...prefs.country, requireConfirmedLocation: !prefs.country.requireConfirmedLocation } })} />
+            <Check label="Look up X Account Based In" checked={prefs.country.lookupPlatformMetadata} onClick={() => void commit({ ...prefs, country: { ...prefs.country, lookupPlatformMetadata: !prefs.country.lookupPlatformMetadata } })} />
+            <p class="xa-note">With confirmation on, posts stay hidden when a location is unavailable or a region overlaps a blocked country.</p>
+          </div>
+        ) : null}
+
+        {section === 'filters' ? (
+          <div class="xa-section">
+            <div class="xa-row">
+              <div>
+                <div class="xa-row-title">Ragebait shield</div>
+                <div class="xa-row-desc">Demote or hide manipulation while keeping satire</div>
+              </div>
+              <Switch
+                checked={prefs.ragebait.enabled}
+                onClick={() =>
+                  void commit({ ...prefs, ragebait: { ...prefs.ragebait, enabled: !prefs.ragebait.enabled } })
+                }
+              />
+            </div>
+            <Slider
+              label="Ragebait sensitivity"
+              value={prefs.ragebait.globalSensitivity}
+              onChange={(v) => {
+                const cats = structuredClone(prefs.ragebait.categories);
+                for (const k of Object.keys(cats) as Array<keyof typeof cats>) cats[k]!.sensitivity = v;
+                void commit({
+                  ...prefs,
+                  ragebait: { ...prefs.ragebait, globalSensitivity: v, categories: cats },
+                });
+              }}
+            />
+            <div class="xa-subhead">Hide automatically</div>
+            <div class="xa-grid">
+              <Check label="Block X ads & promoted posts" checked={prefs.filters.hideAdsPromotions} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideAdsPromotions: !prefs.filters.hideAdsPromotions } })} />
+              <Check label="Giveaways" checked={prefs.filters.hideGiveaways} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideGiveaways: !prefs.filters.hideGiveaways } })} />
+              <Check label="Likely AI-generated text and images" checked={prefs.filters.hideAiGeneratedContent} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideAiGeneratedContent: !prefs.filters.hideAiGeneratedContent } })} />
+              <Check label="AI engagement spam" checked={prefs.filters.hideSuspectedAiSpam} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideSuspectedAiSpam: !prefs.filters.hideSuspectedAiSpam } })} />
+              <Check label="Repetitive memes" checked={prefs.filters.hideRepetitiveMemes} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideRepetitiveMemes: !prefs.filters.hideRepetitiveMemes } })} />
+              <Check label="Reposts" checked={prefs.filters.includeReposts} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, includeReposts: !prefs.filters.includeReposts } })} />
+              <Check label="Replies" checked={prefs.filters.includeReplies} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, includeReplies: !prefs.filters.includeReplies } })} />
+            </div>
+            <div class="xa-subhead">Blocked accounts</div>
+            <div class="xa-inline">
+              <input
+                class="xa-search"
+                placeholder="@handle"
+                value={handleInput}
+                onInput={(e) => setHandleInput((e.target as HTMLInputElement).value)}
+              />
+              <button type="button" class="xa-action xa-action-small" onClick={() => toggleHandle(handleInput)}>
+                Add
+              </button>
+            </div>
+            <div class="xa-chips">
+              {prefs.filters.blockedHandles.map((h) => (
+                <button key={h} type="button" class="xa-chip" onClick={() => toggleHandle(h)}>
+                  @{h} ×
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {section === 'ranking' ? (
+          <div class="xa-section">
+            <label class="xa-select-row">
+              Preset
+              <select value={prefs.activePresetId} onChange={(e) => void applyPreset((e.target as HTMLSelectElement).value)}>
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+            </label>
+            <Slider label="Topic relevance" value={prefs.rankingWeights.topicRelevance} onChange={(v) => void commit({ ...prefs, activePresetId: 'custom', rankingWeights: { ...prefs.rankingWeights, topicRelevance: v } })} />
+            <Slider label="Mutual priority" value={prefs.rankingWeights.mutualPriority} onChange={(v) => void commit({ ...prefs, activePresetId: 'custom', rankingWeights: { ...prefs.rankingWeights, mutualPriority: v } })} />
+            <Slider label="Freshness" value={prefs.rankingWeights.freshness} onChange={(v) => void commit({ ...prefs, activePresetId: 'custom', rankingWeights: { ...prefs.rankingWeights, freshness: v } })} />
+            <Slider label="Exploration" value={prefs.rankingWeights.explorationRate} onChange={(v) => void commit({ ...prefs, activePresetId: 'custom', rankingWeights: { ...prefs.rankingWeights, explorationRate: v } })} />
+            <Slider label="Original content" value={prefs.rankingWeights.originalContent} onChange={(v) => void commit({ ...prefs, activePresetId: 'custom', rankingWeights: { ...prefs.rankingWeights, originalContent: v } })} />
+            <div class="xa-subhead">Adaptive learning</div>
+            <div class="xa-row">
+              <div>
+                <div class="xa-row-title">Passive learning</div>
+                <div class="xa-row-desc">Learn from your own likes and replies</div>
+              </div>
+              <Switch checked={prefs.learning.enabled} onClick={() => void commit({ ...prefs, learning: { ...prefs.learning, enabled: !prefs.learning.enabled } })} />
+            </div>
+            <Slider label="Learning strength" value={prefs.learning.strength} onChange={(v) => void commit({ ...prefs, learning: { ...prefs.learning, strength: v } })} />
+          </div>
+        ) : null}
+
+        {section === 'advanced' ? (
+          <div class="xa-section">
+            <label class="xa-select-row">
+              Performance
+              <select
+                value={prefs.engine.performanceMode}
+                onChange={(e) =>
+                  void commit({
+                    ...prefs,
+                    engine: {
+                      ...prefs.engine,
+                      performanceMode: (e.target as HTMLSelectElement).value as UserPreferences['engine']['performanceMode'],
+                    },
+                  })
+                }
+              >
+                <option value="lightweight">Lightweight (offline, zero download)</option>
+                <option value="balanced">Balanced</option>
+                <option value="maximum">Maximum intelligence</option>
+              </select>
+            </label>
+            <label class="xa-select-row">
+              Embedding model
+              <select
+                value={prefs.engine.modelChoice}
+                onChange={(e) =>
+                  void commit({
+                    ...prefs,
+                    engine: { ...prefs.engine, modelChoice: (e.target as HTMLSelectElement).value as ModelChoice },
+                  })
+                }
+              >
+                {MODELS.map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+            </label>
+            <div class="xa-grid">
+              <Check label="Prefer WebGPU" checked={prefs.engine.preferWebGPU} onClick={() => void commit({ ...prefs, engine: { ...prefs.engine, preferWebGPU: !prefs.engine.preferWebGPU } })} />
+              <Check label="Search custom interests" checked={prefs.engine.enableActiveInterestSearch} onClick={() => void commit({ ...prefs, engine: { ...prefs.engine, enableActiveInterestSearch: !prefs.engine.enableActiveInterestSearch } })} />
+            </div>
+            <Slider label="Retention days" value={prefs.engine.maxPoolAgeDays} onChange={(v) => void commit({ ...prefs, engine: { ...prefs.engine, maxPoolAgeDays: v } })} />
+            <button type="button" class="xa-action" onClick={() => void sendBg('xalg:prune_now').then((r: any) => setStatus(`Pruned ${r?.removed ?? 0} old posts`))}>
+              Prune old posts now
+            </button>
+            <button type="button" class="xa-action" onClick={() => void sendBg<any>('xalg:ml_benchmark').then((r: any) => setStatus(r?.ok ? `Benchmark: ${r.result?.perPostMs ?? '?'} ms/post` : 'Benchmark failed'))}>
+              Run local model benchmark
+            </button>
+            {analytics ? (
+              <div class="xa-table-wrap">
+                <div class="xa-subhead">Before vs. after</div>
+                <table class="xa-table">
+                  <tr><th>Metric</th><th>Raw X</th><th>Yours</th></tr>
+                  <tr><td>Mutual share</td><td>{Math.round(analytics.beforeAfterComparison.rawPool.mutualShare * 100)}%</td><td>{Math.round(analytics.beforeAfterComparison.personalizedFeed.mutualShare * 100)}%</td></tr>
+                  <tr><td>Ragebait share</td><td>{Math.round(analytics.beforeAfterComparison.rawPool.ragebaitShare * 100)}%</td><td>{Math.round(analytics.beforeAfterComparison.personalizedFeed.ragebaitShare * 100)}%</td></tr>
+                  <tr><td>Original posts</td><td>{Math.round(analytics.beforeAfterComparison.rawPool.originalShare * 100)}%</td><td>{Math.round(analytics.beforeAfterComparison.personalizedFeed.originalShare * 100)}%</td></tr>
+                </table>
+              </div>
+            ) : null}
+            <button type="button" class="xa-link" onClick={() => window.open(chrome.runtime.getURL('dashboard.html'), '_blank')}>
+              Full analytics dashboard ↗
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      {status ? <div class="xa-status">{status}</div> : null}
+    </div>
+  );
+}
+
+render(<PopupApp />, document.getElementById('app')!);

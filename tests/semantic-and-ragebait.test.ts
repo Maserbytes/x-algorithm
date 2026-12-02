@@ -1,0 +1,150 @@
+import { describe, expect, it } from 'vitest';
+import { createDefaultPreferences } from '../src/presets/defaults';
+import { analyzePostLocally, buildCustomInterestVectors } from '../src/ml/semantic-engine';
+import { discoverEmergingClusters } from '../src/ml/clustering';
+import { encodeLocalSemanticVector } from '../src/ml/local-encoder';
+import type { PostCandidate } from '../src/types/domain';
+
+function makePost(id: string, text: string, overrides: Partial<PostCandidate> = {}): PostCandidate {
+  return {
+    id,
+    canonicalId: id,
+    authorId: `u_${id}`,
+    authorHandle: `user_${id}`,
+    authorName: `User ${id}`,
+    authorAvatar: '',
+    authorVerified: false,
+    authorBlueVerified: false,
+    isFollowing: true,
+    isFollowedBy: false,
+    isMutual: false,
+    createdAt: Date.now() - 1800_000,
+    collectedAt: Date.now(),
+    lastSeenAt: Date.now(),
+    sources: ['for_you'],
+    kind: 'post',
+    isThread: false,
+    inReplyToId: null,
+    inReplyToHandle: null,
+    repostedByHandle: null,
+    repostedByName: null,
+    text,
+    isLongForm: text.length > 280,
+    language: 'en',
+    formats: ['text'],
+    media: [],
+    poll: null,
+    card: null,
+    quotedPost: null,
+    urls: [],
+    hashtags: [],
+    mentions: [],
+    metrics: { views: 5000, likes: 120, reposts: 12, replies: 5, bookmarks: 18, quotes: 2 },
+    viewerState: { liked: false, reposted: false, bookmarked: false },
+    textHash: `h_${id}`,
+    ...overrides,
+  };
+}
+
+describe('Semantic Topic Intelligence & Ragebait Classification', () => {
+  it('matches natural-language custom interests even when exact phrase is absent', () => {
+    const prefs = createDefaultPreferences();
+    prefs.customInterests = [
+      {
+        id: 'ci_osai',
+        name: 'Open-Source AI Models',
+        description: 'open-source AI models and local neural weights',
+        preference: 95,
+        strictExclude: false,
+        createdAt: Date.now(),
+      },
+    ];
+    const customVecs = buildCustomInterestVectors(prefs.customInterests);
+
+    // Exact phrase "open-source AI models" does NOT appear here!
+    const post = makePost(
+      '1',
+      'Just quantized DeepSeek-R1 and Qwen-32B to GGUF Q4_K_M using llama.cpp and got 52 tok/s on local VRAM.'
+    );
+    const analysis = analyzePostLocally({
+      post,
+      prefs,
+      customInterestVecs: customVecs,
+      clusters: [],
+      recentHashCounts: new Map(),
+      authorRecentRagebaitCount: 0,
+    });
+
+    const matchedCustom = analysis.topics.find((t) => t.topicId === 'ci_osai');
+    expect(matchedCustom).toBeDefined();
+    expect(matchedCustom!.confidence).toBeGreaterThan(0.28);
+  });
+
+  it('discovers emerging topic clusters dynamically with c-TF-IDF labels', () => {
+    const posts = [
+      makePost('c1', 'Artemis lunar lander telemetry check passed orbit burn #artemis'),
+      makePost('c2', 'Artemis lunar lander solar array deployed smoothly after orbit burn'),
+      makePost('c3', 'Live stream from Artemis lunar lander orbit trajectory confirmed'),
+      makePost('c4', 'Fresh sourdough recipe with 78% hydration and rye starter'),
+    ];
+    const vecs = new Map(posts.map((p) => [p.id, encodeLocalSemanticVector(p.text)]));
+    const clusters = discoverEmergingClusters({ posts, vectorsByPostId: vecs, minClusterSize: 3 });
+
+    expect(clusters.length).toBeGreaterThanOrEqual(1);
+    expect(clusters[0]!.postCount).toBe(3);
+    expect(clusters[0]!.keywords.some((k) => ['artemis', 'lunar', 'lander', 'orbit'].includes(k))).toBe(true);
+  });
+
+  it('detects ragebait & engagement farming while sparing satire and constructive criticism', () => {
+    const prefs = createDefaultPreferences();
+    prefs.ragebait.globalSensitivity = 75;
+    for (const k of Object.keys(prefs.ragebait.categories) as Array<keyof typeof prefs.ragebait.categories>) {
+      prefs.ragebait.categories[k].sensitivity = 75;
+    }
+
+    const baitPost = makePost(
+      'rb1',
+      'Unpopular opinion: nobody is ready for this conversation!! Drop your favorite below WRONG ANSWERS ONLY! Retweet if you agree, like if you disagree!!',
+      { metrics: { views: 20000, likes: 40, reposts: 3, replies: 190, bookmarks: 1, quotes: 35 } }
+    );
+    const rbAnalysis = analyzePostLocally({
+      post: baitPost,
+      prefs,
+      customInterestVecs: [],
+      clusters: [],
+      recentHashCounts: new Map(),
+      authorRecentRagebaitCount: 1,
+    });
+    expect(rbAnalysis.ragebait.triggeredCategories.length).toBeGreaterThan(0);
+    expect(rbAnalysis.ragebait.overallScore).toBeGreaterThan(0.42);
+
+    const critiquePost = makePost(
+      'crit1',
+      'I respectfully disagree with the new benchmark methodology. However, the latency trade-off in practice is worth noting based on the published dataset and source citations.'
+    );
+    const critAnalysis = analyzePostLocally({
+      post: critiquePost,
+      prefs,
+      customInterestVecs: [],
+      clusters: [],
+      recentHashCounts: new Map(),
+      authorRecentRagebaitCount: 0,
+    });
+    expect(critAnalysis.ragebait.benignContextScore).toBeGreaterThan(0.15);
+    expect(critAnalysis.ragebait.triggeredCategories.length).toBe(0);
+
+    const satirePost = makePost(
+      'sat1',
+      'POV: my cat watching me deploy to production on Friday afternoon lmao 😂 satire jk'
+    );
+    const satAnalysis = analyzePostLocally({
+      post: satirePost,
+      prefs,
+      customInterestVecs: [],
+      clusters: [],
+      recentHashCounts: new Map(),
+      authorRecentRagebaitCount: 0,
+    });
+    expect(satAnalysis.ragebait.triggeredCategories.length).toBe(0);
+  });
+});
