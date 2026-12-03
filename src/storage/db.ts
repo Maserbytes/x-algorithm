@@ -23,7 +23,23 @@ import type {
 import { BUILTIN_PRESETS, createDefaultPreferences } from '../presets/defaults';
 
 const DB_NAME = 'XAlgorithmDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
+
+interface AiScoreRecord {
+  key: string;
+  score: number;
+  createdAt: number;
+}
+
+export interface ContentFeedback {
+  key: string;
+  detector: 'ragebait' | 'ai';
+  postId: string;
+  fingerprint: string;
+  action: 'allow' | 'confirm' | 'less';
+  vector?: number[];
+  createdAt: number;
+}
 
 export interface EmbeddingRecord {
   key: string; // `${postId}:${modelId}`
@@ -141,14 +157,107 @@ export function openDatabase(): Promise<IDBDatabase> {
         const store = db.createObjectStore('telemetry', { keyPath: 'id' });
         store.createIndex('createdAt', 'createdAt', { unique: false });
       }
+      if (!db.objectStoreNames.contains('ai_scores')) {
+        const store = db.createObjectStore('ai_scores', { keyPath: 'key' });
+        store.createIndex('createdAt', 'createdAt');
+      }
+      if (!db.objectStoreNames.contains('content_feedback')) {
+        const store = db.createObjectStore('content_feedback', { keyPath: 'key' });
+        store.createIndex('createdAt', 'createdAt');
+      }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
     req.onerror = () => {
       dbPromise = null;
       reject(req.error);
     };
   });
   return dbPromise;
+}
+
+export async function readAiScores(keys: string[]): Promise<Map<string, number>> {
+  const db = await openDatabase();
+  const store = db.transaction('ai_scores').objectStore('ai_scores');
+  const entries = await Promise.all(keys.map((key) => reqPromise<AiScoreRecord | undefined>(store.get(key))));
+  return new Map(entries.flatMap((entry) => entry ? [[entry.key, entry.score]] : []));
+}
+
+export async function writeAiScores(scores: Map<string, number>): Promise<void> {
+  if (!scores.size) return;
+  const db = await openDatabase();
+  const tx = db.transaction('ai_scores', 'readwrite');
+  const completed = txDone(tx);
+  const store = tx.objectStore('ai_scores');
+  for (const [key, score] of scores) store.put({ key, score, createdAt: Date.now() } satisfies AiScoreRecord);
+  boundContentStore(store, 2000);
+  await completed;
+}
+
+function boundContentStore(store: IDBObjectStore, limit: number): void {
+  const count = store.count();
+  count.onsuccess = () => {
+    const excess = count.result - limit;
+    if (excess <= 0) return;
+    const oldest = store.index('createdAt').getAllKeys(undefined, excess);
+    oldest.onsuccess = () => {
+      for (const key of oldest.result) store.delete(key);
+    };
+  };
+}
+
+export async function setContentFeedback(key: string, feedback?: ContentFeedback): Promise<void> {
+  const db = await openDatabase();
+  const tx = db.transaction('content_feedback', 'readwrite');
+  const done = txDone(tx);
+  const store = tx.objectStore('content_feedback');
+  if (feedback) {
+    store.put(feedback);
+    boundContentStore(store, 1000);
+  } else {
+    store.delete(key);
+  }
+  await done;
+}
+
+export async function getContentFeedback(keys: string[]): Promise<Map<string, ContentFeedback>> {
+  const db = await openDatabase();
+  const store = db.transaction('content_feedback').objectStore('content_feedback');
+  const rows = await Promise.all(keys.map((key) => reqPromise<ContentFeedback | undefined>(store.get(key))));
+  return new Map(rows.flatMap((row) => row ? [[row.key, row]] : []));
+}
+
+export async function getRecentContentFeedback(limit: number): Promise<ContentFeedback[]> {
+  const db = await openDatabase();
+  const store = db.transaction('content_feedback').objectStore('content_feedback');
+  return new Promise((resolve, reject) => {
+    const rows: ContentFeedback[] = [];
+    const request = store.index('createdAt').openCursor(undefined, 'prev');
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor || rows.length >= limit) {
+        resolve(rows);
+        return;
+      }
+      rows.push(cursor.value as ContentFeedback);
+      cursor.continue();
+    };
+  });
+}
+
+export async function clearContentFeedback(): Promise<void> {
+  const db = await openDatabase();
+  const tx = db.transaction('content_feedback', 'readwrite');
+  const done = txDone(tx);
+  tx.objectStore('content_feedback').clear();
+  await done;
 }
 
 let idbTxCount = 0;
@@ -737,6 +846,11 @@ export async function getFilteredLog(): Promise<FilteredPostRecord[]> {
   const db = await openDatabase();
   const tx = db.transaction('filtered_log', 'readonly');
   return reqPromise<FilteredPostRecord[]>(tx.objectStore('filtered_log').getAll());
+}
+
+export async function getFilteredPost(id: string): Promise<FilteredPostRecord | undefined> {
+  const db = await openDatabase();
+  return reqPromise(db.transaction('filtered_log').objectStore('filtered_log').get(id));
 }
 
 export async function clearFilteredLogByCategory(category?: FilteredPostRecord['category']): Promise<number> {

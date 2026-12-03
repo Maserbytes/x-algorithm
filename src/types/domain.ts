@@ -229,6 +229,7 @@ export interface RagebaitAssessment {
   benignReason: string | null;
   categories: Record<RagebaitCategory, RagebaitCategoryAssessment>;
   triggeredCategories: RagebaitCategory[];
+  recommendedCategory?: RagebaitCategory;
   recommendedAction: RagebaitAction;
   explanation: string;
 }
@@ -329,9 +330,11 @@ export interface ContentFilterRules {
   hideSpoilers: boolean;
   hideGiveaways: boolean;
   hideAdsPromotions: boolean;
+  organicPromotions?: Partial<Record<'sponsorship' | 'affiliate' | 'spam', boolean>>;
   hideRepetitiveMemes: boolean;
   hideSuspectedAiSpam: boolean;
   hideAiGeneratedContent: boolean;
+  aiGeneratedEvidence?: 'disclosed_only' | 'disclosed_and_likely';
   blockedCustomCategoryIds: string[];
 }
 
@@ -454,6 +457,8 @@ export interface FilteredPostRecord {
   textSnippet?: string;
   reasons: string[];
   category: 'topic' | 'country' | 'ragebait' | 'format' | 'account' | 'language' | 'spam_safety';
+  detector?: 'ragebait' | 'ai';
+  contentFingerprint?: string;
   sources: FeedSource[];
   timestamp: number;
   matchedHandle?: string;

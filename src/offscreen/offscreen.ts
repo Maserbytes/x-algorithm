@@ -1,40 +1,93 @@
 import type { WorkerRequest } from '../ml/ml.worker';
 
-const worker = new Worker(new URL('../ml/ml.worker.ts', import.meta.url), { type: 'module' });
-const pending = new Map<string, (res: any) => void>();
-
-worker.onmessage = (event) => {
-  const { id, ok, result, error } = event.data || {};
-  const resolve = pending.get(id);
-  if (resolve) {
-    pending.delete(id);
-    resolve({ ok, result, error });
-  }
+type Payload = Omit<WorkerRequest, 'id'> & { owner?: string; priority?: number };
+type Job = {
+  id: string;
+  payload: Payload;
+  deadline: number;
+  respond(response: unknown): void;
 };
 
-function callWorker(req: Omit<WorkerRequest, 'id'>): Promise<any> {
-  return new Promise((resolve) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const timer = setTimeout(() => {
-      if (pending.has(id)) {
-        pending.delete(id);
-        resolve({ ok: false, error: 'ML worker timeout' });
+const queue: Job[] = [];
+const timeoutBackoff = new Map<string, number>();
+let worker: Worker | undefined;
+let active: Job | undefined;
+let timer: ReturnType<typeof setTimeout> | undefined;
+
+function finish(response: unknown, restart = false): void {
+  clearTimeout(timer);
+  if (restart) {
+    worker?.terminate();
+    worker = undefined;
+  }
+  const job = active;
+  active = undefined;
+  job?.respond(response);
+  dispatch();
+}
+
+function dispatch(): void {
+  if (active) return;
+  clearTimeout(timer);
+  queue.sort((a, b) => (b.payload.priority ?? 0) - (a.payload.priority ?? 0) || a.deadline - b.deadline);
+  while (queue.length) {
+    const job = queue.shift()!;
+    if (job.deadline <= Date.now()) {
+      job.respond({ ok: false, status: 'deferred' });
+      continue;
+    }
+    const detector = job.payload.detector;
+    if (detector && (timeoutBackoff.get(detector) ?? 0) > Date.now()) {
+      job.respond({ ok: false, status: 'failed', error: 'AI detector is recovering from a timeout' });
+      continue;
+    }
+    active = job;
+    try {
+      if (!worker) {
+        worker = new Worker(new URL('../ml/ml.worker.ts', import.meta.url), { type: 'module' });
+        worker.onmessage = (event) => {
+          if (active?.id === event.data?.id) finish(event.data);
+        };
+        worker.onerror = () => finish({ ok: false, status: 'failed', error: 'Local model worker failed' }, true);
       }
-    }, req.type === 'detect_ai' ? 245_000 : 45_000);
-    pending.set(id, (res) => {
-      clearTimeout(timer);
-      resolve(res);
-    });
-    worker.postMessage({
-      ...req,
-      id,
-      wasmBaseUrl: chrome.runtime.getURL('ort/'),
-    });
-  });
+      timer = setTimeout(() => {
+        if (detector) timeoutBackoff.set(detector, Date.now() + 60_000);
+        finish({ ok: false, status: 'failed', error: 'Local model timed out' }, true);
+      }, detector ? 120_000 : 45_000);
+      const { owner, priority, ...request } = job.payload;
+      worker.postMessage({ ...request, id: job.id, wasmBaseUrl: chrome.runtime.getURL('ort/') });
+    } catch {
+      finish({ ok: false, status: 'failed', error: 'Local model worker could not start' }, true);
+    }
+    return;
+  }
+  if (worker) {
+    timer = setTimeout(() => {
+      worker?.terminate();
+      worker = undefined;
+    }, 90_000);
+  }
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.target !== 'offscreen-ml') return false;
-  void callWorker(message.payload).then(sendResponse);
+  const payload = message.payload as Payload;
+  if (payload.type === 'cancel') {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i]!.payload.owner !== payload.owner) continue;
+      queue.splice(i, 1)[0]?.respond({ ok: false, status: 'deferred' });
+    }
+    if (active && active.payload.owner === payload.owner) {
+      worker?.postMessage({ type: 'cancel', id: active.id } satisfies WorkerRequest);
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (queue.length >= 8) {
+    sendResponse({ ok: false, status: 'deferred' });
+    return false;
+  }
+  queue.push({ payload, respond: sendResponse, id: crypto.randomUUID(), deadline: Date.now() + 20_000 });
+  dispatch();
   return true;
 });

@@ -460,6 +460,9 @@ export function transformTimelinePayload(params: {
       effectiveConfig.country,
     );
     if (!meta) {
+      if (effectiveConfig.filterEnabled && effectiveConfig.hideAdsPromotions && promoted) {
+        return { verdict: 'block_ad', meta: null };
+      }
       // In Strict mode, identifiable tweet content whose author identity cannot be recovered must NOT bypass filtering
       if (
         effectiveConfig.filterEnabled &&
@@ -523,6 +526,45 @@ export function transformTimelinePayload(params: {
     return { verdict: res.verdict, meta };
   };
 
+  const removePaid = effectiveConfig.filterEnabled && effectiveConfig.hideAdsPromotions;
+  const filterModuleItems = (items: any[], parentPromoted: boolean) => {
+    const kept: any[] = [];
+    let modified = false;
+    for (const item of items) {
+      const promoted = parentPromoted || Boolean(item?.item?.promotedMetadata || item?.promotedMetadata);
+      const itemContent = resolveModItemContent(item);
+      if (!itemContent) {
+        if (removePaid && promoted) modified = true;
+        else kept.push(item);
+        continue;
+      }
+      const { verdict, meta } = evaluateItemContent(itemContent, promoted);
+      if (verdict === 'allow') {
+        if (itemContent.tweet_results?.result) {
+          emittedTweetCount++;
+          allowedCount++;
+        }
+        kept.push(item);
+        continue;
+      }
+      modified = true;
+      if (verdict === 'withhold_strict' && meta) {
+        withheld.push({
+          id: meta.id,
+          source,
+          opName,
+          entry: {
+            entryId: item.entryId || 'tweet-' + meta.id,
+            content: { entryType: 'TimelineTimelineItem', itemContent },
+          },
+          meta,
+          bufferedAt: now,
+        });
+      }
+    }
+    return { kept, modified: modified || (removePaid && parentPromoted) };
+  };
+
   for (const container of containers) {
     const newInstructions: any[] = [];
     let containerModified = false;
@@ -561,58 +603,13 @@ export function transformTimelinePayload(params: {
             continue;
           }
 
-          // Module entry (e.g. VerticalConversation / Home module)
+          // Home modules and conversation modules share the same item shape.
           if (Array.isArray(content.items)) {
-            let modTweetCount = 0;
-            let modModified = false;
-            const keptItems: any[] = [];
-            for (const modItem of content.items) {
-              const itemContent = resolveModItemContent(modItem);
-              if (!itemContent) {
-                keptItems.push(modItem);
-                continue;
-              }
-              const hasTweet = Boolean(itemContent.tweet_results?.result);
-              if (hasTweet) modTweetCount++;
-              const { verdict, meta } = evaluateItemContent(
-                itemContent,
-                Boolean(content.promotedMetadata || modItem?.item?.promotedMetadata || modItem?.promotedMetadata),
-              );
-              if (verdict === 'allow') {
-                if (hasTweet) {
-                  emittedTweetCount++;
-                  allowedCount++;
-                }
-                keptItems.push(modItem);
-              } else {
-                modModified = true;
-                if (verdict === 'withhold_strict' && meta) {
-                  // Wrap single item as standalone entry if promoted later from buffer
-                  withheld.push({
-                    id: meta.id,
-                    source,
-                    opName,
-                    entry: {
-                      entryId: modItem.entryId || `tweet-${meta.id}`,
-                      content: { entryType: 'TimelineTimelineItem', itemContent },
-                    },
-                    meta,
-                    bufferedAt: now,
-                  });
-                }
-              }
-            }
-            if (modModified) {
+            const result = filterModuleItems(content.items, Boolean(entry.promotedMetadata || content.promotedMetadata));
+            if (!result.modified) nextEntries.push(entry);
+            else {
               entriesModified = true;
-              if (keptItems.length === 0 && modTweetCount > 0) {
-                continue; // Drop empty tweet module completely
-              }
-              nextEntries.push({
-                ...entry,
-                content: { ...content, items: keptItems },
-              });
-            } else {
-              nextEntries.push(entry);
+              if (result.kept.length) nextEntries.push({ ...entry, content: { ...content, items: result.kept } });
             }
             continue;
           }
@@ -621,7 +618,7 @@ export function transformTimelinePayload(params: {
           const itemContent = content.itemContent;
           if (itemContent) {
             const hasTweet = Boolean(itemContent.tweet_results?.result);
-            const { verdict, meta } = evaluateItemContent(itemContent, Boolean(content.promotedMetadata));
+            const { verdict, meta } = evaluateItemContent(itemContent, Boolean(entry.promotedMetadata || content.promotedMetadata));
             if (verdict === 'allow') {
               if (hasTweet) {
                 emittedTweetCount++;
@@ -644,7 +641,8 @@ export function transformTimelinePayload(params: {
             continue;
           }
 
-          nextEntries.push(entry);
+          if (removePaid && (entry.promotedMetadata || content.promotedMetadata)) entriesModified = true;
+          else nextEntries.push(entry);
         }
 
         // Strict mode safety: if 0 tweets remain in this batch:
@@ -689,95 +687,54 @@ export function transformTimelinePayload(params: {
         continue;
       }
 
-      if (instr.type === 'TimelinePinEntry' && instr.entry) {
-        const itemContent = instr.entry.content?.itemContent;
-        if (itemContent) {
-          const hasTweet = Boolean(itemContent.tweet_results?.result);
-          const { verdict, meta } = evaluateItemContent(itemContent, Boolean(instr.entry.content?.promotedMetadata));
-          if (verdict === 'allow') {
-            if (hasTweet) { emittedTweetCount++; allowedCount++; }
+      if ((instr.type === 'TimelinePinEntry' || instr.type === 'TimelineReplaceEntry') && instr.entry) {
+        if (instr.type === 'TimelineReplaceEntry') {
+          const cursor = isCursorEntry(instr.entry);
+          if (cursor) {
+            if (cursor.type === 'Bottom') bottomCursor = cursor.value || bottomCursor;
+            if (cursor.type === 'Top') topCursor = cursor.value || topCursor;
             newInstructions.push(instr);
-          } else {
+            continue;
+          }
+        }
+        const content = instr.entry.content;
+        const promoted = Boolean(instr.entry.promotedMetadata || content?.promotedMetadata);
+        if (Array.isArray(content?.items)) {
+          const result = filterModuleItems(content.items, promoted);
+          if (!result.modified) newInstructions.push(instr);
+          else {
             containerModified = true;
-            if (verdict === 'withhold_strict' && meta) {
-              withheld.push({ id: meta.id, source, opName, entry: instr.entry, meta, bufferedAt: now });
+            if (result.kept.length) {
+              newInstructions.push({ ...instr, entry: { ...instr.entry, content: { ...content, items: result.kept } } });
             }
           }
-        } else {
-          newInstructions.push(instr);
-        }
-        continue;
-      }
-
-      if (instr.type === 'TimelineReplaceEntry' && instr.entry) {
-        const cursor = isCursorEntry(instr.entry);
-        if (cursor) {
-          if (cursor.type === 'Bottom') bottomCursor = cursor.value || bottomCursor;
-          if (cursor.type === 'Top') topCursor = cursor.value || topCursor;
-          newInstructions.push(instr);
           continue;
         }
-        const itemContent = instr.entry.content?.itemContent;
-        if (itemContent) {
-          const hasTweet = Boolean(itemContent.tweet_results?.result);
-          const { verdict, meta } = evaluateItemContent(itemContent, Boolean(instr.entry.content?.promotedMetadata));
-          if (verdict === 'allow') {
-            if (hasTweet) { emittedTweetCount++; allowedCount++; }
-            newInstructions.push(instr);
-          } else {
-            containerModified = true;
-            if (verdict === 'withhold_strict' && meta) {
-              withheld.push({ id: meta.id, source, opName, entry: instr.entry, meta, bufferedAt: now });
-            }
-          }
-        } else {
+        const itemContent = content?.itemContent;
+        if (!itemContent) {
+          if (removePaid && promoted) containerModified = true;
+          else newInstructions.push(instr);
+          continue;
+        }
+        const { verdict, meta } = evaluateItemContent(itemContent, promoted);
+        if (verdict === 'allow') {
+          if (itemContent.tweet_results?.result) { emittedTweetCount++; allowedCount++; }
           newInstructions.push(instr);
+        } else {
+          containerModified = true;
+          if (verdict === 'withhold_strict' && meta) {
+            withheld.push({ id: meta.id, source, opName, entry: instr.entry, meta, bufferedAt: now });
+          }
         }
         continue;
       }
 
       if (instr.type === 'TimelineAddToModule' && Array.isArray(instr.moduleItems)) {
-        let modTweetCount = 0;
-        let modModified = false;
-        const keptItems: any[] = [];
-        for (const modItem of instr.moduleItems) {
-          const itemContent = resolveModItemContent(modItem);
-          if (!itemContent) {
-            keptItems.push(modItem);
-            continue;
-          }
-          const hasTweet = Boolean(itemContent.tweet_results?.result);
-          if (hasTweet) modTweetCount++;
-          const { verdict, meta } = evaluateItemContent(
-            itemContent,
-            Boolean(modItem?.item?.promotedMetadata || modItem?.promotedMetadata),
-          );
-          if (verdict === 'allow') {
-            if (hasTweet) { emittedTweetCount++; allowedCount++; }
-            keptItems.push(modItem);
-          } else {
-            modModified = true;
-            if (verdict === 'withhold_strict' && meta) {
-              withheld.push({
-                id: meta.id,
-                source,
-                opName,
-                entry: {
-                  entryId: modItem.entryId || `tweet-${meta.id}`,
-                  content: { entryType: 'TimelineTimelineItem', itemContent },
-                },
-                meta,
-                bufferedAt: now,
-              });
-            }
-          }
-        }
-        if (modModified) {
+        const result = filterModuleItems(instr.moduleItems, Boolean(instr.promotedMetadata));
+        if (!result.modified) newInstructions.push(instr);
+        else {
           containerModified = true;
-          if (keptItems.length === 0 && modTweetCount > 0) continue;
-          newInstructions.push({ ...instr, moduleItems: keptItems });
-        } else {
-          newInstructions.push(instr);
+          if (result.kept.length) newInstructions.push({ ...instr, moduleItems: result.kept });
         }
         continue;
       }

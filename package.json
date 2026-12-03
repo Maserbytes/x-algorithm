@@ -9,7 +9,9 @@
     "package": "node scripts/package.mjs",
     "test": "vitest run",
     "test:browser": "node tests/browser/e2e-suite.ts",
-    "test:stress": "node tests/browser/stress-suite.ts"
+    "test:stress": "node tests/browser/stress-suite.ts",
+    "test:models": "node tests/browser/model-suite.ts",
+    "bench:content": "node scripts/bench-content.mjs"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.2",

@@ -154,7 +154,7 @@ export function analyzePostLocally(params: {
   const specialFlags = detectSpecialFlags(post, recentHashCounts);
   const ragebait = assessRagebait({
     post,
-    postLocalVector: localVec,
+    postLocalVector: fullText === post.text ? localVec : encodeLocalSemanticVector(post.text),
     recentHashCount: recentCount,
     authorRecentRagebaitCount,
     settings: prefs.ragebait,

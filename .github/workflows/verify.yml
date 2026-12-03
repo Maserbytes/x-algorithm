@@ -31,3 +31,17 @@ jobs:
           result=$?
           cat ad-reproduction.log
           test "$result" -ne 0 && grep -F 'Ad-only settings left the disclosed organic sponsor visible' ad-reproduction.log
+
+  local-models:
+    if: ${{ !contains(github.event.head_commit.message, 'Reproduce') }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npx playwright install chromium
+      - run: npm run build
+      - run: npm run test:models

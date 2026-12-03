@@ -8,7 +8,7 @@
  * single On/Off toggle + honest status controls.
  */
 import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
-import { evaluateDeterministicContentRules } from '../filters/filter-engine';
+import { evaluateDeterministicContentRules, needsSemanticContentCheck } from '../filters/filter-engine';
 import { countryRuleSignature, hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
 import {
   L0BlockedAccounts,
@@ -20,6 +20,7 @@ import {
   type PreRenderFilterConfig,
 } from '../geo/country-cache';
 import { liveFilterSettings } from '../geo/feed-country-plan';
+import { neuralAiEnabled } from '../ml/ai-content';
 import { L1_GEO_STORAGE_KEY, PREFS_KEY } from '../storage/db';
 import type { FeedSource, PostCandidate, PostFormat, PostMedia, UserPreferences } from '../types/domain';
 import { isNativeAd } from './native-ads';
@@ -226,7 +227,13 @@ interface Decision {
   reasons: string[];
   collapseReason?: string | null;
   category?: string | null;
+  detector?: 'ragebait' | 'ai';
 }
+
+type AiCard = { state: CardState; applies: (article: HTMLElement, state: CardState) => boolean };
+const aiPending = { text: new Map<HTMLElement, AiCard>(), image: new Map<HTMLElement, AiCard>() };
+const aiInFlight = new Set<keyof typeof aiPending>();
+let aiScope = 0;
 
 let cardStates = new WeakMap<HTMLElement, CardState>();
 const contentPending = new Map<HTMLElement, CardState>();
@@ -306,7 +313,7 @@ function activeSource(): FeedSource {
 function hasAiLabel(article: HTMLElement): boolean {
   return Array.from(article.querySelectorAll<HTMLElement>('[aria-label], span')).some(
     (element) =>
-      !element.closest('[data-testid="tweetText"]') &&
+      !element.closest('[data-testid="tweetText"], [data-testid="User-Name"], [data-testid="card.wrapper"], [data-testid="quote"], [role="link"]') &&
       /^made with ai$/i.test(
         (element.getAttribute('aria-label') || (element.childElementCount === 0 ? element.textContent : '') || '').trim(),
       ),
@@ -347,7 +354,9 @@ function parseArticle(
   const timeEl = article.querySelector<HTMLTimeElement>('time[datetime]');
   const createdAt = timeEl ? Date.parse(timeEl.getAttribute('datetime') || '') || Date.now() : Date.now();
 
-  const media: PostMedia[] = Array.from(article.querySelectorAll<HTMLImageElement>('img[src*="pbs.twimg.com/media/"]')).map(
+  const media: PostMedia[] = Array.from(article.querySelectorAll<HTMLImageElement>('img[src*="pbs.twimg.com/media/"]')).filter(
+    (image) => !image.closest('[data-testid="quote"], [role="link"], [data-testid="videoPlayer"], [data-testid="card.wrapper"]'),
+  ).map(
     (image) => ({ id: image.src, type: 'photo' as const, url: image.currentSrc || image.src }),
   );
   const formats: PostFormat[] = [];
@@ -411,7 +420,7 @@ function parseArticle(
           authorName: quote.handle,
           isVerified: false,
           createdAt: 0,
-          text: '',
+          text: article.querySelector('[data-testid="quote"] [data-testid="tweetText"], [role="link"] [data-testid="tweetText"]')?.textContent?.trim() ?? '',
           media: [],
         }
       : null,
@@ -689,10 +698,6 @@ function needsBackgroundContentCheck(p: UserPreferences | null): boolean {
   return Boolean(
     f.blockedLanguages.length > 0 ||
       f.allowedLanguages.length > 0 ||
-      p.strictExcludedTopics.length > 0 ||
-      f.blockedCustomCategoryIds.length > 0 ||
-      Object.values(p.topicPreferences).some((v) => v === 0) ||
-      p.customInterests.some((c) => c.strictExclude && c.preference === 0) ||
       !f.includeReposts ||
       !f.includeQuotes ||
       !f.includeReplies ||
@@ -704,12 +709,10 @@ function needsBackgroundContentCheck(p: UserPreferences | null): boolean {
       !f.includeLongForm ||
       f.verifiedFilter !== 'all' ||
       f.relationshipFilter !== 'all' ||
-      f.hideSpoilers ||
-      f.hideGiveaways ||
-      f.hideRepetitiveMemes ||
-      f.hideSuspectedAiSpam ||
+      f.hideAdsPromotions ||
+      Object.values(f.organicPromotions ?? {}).some(Boolean) ||
       f.hideAiGeneratedContent ||
-      (p.ragebait.enabled && (p.ragebait.globalSensitivity > 0 || Object.values(p.ragebait.categories).some((c) => c.action === 'hide' || c.action === 'collapse'))),
+      needsSemanticContentCheck(p),
   );
 }
 
@@ -782,22 +785,64 @@ function checkAiContent(
   candidates: PostCandidate[],
   applies: (article: HTMLElement, state: CardState) => boolean,
 ): void {
-  if (!prefs?.filters.hideAiGeneratedContent || !candidates.length) return;
+  if (!prefs || !neuralAiEnabled(prefs.filters) || !candidates.length) return;
+  const eligible = new Set(candidates.map((post) => post.id));
   for (const detector of ['text', 'image'] as const) {
-    void sendBg<{ matches?: Array<{ id: string; reason: string }> }>('xalg:evaluate_ai_content', {
-      posts: candidates,
-      detector,
-    }).then((result) => {
-      const matches = new Map(result.matches?.map((match) => [match.id, match.reason]));
-      for (const [article, state] of batch) {
-        const reason = matches.get(state.post.id);
-        if (reason && applies(article, state)) {
-          applyDecision(article, { id: state.post.id, keep: false, reasons: [reason], category: 'spam_safety' });
-        }
-      }
-      updateStatusControls();
-    });
+    const pending = aiPending[detector];
+    for (const [article, state] of batch) {
+      if (!eligible.has(state.post.id) || !applies(article, state)) continue;
+      if (detector === 'image' && !state.post.formats.includes('image') && !state.post.media.some((item) => item.type === 'photo')) continue;
+      pending.delete(article);
+      pending.set(article, { state, applies });
+    }
+    while (pending.size > 24) pending.delete(pending.keys().next().value!);
+    drainAiContent(detector);
   }
+}
+
+function drainAiContent(detector: keyof typeof aiPending): void {
+  const pending = aiPending[detector];
+  if (!prefs || !neuralAiEnabled(prefs.filters) || !enabled || !onFeed || aiInFlight.has(detector) || !pending.size) return;
+  const ranked = [...pending].flatMap(([article, work]) => {
+    if (!work.applies(article, work.state)) {
+      pending.delete(article);
+      return [];
+    }
+    const bounds = article.getBoundingClientRect();
+    const distance = Math.max(0, bounds.top - window.innerHeight, -bounds.bottom);
+    return [{ article, work, distance }];
+  }).sort((a, b) => a.distance - b.distance);
+  const batch = ranked.slice(0, 8);
+  if (!batch.length) return;
+  const scope = aiScope;
+  for (const { article } of batch) pending.delete(article);
+  aiInFlight.add(detector);
+  void sendBg<{ matches?: Array<{ id: string; reason: string }> }>('xalg:evaluate_ai_content', {
+    detector, scope: `${PAGE_SESSION_ID}:${scope}`,
+    posts: [...new Map(batch.map(({ work }) => [work.state.post.id, work.state.post])).values()],
+  }).then((result) => {
+    const matches = new Map(result.matches?.map((match) => [match.id, match.reason]));
+    for (const { article, work } of batch) {
+      const id = work.state.post.id;
+      const reason = matches.get(id);
+      if (reason && scope === aiScope && work.applies(article, work.state) &&
+          !article.hasAttribute(LOCATION_HIDDEN) &&
+          !(prefs?.filters.hideAdsPromotions && article.hasAttribute('data-xa-native-ad'))) {
+        applyDecision(article, { id, keep: false, reasons: [reason], category: 'spam_safety', detector: 'ai' });
+      }
+    }
+    updateStatusControls();
+  }).finally(() => {
+    aiInFlight.delete(detector);
+    if (pending.size) window.setTimeout(() => drainAiContent(detector), isAdaptiveOverloaded() ? 300 : 0);
+  });
+}
+
+function cancelAiContent(): void {
+  aiPending.text.clear();
+  aiPending.image.clear();
+  const scope = `${PAGE_SESSION_ID}:${aiScope++}`;
+  if (aiInFlight.size) void sendBg('xalg:cancel_ai_content', { scope });
 }
 
 function enqueueUnknownAuthors(
@@ -1026,6 +1071,7 @@ function unhideAll(): void {
 }
 
 function refreshCards(): void {
+  cancelAiContent();
   prefsRevision++;
   cardStates = new WeakMap();
   contentPending.clear();
@@ -1168,6 +1214,7 @@ function applyPreferences(next: UserPreferences): void {
   syncTheme();
   if (refilter) {
     if (!enabled) {
+      cancelAiContent();
       contentPending.clear();
       unhideAll();
     } else {
@@ -1703,6 +1750,7 @@ function bootstrap(): void {
   window.addEventListener('popstate', scheduleScan);
   window.addEventListener('pageshow', scheduleScan);
   window.addEventListener('beforeunload', () => {
+    cancelAiContent();
     void sendBg('xalg:cancel_tab_lookups', {
       generation: lookupGeneration,
       reset: true,
@@ -1726,6 +1774,18 @@ function bootstrap(): void {
 
   let collecting: ReturnType<typeof collectExtraSources> | null = null;
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+    if (message?.type === 'xalg:content_feedback_updated') {
+      cancelAiContent();
+      for (const article of visibleTimelineArticles()) {
+        const state = cardStates.get(article);
+        if (state && (!message.payload?.postId || state.post.id === message.payload.postId)) {
+          state.settledContent = false;
+          dirtyCards.add(article);
+        }
+      }
+      scheduleScan();
+      return;
+    }
     if (message?.type === 'xalg:restore_timeline') {
       const ok = restoreFrozenTimeline();
       reply({ ok, error: ok ? undefined : 'Open a frozen X timeline to restore it' });
