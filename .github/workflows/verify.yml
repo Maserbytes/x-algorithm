@@ -1,0 +1,22 @@
+name: X Algorithm fixture verification
+on: [push]
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npx playwright install chromium
+      - run: npm run typecheck
+      - run: npm test
+        if: ${{ !cancelled() }}
+      - run: npm run build
+        if: ${{ !cancelled() }}
+      - run: npm run test:browser
+        if: ${{ !cancelled() }}
+      - run: npm run test:stress
+        if: ${{ !cancelled() }}
