@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { verifyBothBuilds } from './verify-package.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const releaseDir = path.join(root, 'release');
@@ -108,6 +109,9 @@ function writeZip(sourceDir, outputFile) {
   fs.writeFileSync(outputFile, Buffer.concat([...chunks, ...central, eocd]));
   console.log(`${path.basename(outputFile)}: ${files.length} files, ${(fs.statSync(outputFile).size / 1024 / 1024).toFixed(2)} MB`);
 }
+
+const verified = verifyBothBuilds(root);
+console.log(`Package contract passed: desktop ${verified.desktop} files; Android ${verified.android} files.`);
 
 for (const [dir, label] of [
   ['dist', 'chrome-edge-desktop'],

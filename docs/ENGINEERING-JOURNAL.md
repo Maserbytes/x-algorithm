@@ -66,3 +66,7 @@ The [compact detector comparison](evaluation/COMPACT-DETECTORS.md) found no qual
 - [Text probe](evaluation/TEXT-PILOT.md): the pinned text model caught 24/56 labeled generated excerpts, versus 4/56 for the smaller model. Hard 192/256 token caps reduced recall, and the Q4 file grew. Neural model defaults remain intact. Keep the broad accuracy and device gates open.
 
 The current check passed typecheck, 71 unit/integration tests, content benchmarks and both package integrity checks. On the offline transformer burst, p95 was 0.468 ms Smooth and 0.497 ms Strict across 120 warmed 16-post batches per mode; this measures only the GraphQL transformer on a cloud CPU, not scrolling or browser rendering. Reproduce with `XALG_BENCH_BURST=1 npm test -- tests/transformer-burst.test.ts --silent=false`.
+
+## Checkpoint 6 — built-artifact gate
+
+Packaging now fails before writing either ZIP if an extension widens hosts/permissions, allows remote scripts, grants Android offscreen privileges, loses required WASM or entry points, introduces model weights, or serves different timeline code across variants. Six contract tests cover valid packages and permission, CSP, missing-file, weight and parity failures. Typecheck, all 77 automated tests, content benchmark, and both ZIP integrity checks pass. [Release verification](RELEASE-VERIFICATION.md) records the distinction between the verified preview and the remaining browser and authenticated-live gates.
