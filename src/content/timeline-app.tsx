@@ -22,7 +22,7 @@ import {
   type PreRenderFilterConfig,
 } from '../geo/country-cache';
 import { liveFilterSettings } from '../geo/feed-country-plan';
-import { neuralAiEnabled, textForAiDetection } from '../ml/ai-content';
+import { hasStandaloneAiMediaCredit, neuralAiEnabled, textForAiDetection } from '../ml/ai-content';
 import { L1_GEO_STORAGE_KEY, PREFS_KEY } from '../storage/db';
 import type { FeedSource, PostCandidate, PostFormat, PostMedia, UserPreferences } from '../types/domain';
 import { isNativeAd } from './native-ads';
@@ -344,6 +344,20 @@ function primaryTweetText(article: HTMLElement, quote: HTMLElement | null): HTML
     .find((node) => !quote?.contains(node));
 }
 
+function readAuthorText(node?: HTMLElement): string {
+  const plain = node?.textContent || '';
+  // textContent concatenates spans around actual <br> elements. Recover author
+  // caption lines without reading innerText or forcing layout on the scroll path.
+  if (!node || !/(?:generated|created|made) (?:with|by|using) /i.test(plain) || !node.querySelector('br')) return plain;
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  let text = '';
+  for (let child = walker.nextNode(); child; child = walker.nextNode()) {
+    if (child.nodeType === Node.TEXT_NODE) text += child.nodeValue || '';
+    else if ((child as Element).tagName === 'BR') text += '\n';
+  }
+  return text;
+}
+
 function articlePhotos(article: HTMLElement, quote: HTMLElement | null): HTMLImageElement[] {
   return Array.from(article.querySelectorAll<HTMLImageElement>('img[src*="pbs.twimg.com/media/"]'))
     .filter((image) => !quote?.contains(image) && !image.closest('[data-testid="videoPlayer"], [data-testid="card.wrapper"]')).slice(0, 4);
@@ -435,10 +449,11 @@ function parseArticle(
   quote: ReturnType<typeof quoteAuthorOf>,
   repostHandle: string | null,
   authorText: HTMLElement | undefined,
+  textSample: string,
   quoteText: string,
   photos: HTMLImageElement[],
 ): PostCandidate {
-  const text = authorText?.textContent?.trim() || '';
+  const text = textSample.trim();
   const nameEl = article.querySelector<HTMLElement>('[data-testid="User-Name"]');
   const headerText = nameEl?.textContent || '';
   const avatar = article.querySelector<HTMLImageElement>('img[alt]')?.getAttribute('src') || '';
@@ -1123,9 +1138,10 @@ function evaluateSingleArticle(
     const quoteId = quote ? resolveDomNumericAuthorId(quote.handle, id, 'quote') : '';
     const repostId = repostHandle ? resolveDomNumericAuthorId(repostHandle, id, 'repost') : '';
     const authorText = primaryTweetText(article, quoteCard);
-    const textSample = authorText?.textContent || '';
+    const textSample = readAuthorText(authorText);
     const quoteText = quoteCard?.querySelector('[data-testid="tweetText"]')?.textContent?.trim() ?? '';
-    const photos = prefs && neuralAiEnabled(prefs.filters) ? articlePhotos(article, quoteCard) : undefined;
+    const photos = prefs && (neuralAiEnabled(prefs.filters) || (aiExtractNeeded &&
+      hasStandaloneAiMediaCredit(textSample))) ? articlePhotos(article, quoteCard) : undefined;
     mediaUrls = photos ? photos.map((image) => image.src) : [];
     const mediaSignature = mediaUrls.join('|');
     sig = `${id}|${primaryId}|${handle}|${quote?.id ?? ''}|${quoteId}|${quote?.handle ?? ''}|${repostId}|${repostHandle ?? ''}|${source}|${hashText(textSample)}|${hashText(quoteText)}|${authorText?.lang ?? ''}|${mediaSignature}|${aiLabel ? 1 : 0}|${promoted ? 1 : 0}`;
@@ -1150,7 +1166,7 @@ function evaluateSingleArticle(
     post =
       prev?.sig === sig
         ? prev.post
-        : parseArticle(article, source, id, handle, promoted, aiLabel, quote, repostHandle, authorText, quoteText, photos ?? articlePhotos(article, quoteCard));
+        : parseArticle(article, source, id, handle, promoted, aiLabel, quote, repostHandle, authorText, textSample, quoteText, photos ?? articlePhotos(article, quoteCard));
     articlesByPostId.set(id, article);
   }
 
@@ -2000,6 +2016,16 @@ function attachTimelineObserver(): void {
           tabSwitched = true;
         } else if (record.attributeName === 'href') {
           collect(record.target, false, true);
+        } else if (record.attributeName === 'src' && enabled && prefs?.filters.hideAiGeneratedContent &&
+            record.target instanceof HTMLImageElement) {
+          const image = record.target;
+          const card = image.closest<HTMLElement>(ARTICLE);
+          const previous = card && cardStates.get(card);
+          const attachedPhoto = /pbs\.twimg\.com\/media\//i.test(image.src);
+          if (previous && (attachedPhoto || previous.mediaUrls.length) &&
+              (neuralAiEnabled(prefs.filters) || hasStandaloneAiMediaCredit(previous.post.text))) {
+            collect(image, false, true);
+          }
         }
         continue;
       }
@@ -2048,7 +2074,7 @@ function attachTimelineObserver(): void {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ['aria-selected', 'href'],
+    attributeFilter: ['aria-selected', 'href', 'src'],
   });
 }
 

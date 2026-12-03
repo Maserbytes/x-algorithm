@@ -34,6 +34,10 @@ it('treats AI disclosure and text about AI differently, and only scans approved 
   expect(disclosedAiReason({ ...post, text: 'This image was generated with AI? Look at the film negative.' })).toBeNull();
   expect(disclosedAiReason({ ...post, text: 'This photo was edited using ChatGPT to remove dust.' })).toBeNull();
   expect(disclosedAiReason({ ...post, text: 'We read about the image “Generated with ChatGPT”.' })).toBeNull();
+  expect(disclosedAiReason({ ...post, text: 'A winter scene.\nGenerated with Midjourney https://t.co/aB3XZ' })).toBeTruthy();
+  expect(disclosedAiReason({ ...post, media: [], text: 'Generated with Midjourney https://t.co/aB3XZ' })).toBeNull();
+  expect(disclosedAiReason({ ...post, text: 'Generated with Midjourney for the discussion below' })).toBeNull();
+  expect(disclosedAiReason({ ...post, text: 'Generated with Midjourney https://example.test' })).toBeNull();
   expect(textForAiDetection(post)).toBeNull();
   expect(photosForAiDetection(post)).toEqual(['https://pbs.twimg.com/media/test?format=jpg&name=small']);
 });
