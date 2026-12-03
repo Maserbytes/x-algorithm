@@ -359,6 +359,9 @@ export function parseTimelinePayload(payload: any, source: FeedSource): ParsedTi
     const isLongForm = Boolean(noteText) || text.length > 280;
 
     const media = parseMedia(targetLegacy);
+    // Accept only an explicit flag, independent of free-form descriptions.
+    const aiMediaDisclosed = [targetLegacy.extended_entities?.media, targetLegacy.entities?.media]
+      .some((items) => Array.isArray(items) && items.some((item) => item?.media_info?.is_ai_generated === true || item?.is_ai_generated === true));
     const poll = parsePoll(targetTweet.card);
     const card = poll ? null : parseCard(targetTweet.card);
     const quotedPost = extractQuotedPost(targetTweet.quoted_status_result);
@@ -426,6 +429,7 @@ export function parseTimelinePayload(payload: any, source: FeedSource): ParsedTi
       repostedByName: isRepost ? primaryAuthor.name : null,
       text,
       isLongForm,
+      ...(aiMediaDisclosed ? { aiMediaDisclosed } : {}),
       language: String(targetLegacy.lang || 'und').toLowerCase(),
       formats: Array.from(formats),
       media,

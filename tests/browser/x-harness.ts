@@ -39,6 +39,7 @@ export interface FixtureTweetSpec {
   aboutProfile?: { accountBasedIn?: string | null; locationAccurate?: boolean };
   locationAccurate?: boolean;
   isPromoted?: boolean;
+  aiDisclosure?: 'dom' | 'metadata';
   isFollowing?: boolean;
   isMutual?: boolean;
   repostedBy?: { id: string; handle: string; country?: string | null };
@@ -87,6 +88,7 @@ export function buildGraphqlEntry(spec: FixtureTweetSpec): any {
       },
     },
     views: { count: '4200' },
+    ...(spec.aiDisclosure === 'dom' ? { fixtureAiDisclosure: true } : {}),
     legacy: {
       id_str: spec.id,
       created_at: 'Wed Dec 02 10:00:00 +0000 2026',
@@ -104,6 +106,7 @@ export function buildGraphqlEntry(spec: FixtureTweetSpec): any {
                 {
                   id_str: `m_${spec.id}`,
                   type: 'photo',
+                  ...(spec.aiDisclosure === 'metadata' ? { media_info: { is_ai_generated: true } } : {}),
                   media_url_https: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==',
                 },
               ],
@@ -433,6 +436,7 @@ export function buildMockXHtml(options: {
         verified: Boolean(targetUser?.is_blue_verified ?? true),
         lang: String(target.legacy?.lang || 'en'),
         isPromoted: Boolean(itemContent.promotedMetadata),
+        aiDisclosure: target.fixtureAiDisclosure === true,
         hasMedia: Boolean(target.legacy?.extended_entities?.media?.length),
         repostBy: repost ? String(primaryHandle) : null,
         quoted: quotedRaw && quotedHandle ? {
@@ -494,6 +498,7 @@ export function buildMockXHtml(options: {
       mediaHtml +
       quoteHtml +
       promoHtml +
+      (item.aiDisclosure ? '<span aria-label="Made with AI">Made with AI</span>' : '') +
       '<div class="actions"><button data-testid="like" aria-label="120 Likes">120</button></div>';
     return cell;
   }
@@ -675,6 +680,7 @@ export interface HarnessServerConfig {
   htmlOptions?: Parameters<typeof buildMockXHtml>[0];
   userDataDir?: string;
   preserveUserDataDir?: boolean;
+  blockModelDownloads?: boolean;
 }
 
 export async function launchExtensionHarness(
@@ -701,6 +707,9 @@ export async function launchExtensionHarness(
     '--no-first-run',
     '--no-default-browser-check',
   ];
+  if (config.blockModelDownloads) {
+    args.push('--no-proxy-server', '--host-resolver-rules=MAP huggingface.co ~NOTFOUND');
+  }
   if (extensionDir) {
     args.push(`--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`);
   }

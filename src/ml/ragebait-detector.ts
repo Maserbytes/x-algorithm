@@ -9,6 +9,7 @@ import type {
 } from '../types/domain';
 import { cosineSimilarity, encodeLocalSemanticVector } from './local-encoder';
 import { RAGEBAIT_CATEGORIES } from '../presets/defaults';
+import { classifyOrganicPromotion } from '../filters/promotion';
 
 interface CategorySpec {
   prototypes: string[];
@@ -192,6 +193,12 @@ export interface FeedbackPrototypes {
   negativeBenignVecs: number[][];
 }
 
+const contextHint = /\b(?:stay mad|cry harder|keep crying|cope|seethe|fight me|disagree\w*|defend\w*|prove me wrong|comment|reply|replies|repost|retweet|tag|like for|you(?:['’]re| are)|imagine being|delete your account|nobody likes you|shut the f|boycott|airdrop|buy now|shop now|use (?:my |our |promo |discount )?code|limited[- ]time)\b/i;
+
+export function mightContainRagebait(post: PostCandidate): boolean {
+  return contextHint.test(post.text);
+}
+
 export function detectSpecialFlags(
   post: PostCandidate,
   recentHashes: Map<string, number>
@@ -206,9 +213,7 @@ export function detectSpecialFlags(
   const giveaway =
     /\b(?:giveaway|giving away\s+\$?\d+|win\s+(?:a|an|this)\s+(?:iphone|macbook|ps5|rtx|\$)|rt\s*(?:&|\+|and)\s*follow\s+to\s+(?:enter|win))\b/i.test(text);
 
-  const advertisement =
-    Boolean(post.isPromoted) ||
-    /(?:^|\s)#(?:ad|sponsored)\b|\b(?:paid partnership|affiliate link|use code\s+\w+|promo code|shop now)\b/i.test(lower);
+  const advertisement = Boolean(post.isPromoted || classifyOrganicPromotion(post));
 
   const hashCount = recentHashes.get(post.textHash) || 0;
   const repetitiveMeme =
@@ -220,7 +225,8 @@ export function detectSpecialFlags(
     /\b(?:game-?changer|delve into|unlock your potential|skyrocket your|bookmark this thread)\b/i,
   ];
   const aiHits = aiSpamMarkers.reduce((n, re) => n + (re.test(text) ? 1 : 0), 0);
-  const suspectedAiSpam = aiHits >= 2 || (aiHits === 1 && /🧵|👇/.test(text) && text.length > 220);
+  const engagementPrompt = /\b(?:comment|reply)\s+["']?[a-z0-9]{2,12}["']?\s+and\s+i(?:'ll| will)\s+(?:dm|send)\b|\blike and (?:repost|retweet)\b/i;
+  const suspectedAiSpam = aiHits > 0 && (hashCount >= 3 || engagementPrompt.test(text));
 
   return { spoiler, giveaway, advertisement, repetitiveMeme, suspectedAiSpam };
 }
@@ -233,8 +239,42 @@ export function assessRagebait(params: {
   settings: RagebaitSettings;
   feedbackPrototypes?: FeedbackPrototypes;
 }): RagebaitAssessment {
-  const { post, postLocalVector, recentHashCount, authorRecentRagebaitCount, settings, feedbackPrototypes } = params;
-  const text = post.text || '';
+  const { post, recentHashCount, settings, feedbackPrototypes } = params;
+  const attributed = /\b(?:said|wrote|called|claimed|quoted|reported|the phrase|the comment|the headline)\b/i.test(post.text);
+  const text = (attributed ? post.text.replace(/“[^”]*”|"[^"]*"/g, ' ') : post.text)
+    .replace(/[‘’]/g, "'").replace(/https?:\/\/\S+/gi, '');
+  const postLocalVector = text === post.text ? params.postLocalVector : encodeLocalSemanticVector(text);
+  const taunt = /\b(?:stay mad|cry harder|cope harder|keep crying|cope and seethe|fight me|seethe harder)\b/i.test(text);
+  const disagreementAttack = /\b(?:anyone who|everyone who|if you) (?:disagrees?|still believes?|defends?|supports?|votes? for)\b[^.!?\n]{0,70}\b(?:brainwashed|idiots?|delusional|stupid|trash|pathetic|cowards?|traitors?|clowns?)\b/i.test(text);
+  const circulationBait = /\b(?:prove me wrong|repost if you agree|retweet if you agree|let'?s see who|tag (?:someone|a friend)|flood (?:the|their) replies)\b/i.test(text);
+  const responseBait = /\b(?:comment|reply)\s+["']?[a-z0-9]{2,12}["']?\s+and\s+i(?:'ll| will)\s+(?:dm|send)\b|\blike for\b.*\b(?:repost|retweet) for\b/i.test(text);
+  const directAttack = /\byou(?:'re| are)\s+(?:an?\s+)?(?:pathetic|worthless|disgusting|fraud|grifter|idiot|moron|stupid|trash)\b|\b(?:delete your account|nobody likes you|shut the f(?:uck|\*+) up)\b/i.test(text);
+  const vagueAttack = /\bimagine being this\s+(?:stupid|dumb|ignorant|delusional)\b/i.test(text);
+  const targeted = post.kind === 'reply' || Boolean(post.quotedPost) || /^@[a-z0-9_]{1,15}\b/i.test(text);
+  const sharedJoke = /\b(?:inside joke|running joke|lovingly|love you|bestie|we joke|just kidding|as a joke|as usual)\b/i.test(text);
+  const mutualBanter = (post.isMutual === true || post.isFollowing === true && post.isFollowedBy === true) &&
+    sharedJoke && !disagreementAttack && !circulationBait;
+  const hostile = (directAttack || vagueAttack && targeted && taunt) && !mutualBanter;
+  const provocation = (taunt && (disagreementAttack || directAttack || circulationBait)) ||
+    (disagreementAttack && circulationBait);
+  const repeatedProvocation = recentHashCount >= 3 && (taunt || disagreementAttack || circulationBait);
+  const controversy = /\b(?:election|government|senat(?:e|or)|parliament|politic\w*|polic(?:y|ies)|vote|party|parties)\b/i.test(text);
+  const fandom = /\b(?:fans?|fanbases?|fanboys?|fandoms?|stans?|supporters?)\b/i.test(text);
+  const persuasion = /\b(?:rage[- ]?share|boycott\b.{0,40}\bnow|if you don'?t (?:repost|share)|make (?:them|everyone) (?:angry|furious))\b/i.test(text);
+  const pressureSpam = classifyOrganicPromotion(post) === 'spam';
+  const evidence: Record<RagebaitCategory, boolean> = {
+    potential_ragebait: provocation || repeatedProvocation,
+    engagement_farming: responseBait || circulationBait && /\b(?:like|reply|comment|repost|retweet)\b/i.test(text),
+    manufactured_outrage: persuasion && (taunt || circulationBait || disagreementAttack),
+    inflammatory_language: (hostile || provocation) && CATEGORY_SPECS.inflammatory_language.patterns.some((re) => re.test(text)),
+    personal_attacks: hostile,
+    hostile_discussions: (hostile || disagreementAttack) && taunt,
+    fanbase_wars: fandom && provocation,
+    repetitive_controversy: repeatedProvocation,
+    political_ragebait: controversy && provocation,
+    spam_engagement_prompts: responseBait || CATEGORY_SPECS.spam_engagement_prompts.patterns.some((re) => re.test(text)) && circulationBait,
+    promotional_spam: pressureSpam,
+  };
 
   // Statistical / structural cues
   const letters = text.replace(/[^a-zA-Z]/g, '');
@@ -255,7 +295,6 @@ export function assessRagebait(params: {
       : 0;
 
   const repetitionSignal = recentHashCount > 1 ? Math.min(0.4, (recentHashCount - 1) * 0.15) : 0;
-  const authorHistoryBoost = Math.min(0.25, authorRecentRagebaitCount * 0.08);
   const punctuationIntensity = Math.min(0.3, (capsRatio > 0.45 ? 0.2 : 0) + exclamRatio * 0.3);
 
   // Benign nuance counter-signals (satire, legitimate criticism, humor, civil disagreement)
@@ -273,21 +312,17 @@ export function assessRagebait(params: {
     benignReason = benignReason || 'Likely satire, parody, or self-aware humor';
   }
   if (feedbackPrototypes?.negativeBenignVecs.length) {
-    const simBenign = Math.max(
-      ...feedbackPrototypes.negativeBenignVecs.map((v) => cosineSimilarity(postLocalVector, v))
-    );
-    if (simBenign > 0.48) {
-      benignContextScore = Math.max(benignContextScore, Math.min(0.55, (simBenign - 0.35) * 0.9));
+    const supporting = feedbackPrototypes.negativeBenignVecs.filter((v) => cosineSimilarity(postLocalVector, v) >= 0.82).length;
+    if (supporting >= 2) {
+      benignContextScore = Math.max(benignContextScore, 0.40);
       benignReason = 'Matches posts you marked as legitimate/not ragebait';
     }
   }
 
   let userRagebaitSim = 0;
   if (feedbackPrototypes?.positiveRagebaitVecs.length) {
-    userRagebaitSim = Math.max(
-      0,
-      ...feedbackPrototypes.positiveRagebaitVecs.map((v) => cosineSimilarity(postLocalVector, v))
-    );
+    const supporting = feedbackPrototypes.positiveRagebaitVecs.filter((v) => cosineSimilarity(postLocalVector, v) >= 0.82).length;
+    if (supporting >= 2) userRagebaitSim = 0.12;
   }
 
   const categories = {} as Record<RagebaitCategory, RagebaitCategoryAssessment>;
@@ -295,6 +330,7 @@ export function assessRagebait(params: {
   let maxScore = 0;
   let dominantCat: RagebaitCategory = 'potential_ragebait';
   let dominantAction: RagebaitAction = 'none';
+  let selectedCat: RagebaitCategory | undefined;
 
   const actionPriority: Record<RagebaitAction, number> = {
     none: 0,
@@ -321,16 +357,16 @@ export function assessRagebait(params: {
     }
     const patScore = Math.min(1, patHits * 0.48);
 
+    const hasEvidence = evidence[cat];
     let raw = semScore * spec.weightSemantic + patScore * spec.weightPattern;
-    if (cat === 'hostile_discussions' || cat === 'potential_ragebait') {
-      raw += ratioSignal * 0.45 + quoteDunkSignal * 0.4 + punctuationIntensity * 0.35;
-    }
-    if (cat === 'repetitive_controversy') {
-      raw += repetitionSignal + authorHistoryBoost;
-    }
-    if (userRagebaitSim > 0.45 && (cat === 'potential_ragebait' || cat === 'manufactured_outrage')) {
-      raw += (userRagebaitSim - 0.4) * 0.7;
-      triggers.push('Similar to posts you flagged');
+    if (hasEvidence) {
+      raw = 0.60 + raw * 0.30;
+      triggers.unshift('Context supports this classification');
+      if (cat === 'hostile_discussions' || cat === 'potential_ragebait') {
+        raw += Math.min(0.08, (ratioSignal + quoteDunkSignal + punctuationIntensity) * 0.1);
+      }
+      raw += userRagebaitSim;
+      if (cat === 'repetitive_controversy') raw += repetitionSignal * 0.25;
     }
 
     // Apply benign damping except on direct severe personal attack or spam prompts
@@ -342,7 +378,7 @@ export function assessRagebait(params: {
         ? benignContextScore * 0.68
         : benignContextScore * 0.2;
 
-    const score = Math.max(0, Math.min(1, raw - damp));
+    const score = Math.max(0, Math.min(hasEvidence ? 1 : 0.49, raw - damp));
     categories[cat] = { category: cat, score, triggers };
 
     const rule = settings.categories[cat];
@@ -350,10 +386,18 @@ export function assessRagebait(params: {
     // sensitivity 100 -> threshold 0.25; sensitivity 50 -> threshold 0.50; sensitivity 0 -> disabled (1.05)
     const threshold = sensitivity <= 0 ? 1.05 : Math.max(0.24, 0.85 - (sensitivity / 100) * 0.58);
 
-    if (settings.enabled && score >= threshold) {
+    const ambiguous = !hasEvidence && !mutualBanter && !attributed &&
+      (cat === 'personal_attacks' && vagueAttack && targeted ||
+        cat === 'potential_ragebait' && (taunt || disagreementAttack) ||
+        cat === 'engagement_farming' && patHits >= 2);
+    const canCollapse = ambiguous && rule?.action === 'collapse' && sensitivity >= 65;
+    if (settings.enabled && (hasEvidence || canCollapse) &&
+        score >= Math.max(threshold, rule?.action === 'hide' ? 0.62 : 0)) {
       triggeredCategories.push(cat);
-      if (rule && actionPriority[rule.action] > actionPriority[dominantAction]) {
+      if (rule && (!selectedCat || actionPriority[rule.action] > actionPriority[dominantAction] ||
+          rule.action === dominantAction && score > categories[selectedCat].score)) {
         dominantAction = rule.action;
+        selectedCat = cat;
       }
     }
     if (score > maxScore) {
@@ -367,11 +411,13 @@ export function assessRagebait(params: {
 
   let explanation = 'Low hostility / normal post signals.';
   if (triggeredCategories.length > 0) {
-    const label = RAGEBAIT_CATEGORIES.find((c) => c.id === dominantCat)?.label || dominantCat;
-    const triggerList = categories[dominantCat].triggers;
+    const category = selectedCat ?? dominantCat;
+    const label = RAGEBAIT_CATEGORIES.find((c) => c.id === category)?.label || category;
+    const triggerList = categories[category].triggers;
+    const review = evidence[category] ? 'Signals' : 'Possible match';
     explanation = triggerList.length
-      ? `${label} (${Math.round(overallScore * 100)}%): matched ${triggerList.slice(0, 2).join(', ')}.`
-      : `${label} (${Math.round(overallScore * 100)}%): semantic + discourse pattern match.`;
+      ? `${label} · ${review}: ${triggerList.slice(0, 2).join(', ')}.`
+      : `${label} · ${review} from available post context.`;
     if (benignReason) explanation += ` Note: ${benignReason}.`;
   } else if (benignReason && rawHostilityScore > 0.35) {
     explanation = `Preserved (${Math.round(overallScore * 100)}% net): ${benignReason}.`;
@@ -384,6 +430,7 @@ export function assessRagebait(params: {
     benignReason,
     categories,
     triggeredCategories,
+    recommendedCategory: selectedCat,
     recommendedAction: settings.enabled ? dominantAction : 'none',
     explanation,
   };

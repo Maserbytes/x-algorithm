@@ -1,4 +1,4 @@
-import { detectAiBatch, type AiDetectorKind, type AiInput } from './ai-content-worker';
+import { detectAiBatch, releaseAiModel, type AiDetectorKind, type AiInput } from './ai-content-worker';
 import { encodeLocalSemanticVector, l2Normalize } from './local-encoder';
 import type { ModelChoice } from '../types/domain';
 
@@ -14,7 +14,7 @@ async function getTransformers() {
 
 export interface WorkerRequest {
   id: string;
-  type: 'init' | 'embed_batch' | 'benchmark' | 'capabilities' | 'detect_ai';
+  type: 'init' | 'embed_batch' | 'benchmark' | 'capabilities' | 'detect_ai' | 'cancel';
   modelChoice?: ModelChoice;
   preferWebGPU?: boolean;
   wasmBaseUrl?: string;
@@ -34,6 +34,15 @@ export interface WorkerCapabilities {
 let activeExtractor: any = null;
 let activeModelId: string | null = null;
 let activeBackend: WorkerCapabilities['activeBackend'] = 'local-js';
+let activeAiRequest: { id: string; cancelled: boolean } | undefined;
+
+async function releaseExtractor() {
+  const previous = activeExtractor;
+  activeExtractor = null;
+  activeModelId = null;
+  activeBackend = 'local-js';
+  await previous?.dispose();
+}
 
 async function detectWebGPU(): Promise<boolean> {
   try {
@@ -54,7 +63,7 @@ async function ensureModel(
   wasmBaseUrl?: string
 ): Promise<{ backend: WorkerCapabilities['activeBackend']; modelId: string }> {
   if (modelChoice === 'local-semantic-v1') {
-    activeExtractor = null;
+    await releaseExtractor();
     activeModelId = 'local-semantic-v1';
     activeBackend = 'local-js';
     return { backend: 'local-js', modelId: 'local-semantic-v1' };
@@ -64,6 +73,8 @@ async function ensureModel(
     return { backend: activeBackend, modelId: modelChoice };
   }
 
+  await releaseAiModel();
+  await releaseExtractor();
   const { pipeline, env } = await getTransformers();
   if (wasmBaseUrl && env.backends.onnx.wasm) {
     env.backends.onnx.wasm.wasmPaths = wasmBaseUrl;
@@ -139,10 +150,22 @@ async function embedTexts(
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
+  if (req.type === 'cancel') {
+    if (activeAiRequest?.id === req.id) activeAiRequest.cancelled = true;
+    return;
+  }
   try {
     if (req.type === 'detect_ai' && req.detector) {
-      const ids = await detectAiBatch(req.detector, req.items ?? [], req.wasmBaseUrl);
-      self.postMessage({ id: req.id, ok: true, result: { ids } });
+      const request = { id: req.id, cancelled: false };
+      activeAiRequest = request;
+      try {
+        await releaseExtractor();
+        const deadline = Date.now() + 115_000;
+        const result = await detectAiBatch(req.detector, req.items ?? [], () => request.cancelled || Date.now() >= deadline, req.wasmBaseUrl);
+        self.postMessage({ id: req.id, ok: true, result });
+      } finally {
+        activeAiRequest = undefined;
+      }
       return;
     }
 

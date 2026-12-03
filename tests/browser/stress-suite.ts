@@ -50,7 +50,7 @@ async function seedIndexedDbGeoRows(
   await extPage.evaluate(
     async ({ items, clearL1 }) => {
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const openReq = indexedDB.open('XAlgorithmDB', 2);
+        const openReq = indexedDB.open('XAlgorithmDB');
         openReq.onupgradeneeded = () => {
           const d = openReq.result;
           let store: IDBObjectStore;

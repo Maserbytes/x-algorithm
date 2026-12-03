@@ -1,9 +1,10 @@
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
-import { disclosedAiReason, photosForAiDetection, textForAiDetection } from '../ml/ai-content';
-import type { AiDetectorKind } from '../ml/ai-content-worker';
+import { disclosedAiReason, neuralAiEnabled, photosForAiDetection, textForAiDetection } from '../ml/ai-content';
+import type { AiDetectionResult, AiDetectorKind } from '../ml/ai-content-worker';
 import {
   PREFS_KEY,
   clearFilteredLogByCategory,
+  clearContentFeedback,
   clearLearnedInterests,
   getAllPosts,
   getPostsById,
@@ -13,7 +14,10 @@ import {
   getEmbeddingsForModel,
   getExcludedIdsFromL2,
   getFeedbackEvents,
+  getContentFeedback,
+  getRecentContentFeedback,
   getFilteredLog,
+  getFilteredPost,
   getGeoMetadataMap,
   getGeoMetadataForAccounts,
   getTopGeoMetadataForL1,
@@ -24,6 +28,7 @@ import {
   loadLookupBudgetStateFromStorage,
   loadPreferences,
   loadRateLimitUntilFromStorage,
+  mergePostCandidate,
   pruneGeoMetadata,
   pruneStorage,
   saveClusters,
@@ -33,6 +38,7 @@ import {
   saveLookupBudgetStateToStorage,
   savePreferences,
   saveRateLimitUntilToStorage,
+  setContentFeedback,
   updatePostViewerState,
   upsertAccounts,
   upsertAnalyses,
@@ -47,6 +53,10 @@ import {
   evaluateDeterministicContentRules,
   evaluateHardFilters,
   locationBlock,
+  needsRagebaitContentCheck,
+  needsSpecialContentCheck,
+  needsTopicContentCheck,
+  type FilterEvaluation,
 } from '../filters/filter-engine';
 import {
   buildGeoMetadata,
@@ -69,6 +79,7 @@ import {
 } from '../geo/country-cache';
 import { GeoLookupScheduler, type LookupPriority } from '../geo/lookup-scheduler';
 import { analyzePostLocally, buildCustomInterestVectors } from '../ml/semantic-engine';
+import { assessRagebait, detectSpecialFlags, mightContainRagebait } from '../ml/ragebait-detector';
 import { discoverEmergingClusters } from '../ml/clustering';
 import { encodeLocalSemanticVector } from '../ml/local-encoder';
 import { rankCandidatePool } from '../ranking/ranker';
@@ -88,6 +99,10 @@ import type {
 
 let prefsCache: UserPreferences | null = null;
 let offscreenCreating: Promise<void> | null = null;
+const cancelledAiOwners = new Set<string>();
+const aiStatus: Partial<Record<AiDetectorKind, { state: string; cacheHits?: number; inferences?: number; modelLoadMs?: number; inferenceMs?: number }>> = {};
+const observedCopies = new Map<string, Set<string>>();
+let recentContentFeedback: ReturnType<typeof getRecentContentFeedback> | undefined;
 let rateLimitedUntil = 0;
 let timelineRateLimitUntil = 0;
 const swL0Blocked = new L0BlockedAccounts(50_000);
@@ -532,30 +547,27 @@ async function getPrefs(): Promise<UserPreferences> {
 }
 
 async function ensureOffscreen(): Promise<boolean> {
-  try {
-    if (typeof chrome.offscreen?.createDocument !== 'function') return false;
-    if (await chrome.offscreen.hasDocument()) return true;
-    if (offscreenCreating) {
-      await offscreenCreating;
-      return true;
-    }
-    offscreenCreating = chrome.offscreen.createDocument({
+  if (typeof chrome.offscreen?.createDocument !== 'function') return false;
+  offscreenCreating ??= (async () => {
+    if (await chrome.offscreen.hasDocument()) return;
+    await chrome.offscreen.createDocument({
       url: 'offscreen.html',
       reasons: [chrome.offscreen.Reason.WORKERS],
-      justification: 'Run local ONNX Runtime Web / Transformers.js embeddings in a Web Worker.',
+      justification: 'Run local ONNX Runtime Web embeddings and content detectors in a Web Worker.',
     });
+  })().finally(() => { offscreenCreating = null; });
+  try {
     await offscreenCreating;
-    offscreenCreating = null;
     return true;
   } catch {
-    offscreenCreating = null;
     return false;
   }
 }
 
-async function askOffscreenML(payload: Record<string, unknown>): Promise<any> {
+async function askOffscreenML(payload: Record<string, unknown>, isObsolete?: () => boolean): Promise<any> {
   const ready = await ensureOffscreen();
   if (!ready) return { ok: false, error: 'Offscreen ML worker unavailable in this browser environment' };
+  if (isObsolete?.()) return { ok: false, status: 'deferred' };
   try {
     return await chrome.runtime.sendMessage({ target: 'offscreen-ml', payload });
   } catch (err: any) {
@@ -619,14 +631,9 @@ async function runIncrementalAnalysis(
 
   const customVecs = buildCustomInterestVectors(prefs.customInterests);
   const hashCounts = new Map<string, number>();
-  const authorRageCounts = new Map<string, number>();
 
   for (const p of allPosts) {
     hashCounts.set(p.textHash, (hashCounts.get(p.textHash) || 0) + 1);
-    const a = existingAnalyses.get(p.id);
-    if (a && a.ragebait.triggeredCategories.length > 0) {
-      authorRageCounts.set(p.authorHandle, (authorRageCounts.get(p.authorHandle) || 0) + 1);
-    }
   }
 
   const positiveRagebaitVecs = feedback
@@ -680,7 +687,7 @@ async function runIncrementalAnalysis(
       customInterestVecs: customVecs,
       clusters,
       recentHashCounts: hashCounts,
-      authorRecentRagebaitCount: authorRageCounts.get(post.authorHandle) || 0,
+      authorRecentRagebaitCount: 0,
       feedbackPrototypes: { positiveRagebaitVecs, negativeBenignVecs },
       neuralVector: neuralVec,
       modelId: neuralVec ? targetModel : 'local-semantic-v1',
@@ -801,17 +808,99 @@ function hasFreshLocationBlock(
     geo.nextRefreshAt > now && Boolean(locationBlock(geo, prefs)));
 }
 
-function batchContentFilter(posts: PostCandidate[], prefs: UserPreferences) {
+function mergeLiveContent(post: PostCandidate, stored?: PostCandidate): PostCandidate {
+  if (!stored || stored.authorHandle !== post.authorHandle) return post;
+  const textPrefix = post.text.replace(/(?:\.{3}|…)\s*$/, '');
+  const matches = post.text === stored.text || (!post.text && !stored.text) ||
+    (textPrefix !== post.text && stored.text.startsWith(textPrefix));
+  return matches ? { ...mergePostCandidate(stored, post), isPromoted: post.isPromoted } : post;
+}
+
+function contentFingerprint(post: PostCandidate, detector: 'ragebait' | 'ai'): string {
+  return JSON.stringify([post.textHash, post.authorHandle, post.quotedPost?.id ?? null,
+    ...(detector === 'ai' ? [post.language, Boolean(post.aiMediaDisclosed), photosForAiDetection(post)] : [])]);
+}
+
+async function postCorrections(posts: PostCandidate[], detector: 'ragebait' | 'ai'): Promise<Set<string>> {
+  const feedback = await getContentFeedback(posts.map((post) => `${detector}:${post.id}`)).catch(() => null);
+  return new Set(posts.filter((post) => {
+    const row = feedback?.get(`${detector}:${post.id}`);
+    return row?.action === 'allow' && row.fingerprint === contentFingerprint(post, detector);
+  }).map((post) => post.id));
+}
+
+function applyAiDisclosure(post: PostCandidate, prefs: UserPreferences, verdict: FilterEvaluation, allowed: Set<string>): void {
+  if (!prefs.filters.hideAiGeneratedContent || !verdict.passed || allowed.has(post.id) ||
+      prefs.accountOverrides[post.authorHandle]?.mode === 'whitelist_bypass') return;
+  const disclosure = disclosedAiReason(post);
+  if (!disclosure) return;
+  verdict.passed = false;
+  verdict.collapseReason = null;
+  verdict.reasons = [disclosure];
+  verdict.primaryCategory = 'spam_safety';
+  verdict.detector = 'ai';
+}
+
+function batchContentFilter(posts: PostCandidate[], prefs: UserPreferences, trackRepetition = false) {
+  const topicsEnabled = needsTopicContentCheck(prefs);
+  const specialEnabled = needsSpecialContentCheck(prefs.filters);
+  const ragebaitEnabled = needsRagebaitContentCheck(prefs);
   const recentHashCounts = new Map<string, number>();
-  for (const post of posts) recentHashCounts.set(post.textHash, (recentHashCounts.get(post.textHash) ?? 0) + 1);
-  let analysisInputs: Promise<{ clusters: Awaited<ReturnType<typeof getClusters>>; customInterestVecs: ReturnType<typeof buildCustomInterestVectors> }> | undefined;
+  if (topicsEnabled || specialEnabled || ragebaitEnabled) {
+    for (const post of posts) {
+      if (trackRepetition && post.text.trim().length >= 24) {
+        const ids = observedCopies.get(post.textHash) ?? new Set<string>();
+        if (ids.size < 8) ids.add(post.canonicalId || post.id);
+        observedCopies.delete(post.textHash);
+        observedCopies.set(post.textHash, ids);
+        recentHashCounts.set(post.textHash, ids.size);
+      } else {
+        recentHashCounts.set(post.textHash, (recentHashCounts.get(post.textHash) ?? 0) + 1);
+      }
+    }
+    while (observedCopies.size > 1000) observedCopies.delete(observedCopies.keys().next().value!);
+  }
+  let analysisInputs: ReturnType<typeof loadInputs> | undefined;
+  async function loadInputs() {
+    const exact = ragebaitEnabled ? postCorrections(posts, 'ragebait') : Promise.resolve(new Set<string>());
+    if (ragebaitEnabled && !recentContentFeedback) {
+      recentContentFeedback = getRecentContentFeedback(80).catch(() => {
+        recentContentFeedback = undefined;
+        return [];
+      });
+    }
+    const [clusters, allow, recent] = await Promise.all([
+      topicsEnabled ? getClusters().catch(() => []) : [], exact, ragebaitEnabled ? recentContentFeedback : undefined,
+    ]);
+    const byText = new Map<string, NonNullable<typeof recent>[number]>();
+    for (const row of recent ?? []) {
+      if (row.detector !== 'ragebait' || !row.vector) continue;
+      const key = JSON.parse(row.fingerprint)[0] as string;
+      if (!byText.has(key)) byText.set(key, row);
+    }
+    return {
+      clusters, allow, customInterestVecs: topicsEnabled ? buildCustomInterestVectors(prefs.customInterests) : [],
+      feedbackPrototypes: {
+        positiveRagebaitVecs: [...byText.values()].flatMap((row) => row.action !== 'allow' && row.vector ? [row.vector] : []),
+        negativeBenignVecs: [...byText.values()].flatMap((row) => row.action === 'allow' && row.vector ? [row.vector] : []),
+      },
+    };
+  }
   return async (post: PostCandidate) => {
-    analysisInputs ??= getClusters().then((clusters) => ({
-      clusters, customInterestVecs: buildCustomInterestVectors(prefs.customInterests),
-    }));
+    const specialFlags = specialEnabled ? detectSpecialFlags(post, recentHashCounts) : undefined;
+    const direct = evaluateContentFilters({ post, prefs, specialFlags });
+    const ragebaitCandidate = ragebaitEnabled && mightContainRagebait(post);
+    if (!direct.passed || !topicsEnabled && !ragebaitCandidate) return direct;
+    analysisInputs ??= loadInputs();
     const inputs = await analysisInputs;
-    const analysis = analyzePostLocally({ post, prefs, ...inputs, recentHashCounts, authorRecentRagebaitCount: 0 });
-    return evaluateContentFilters({ post, analysis, prefs });
+    if (inputs.allow.has(post.id) && !topicsEnabled) return direct;
+    const analysis = topicsEnabled
+      ? analyzePostLocally({ post, prefs, ...inputs, recentHashCounts, authorRecentRagebaitCount: 0 })
+      : { topics: [], ragebait: assessRagebait({
+        post, postLocalVector: encodeLocalSemanticVector(post.text), recentHashCount: recentHashCounts.get(post.textHash) ?? 1,
+        authorRecentRagebaitCount: 0, settings: prefs.ragebait, feedbackPrototypes: inputs.feedbackPrototypes,
+      }) };
+    return evaluateContentFilters({ post, analysis, prefs, direct, allowRagebait: inputs.allow.has(post.id) });
   };
 }
 
@@ -821,6 +910,7 @@ async function planFeedCountries(posts: PostCandidate[], prefs: UserPreferences,
   const now = Date.now();
   const result: FeedCountryPlan = { rules: JSON.stringify(prefs.country), filterRules: liveFilterSettings(prefs), ready: [], lookupHandles: [], retryAt: rateLimitedUntil, blocked: [] };
   const evaluateContent = batchContentFilter(posts, prefs);
+  const aiAllowed = prefs.filters.hideAiGeneratedContent ? await postCorrections(posts, 'ai') : new Set<string>();
   const missing = new Set<string>();
   for (const post of posts) {
     const subjects = subjectsByPost.get(post.id) ?? [];
@@ -835,8 +925,8 @@ async function planFeedCountries(posts: PostCandidate[], prefs: UserPreferences,
         if (geo?.nextRefreshAt && geo.nextRefreshAt > now) validUntil = Math.min(validUntil, geo.nextRefreshAt);
       }
       if (!verdict) {
-        if (prefs.filters.hideAiGeneratedContent && disclosedAiReason(post)) continue;
         const content = await evaluateContent(post);
+        applyAiDisclosure(post, prefs, content, aiAllowed);
         if (content.passed && !content.collapseReason) result.ready.push({
           id: post.id, signature: feedContentSignature(post), identity: feedCountryIdentity(post), validUntil,
         });
@@ -1217,12 +1307,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         void upsertPosts(toUpsert).catch(() => {});
       }
 
-      const evaluateContent = batchContentFilter(incoming, prefs);
+      const aiEnabled = prefs.filters.hideAiGeneratedContent;
+      const topicsEnabled = needsTopicContentCheck(prefs);
+      const ragebaitEnabled = needsRagebaitContentCheck(prefs);
+      const ids = incoming.filter((post) => aiEnabled || topicsEnabled || ragebaitEnabled && mightContainRagebait(post)).map((post) => post.id);
+      const stored = ids.length ? await getPostsById(ids).catch(() => []) : [];
+      const records = new Map(stored.flatMap((post) => post ? [[post.id, post]] : []));
+      const posts = incoming.map((post) => mergeLiveContent(post, records.get(post.id)));
+      const evaluateContent = batchContentFilter(posts, prefs, true);
+      const aiAllowed = prefs.filters.hideAiGeneratedContent ? await postCorrections(posts, 'ai') : new Set<string>();
       const decisions = [];
       const filtered = [];
       const now = Date.now();
 
-      for (const post of incoming) {
+      for (const post of posts) {
         const handle = post.authorHandle;
         let verdict: ReturnType<typeof evaluateHardFilters> | null = null;
         if (includeCountryFallback) {
@@ -1246,31 +1344,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!verdict) {
           verdict = await evaluateContent(post);
         }
-        const disclosure =
-          prefs.filters.hideAiGeneratedContent &&
-          verdict.passed &&
-          prefs.accountOverrides[handle]?.mode !== 'whitelist_bypass'
-            ? disclosedAiReason(post)
-            : null;
-        if (disclosure) {
-          verdict.passed = false;
-          verdict.collapseReason = null;
-          verdict.reasons = [disclosure];
-          verdict.primaryCategory = 'spam_safety';
-        }
+        applyAiDisclosure(post, prefs, verdict, aiAllowed);
         decisions.push({
           id: post.id,
           keep: verdict.passed,
           reasons: verdict.reasons,
           collapseReason: verdict.collapseReason,
           category: verdict.primaryCategory,
+          detector: verdict.detector,
         });
-        if (verdict.primaryCategory) {
+        const recordCategory = verdict.primaryCategory ?? (verdict.detector === 'ragebait' ? 'ragebait' : null);
+        if (recordCategory) {
           filtered.push({
             postId: post.id,
             authorHandle: handle,
-            reasons: verdict.reasons,
-            category: verdict.primaryCategory,
+            reasons: verdict.collapseReason ? [verdict.collapseReason] : verdict.reasons,
+            category: recordCategory,
+            ...(verdict.detector ? {
+              detector: verdict.detector,
+              contentFingerprint: contentFingerprint(post, verdict.detector),
+              textSnippet: post.text.slice(0, 220),
+            } : {}),
             sources: post.sources,
             timestamp: now,
           });
@@ -1483,6 +1577,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
       const subjectsByPost = await preparePostLocations(posts, prefs);
       const evaluateContent = batchContentFilter(posts, prefs);
+      const aiAllowed = prefs.filters.hideAiGeneratedContent ? await postCorrections(posts, 'ai') : new Set<string>();
       const decisions = [];
       const filtered = [];
       const now = Date.now();
@@ -1503,14 +1598,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!verdict) {
           verdict = await evaluateContent(post);
         }
-        const disclosure = prefs.filters.hideAiGeneratedContent && verdict.passed &&
-          prefs.accountOverrides[handle]?.mode !== 'whitelist_bypass' ? disclosedAiReason(post) : null;
-        if (disclosure) {
-          verdict.passed = false;
-          verdict.collapseReason = null;
-          verdict.reasons = [disclosure];
-          verdict.primaryCategory = 'spam_safety';
-        }
+        applyAiDisclosure(post, prefs, verdict, aiAllowed);
         decisions.push({ id: post.id, keep: verdict.passed, reasons: verdict.reasons, collapseReason: verdict.collapseReason, category: verdict.primaryCategory });
         if (verdict.primaryCategory) filtered.push({
           postId: post.id, authorHandle: handle, reasons: verdict.reasons, category: verdict.primaryCategory,
@@ -1521,32 +1609,71 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return { ok: true, decisions, geoRetryAt: rateLimitedUntil };
     }
 
+    if (type === 'xalg:get_ai_status') {
+      return { ok: true, available: typeof chrome.offscreen?.createDocument === 'function', detectors: aiStatus };
+    }
+
+    if (type === 'xalg:cancel_ai_content' && sender.tab?.id != null) {
+      const owner = `${tabId}:${String(message.payload?.scope ?? '').slice(0, 100)}`;
+      cancelledAiOwners.add(owner);
+      if (cancelledAiOwners.size > 300) cancelledAiOwners.delete(cancelledAiOwners.values().next().value!);
+      void chrome.runtime.sendMessage({ target: 'offscreen-ml', payload: { type: 'cancel', owner } }).catch(() => {});
+      return { ok: true };
+    }
+
     if (type === 'xalg:evaluate_ai_content') {
-      if (!prefs.filterEnabled || !prefs.filters.hideAiGeneratedContent) return { ok: true, matches: [] };
+      if (!prefs.filterEnabled || !neuralAiEnabled(prefs.filters)) return { ok: true, matches: [] };
       const kind = message.payload?.detector as AiDetectorKind;
       if (kind !== 'text' && kind !== 'image') return { ok: false };
-      const incoming = (message.payload?.posts as PostCandidate[]).slice(0, 20);
-      const stored = await getPostsById(incoming.map((post) => post.id));
+      const owner = `${tabId}:${String(message.payload?.scope ?? '').slice(0, 100)}`;
+      if (cancelledAiOwners.has(owner)) return { ok: true, matches: [] };
+      const incoming = ((message.payload?.posts ?? []) as PostCandidate[]).slice(0, 8);
+      if (!incoming.length) return { ok: true, matches: [] };
+      const stored = await getPostsById(incoming.map((post) => post.id)).catch(() => []);
+      const candidates = incoming.map((post, index) => mergeLiveContent(post, stored[index]));
+      const allowed = await postCorrections(candidates, 'ai');
       const reason = kind === 'text' ? 'Likely AI-generated text' : 'Likely AI-generated image';
-      const items = incoming.flatMap((post, index) => {
-        const candidate = stored[index] ?? post;
-        if (prefs.accountOverrides[candidate.authorHandle]?.mode === 'whitelist_bypass') return [];
+      const items = candidates.flatMap((candidate) => {
+        if (allowed.has(candidate.id) || prefs.accountOverrides[candidate.authorHandle]?.mode === 'whitelist_bypass' ||
+            disclosedAiReason(candidate) || evaluateDeterministicContentRules(candidate, prefs).length) return [];
         const text = kind === 'text' ? textForAiDetection(candidate) : null;
         const values = kind === 'image' ? photosForAiDetection(candidate) : text ? [text] : [];
-        return values.length ? [{ id: post.id, values }] : [];
+        return values.length ? [{ id: candidate.id, values }] : [];
       });
-      if (!items.length) return { ok: true, matches: [] };
-      const result = await askOffscreenML({ type: 'detect_ai', detector: kind, items });
-      if (!result?.ok) return { ok: false, matches: [], error: result?.error };
-      const matches = (result.result.ids as string[]).map((id) => ({ id, reason }));
+      if (cancelledAiOwners.has(owner) || !items.length) return { ok: true, matches: [], unsupported: incoming.length - items.length };
+      aiStatus[kind] = { ...aiStatus[kind], state: 'checking' };
+      const result = await askOffscreenML({ type: 'detect_ai', detector: kind, items, owner,
+        priority: sender.tab?.active ? 1 : 0 }, () => cancelledAiOwners.has(owner));
+      if (!result?.ok) {
+        const state = result?.status === 'deferred' ? 'deferred' : 'failed';
+        aiStatus[kind] = { ...aiStatus[kind], state };
+        return { ok: false, matches: [], status: state, error: result?.error };
+      }
+      const raw = result.result as AiDetectionResult;
+      const state = raw.outcomes.some((row) => row.outcome === 'failed') ? 'failed' :
+        raw.outcomes.some((row) => row.outcome === 'deferred') ? 'deferred' : 'ready';
+      aiStatus[kind] = {
+        state,
+        cacheHits: (aiStatus[kind]?.cacheHits ?? 0) + raw.cacheHits,
+        inferences: (aiStatus[kind]?.inferences ?? 0) + raw.inferences,
+        modelLoadMs: raw.modelLoadMs,
+        inferenceMs: raw.inferenceMs,
+      };
+      const latestPrefs = await getPrefs();
+      if (cancelledAiOwners.has(owner) || !latestPrefs.filterEnabled || !neuralAiEnabled(latestPrefs.filters)) {
+        return { ok: true, matches: [] };
+      }
+      const corrected = await postCorrections(candidates, 'ai');
+      const matches = raw.outcomes.flatMap(({ id, outcome }) => outcome === 'likely' && !corrected.has(id) ? [{ id, reason }] : []);
       if (matches.length) {
         const matched = new Set(matches.map(({ id }) => id));
-        await saveFilteredLog(incoming.filter((post) => matched.has(post.id)).map((post) => ({
+        await saveFilteredLog(candidates.filter((post) => matched.has(post.id)).map((post) => ({
           postId: post.id, authorHandle: post.authorHandle, reasons: [reason], category: 'spam_safety',
+          detector: 'ai', contentFingerprint: contentFingerprint(post, 'ai'), textSnippet: post.text.slice(0, 220),
           sources: post.sources, timestamp: Date.now(),
         }))).catch(() => {});
       }
-      return { ok: true, matches };
+      return { ok: true, matches, outcomes: raw.outcomes, unsupported: incoming.length - items.length };
     }
 
     if (type === 'xalg:log_country_block') {
@@ -1623,6 +1750,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (type === 'xalg:clear_country_blocked_posts') {
       const removed = await clearFilteredLogByCategory('country').catch(() => 0);
       return { ok: true, removed };
+    }
+
+    if (type === 'xalg:get_content_review') {
+      const [log, feedback] = await Promise.all([getFilteredLog(), getRecentContentFeedback(1000)]);
+      const items = log.filter((row) => row.detector && row.contentFingerprint)
+        .sort((a, b) => b.timestamp - a.timestamp).slice(0, 30);
+      const byKey = new Map(feedback.map((row) => [row.key, row]));
+      return { ok: true, items: items.map((row) => {
+        const saved = byKey.get(`${row.detector}:${row.postId}`);
+        return { ...row, feedback: saved?.fingerprint === row.contentFingerprint ? saved?.action : undefined };
+      }) };
+    }
+
+    if (type === 'xalg:set_content_feedback') {
+      const { id, action, detector } = message.payload ?? {};
+      if (typeof id !== 'string' || !/^\d{1,25}$/.test(id) ||
+          (detector !== 'ragebait' && detector !== 'ai') ||
+          !['allow', 'confirm', 'less', 'undo'].includes(action) ||
+          (detector === 'ai' && action === 'less')) return { ok: false };
+      const key = `${detector}:${id}`;
+      if (action === 'undo') {
+        await setContentFeedback(key);
+      } else {
+        const record = await getFilteredPost(id);
+        if (!record?.contentFingerprint || record.detector !== detector) return { ok: false, error: 'This decision has changed' };
+        const [post] = await getPostsById([id]);
+        const vector = detector === 'ragebait' && post &&
+          contentFingerprint(post, detector) === record.contentFingerprint ? encodeLocalSemanticVector(post.text) : undefined;
+        await setContentFeedback(key, { key, detector, postId: id, fingerprint: record.contentFingerprint, action, vector, createdAt: Date.now() });
+      }
+      recentContentFeedback = undefined;
+      await broadcastToXTabs('xalg:content_feedback_updated', { postId: id });
+      return { ok: true };
+    }
+
+    if (type === 'xalg:reset_content_feedback') {
+      await clearContentFeedback();
+      recentContentFeedback = undefined;
+      await broadcastToXTabs('xalg:content_feedback_updated');
+      return { ok: true };
     }
 
     if (type === 'xalg:get_popup_state') {

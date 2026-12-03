@@ -15,9 +15,12 @@ import {
   formatBlockedTimestamp,
 } from '../geo/blocked-log-utils';
 import type { AlgorithmPreset, AnalyticsSummary, FilteredPostRecord, ModelChoice, UserPreferences } from '../types/domain';
+import { ORGANIC_PROMOTIONS, promotionEnabled, setNativeAds } from '../filters/promotion';
 import './popup.css';
 
 type SectionId = 'feed' | 'countries' | 'filters' | 'ranking' | 'advanced';
+type ReviewItem = FilteredPostRecord & { feedback?: 'allow' | 'confirm' | 'less' };
+type AiStatus = { available: boolean; detectors: Partial<Record<'text' | 'image', { state: string }>> };
 
 const SECTIONS: Array<{ id: SectionId; label: string }> = [
   { id: 'feed', label: 'Feed' },
@@ -112,6 +115,20 @@ function PopupApp() {
   const [blockedPosts, setBlockedPosts] = useState<FilteredPostRecord[]>([]);
   const [blockedTotal, setBlockedTotal] = useState(0);
   const [blockedLoading, setBlockedLoading] = useState(false);
+  const [contentReview, setContentReview] = useState<ReviewItem[] | null>(null);
+  const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
+
+  const loadContentReview = async () => {
+    const res = await sendBg<{ ok: boolean; items?: ReviewItem[] }>('xalg:get_content_review');
+    if (res.ok) setContentReview(res.items ?? []);
+    else setStatus('Could not read recent filter decisions');
+  };
+
+  const saveContentFeedback = async (row: ReviewItem, action: string) => {
+    const result = await sendBg('xalg:set_content_feedback', { id: row.postId, detector: row.detector, action });
+    setStatus(result.ok ? 'Feedback saved' : result.error || 'Could not save feedback');
+    if (result.ok) await loadContentReview();
+  };
 
   const loadCountryBlockedPosts = async () => {
     setBlockedLoading(true);
@@ -165,11 +182,29 @@ function PopupApp() {
     if (section === 'advanced' && !analytics) void refreshAnalytics();
   }, [section]);
 
+  useEffect(() => {
+    if (section !== 'filters' || !prefs?.filters.hideAiGeneratedContent) return;
+    let active = true;
+    const refresh = () => void sendBg<AiStatus & { ok: boolean }>('xalg:get_ai_status').then((res) => {
+      if (active && res.ok) setAiStatus(res);
+    });
+    refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => { active = false; clearInterval(timer); };
+  }, [section, prefs?.filters.hideAiGeneratedContent]);
+
   const commit = async (next: UserPreferences, note = '') => {
     setPrefs(next);
     setStatus(note);
     const res = await sendBg<any>('xalg:update_preferences', next);
     if (!res?.ok) setStatus(res?.error || 'Could not save settings');
+  };
+
+  const setRagebaitSensitivity = (value: number) => {
+    if (!prefs) return;
+    const categories = structuredClone(prefs.ragebait.categories);
+    for (const category of Object.values(categories)) category.sensitivity = value;
+    void commit({ ...prefs, ragebait: { ...prefs.ragebait, globalSensitivity: value, categories } });
   };
 
   if (!prefs) return <div class="xa-popup">Loading…</div>;
@@ -499,7 +534,7 @@ function PopupApp() {
             <div class="xa-row">
               <div>
                 <div class="xa-row-title">Ragebait shield</div>
-                <div class="xa-row-desc">Demote or hide manipulation while keeping satire</div>
+                <div class="xa-row-desc">Collapse or hide posts according to each category’s action</div>
               </div>
               <Switch
                 checked={prefs.ragebait.enabled}
@@ -511,25 +546,94 @@ function PopupApp() {
             <Slider
               label="Ragebait sensitivity"
               value={prefs.ragebait.globalSensitivity}
-              onChange={(v) => {
-                const cats = structuredClone(prefs.ragebait.categories);
-                for (const k of Object.keys(cats) as Array<keyof typeof cats>) cats[k]!.sensitivity = v;
-                void commit({
-                  ...prefs,
-                  ragebait: { ...prefs.ragebait, globalSensitivity: v, categories: cats },
-                });
-              }}
+              onChange={setRagebaitSensitivity}
             />
+            <div class="xa-inline">
+              {([['Conservative', 35], ['Balanced', 55], ['Aggressive', 80]] as const).map(([label, value]) => (
+                <button type="button" class="xa-chip" key={label} aria-pressed={prefs.ragebait.globalSensitivity === value}
+                  onClick={() => setRagebaitSensitivity(value)}>{label}</button>
+              ))}
+            </div>
             <div class="xa-subhead">Hide automatically</div>
             <div class="xa-grid">
-              <Check label="Block X ads & promoted posts" checked={prefs.filters.hideAdsPromotions} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideAdsPromotions: !prefs.filters.hideAdsPromotions } })} />
+              <Check label="Paid ads on X" checked={prefs.filters.hideAdsPromotions} onClick={() => void commit({ ...prefs, filters: setNativeAds(prefs.filters, !prefs.filters.hideAdsPromotions) })} />
+              {ORGANIC_PROMOTIONS.map(([category, label]) => (
+                <Check key={category} label={label} checked={promotionEnabled(prefs.filters, category)} onClick={() => void commit({
+                  ...prefs, filters: { ...prefs.filters, organicPromotions: {
+                    ...prefs.filters.organicPromotions, [category]: !promotionEnabled(prefs.filters, category),
+                  } },
+                })} />
+              ))}
               <Check label="Giveaways" checked={prefs.filters.hideGiveaways} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideGiveaways: !prefs.filters.hideGiveaways } })} />
-              <Check label="Likely AI-generated text and images" checked={prefs.filters.hideAiGeneratedContent} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideAiGeneratedContent: !prefs.filters.hideAiGeneratedContent } })} />
+              <Check label="AI-generated content" checked={prefs.filters.hideAiGeneratedContent} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideAiGeneratedContent: !prefs.filters.hideAiGeneratedContent } })} />
               <Check label="AI engagement spam" checked={prefs.filters.hideSuspectedAiSpam} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideSuspectedAiSpam: !prefs.filters.hideSuspectedAiSpam } })} />
               <Check label="Repetitive memes" checked={prefs.filters.hideRepetitiveMemes} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, hideRepetitiveMemes: !prefs.filters.hideRepetitiveMemes } })} />
               <Check label="Reposts" checked={prefs.filters.includeReposts} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, includeReposts: !prefs.filters.includeReposts } })} />
               <Check label="Replies" checked={prefs.filters.includeReplies} onClick={() => void commit({ ...prefs, filters: { ...prefs.filters, includeReplies: !prefs.filters.includeReplies } })} />
             </div>
+            {prefs.filters.hideAiGeneratedContent && (
+              <>
+                <label class="xa-select-row">
+                  <span>AI evidence</span>
+                  <select value={prefs.filters.aiGeneratedEvidence ?? 'disclosed_and_likely'} onChange={(event) => {
+                    const value = event.currentTarget.value as UserPreferences['filters']['aiGeneratedEvidence'];
+                    void commit({ ...prefs, filters: { ...prefs.filters, aiGeneratedEvidence: value } });
+                  }}>
+                    <option value="disclosed_and_likely">Disclosures and strong model signals</option>
+                    <option value="disclosed_only">Disclosures only</option>
+                  </select>
+                </label>
+                {prefs.filters.aiGeneratedEvidence !== 'disclosed_only' && aiStatus?.available === false && (
+                  <p class="xa-row-desc">Only disclosures are available on this browser.</p>
+                )}
+                {prefs.filters.aiGeneratedEvidence !== 'disclosed_only' && aiStatus?.available && (
+                  <p class="xa-row-desc" role="status">
+                    First use can download about 214 MB of model files.{' '}
+                    {(['text', 'image'] as const).map((kind) => {
+                      const state = aiStatus.detectors[kind]?.state;
+                      const label = state === 'ready' ? 'active' : state === 'failed' ? 'check failed' :
+                        state === 'deferred' ? 'some checks deferred' : state === 'checking' ? 'downloading or checking' : 'waiting for eligible posts';
+                      return `${kind === 'text' ? 'Text' : 'Images'} ${label}.`;
+                    }).join(' ')}
+                  </p>
+                )}
+              </>
+            )}
+            <details onToggle={(event) => { if (event.currentTarget.open) void loadContentReview(); }}>
+              <summary class="xa-subhead">Review recent filter decisions</summary>
+              {contentReview?.length === 0 && <p class="xa-row-desc">No AI or ragebait decisions to review yet.</p>}
+              {contentReview?.map((row) => (
+                <div class="xa-card" key={row.postId}>
+                  <strong>@{row.authorHandle}</strong>
+                  <p class="xa-row-desc">{row.reasons.join(' · ')}</p>
+                  {row.textSnippet && <p>{row.textSnippet}</p>}
+                  <div class="xa-inline">
+                    {row.feedback ? (
+                      <button type="button" class="xa-chip" onClick={() => void saveContentFeedback(row, 'undo')}>
+                        Undo {row.feedback === 'allow' ? 'restore' : row.feedback === 'confirm' ? 'confirmation' : 'show fewer'}
+                      </button>
+                    ) : (
+                      <>
+                        <button type="button" class="xa-chip" onClick={() => void saveContentFeedback(row, 'allow')}>
+                          {row.detector === 'ai' ? 'Not AI-generated · Restore' : 'Not ragebait · Restore'}
+                        </button>
+                        <button type="button" class="xa-chip" onClick={() => void saveContentFeedback(row, 'confirm')}>Correctly filtered</button>
+                        {row.detector === 'ragebait' && (
+                          <button type="button" class="xa-chip" onClick={() => void saveContentFeedback(row, 'less')}>Show fewer like this</button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))}
+              {contentReview?.some((row) => row.feedback) && (
+                <button type="button" class="xa-chip" onClick={async () => {
+                  const res = await sendBg('xalg:reset_content_feedback');
+                  setStatus(res.ok ? 'Content feedback reset' : 'Could not reset content feedback');
+                  if (res.ok) await loadContentReview();
+                }}>Reset content feedback</button>
+              )}
+            </details>
             <div class="xa-subhead">Blocked accounts</div>
             <div class="xa-inline">
               <input

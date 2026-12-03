@@ -1,5 +1,61 @@
 # Release notes
 
+## Content filtering update — 2026-12-03
+
+### Behavior and compatibility
+
+- Fixed the timeline gate that skipped organic promotion checks when the legacy ad option was the only active content filter. A regression fixture reproduced the bypass on starting commit `8b208c0`. Paid X placements remain synchronous in fetch and XHR. The transformer now also handles paid markers on entry wrappers, items without author metadata, replacement modules, and module insertions.
+- Added independent paid-partnership, affiliate, and promotional-spam controls. Legacy organic categories inherit the previous toggle until set. Disclosures, links that earn commission, and aggressive offers have distinct reasons.
+- Ragebait uses author-only text for its lexical features. A contextual signal must precede automatic hiding. Replies, relationships, repetition, attributed quotations, and explicit prompts affect the decision. Ambiguous matches can collapse at higher sensitivity when the category allows it. The native timeline keeps its order. Reduced ranking applies in the ranking preview.
+- AI checks report disclosures separately from strong model signals. Desktop inference keeps one pipeline resident, limits pending jobs, and saves up to 2,000 raw scores. Short or unsupported text, uncertain results, failed downloads, and overdue jobs leave posts visible. The Edge Android package uses disclosure-based AI filtering.
+- AI and ragebait review supports restoring a post, confirming the classification, undoing a correction, and asking to see fewer close ragebait matches. Corrections work across tabs and service-worker restarts. Country and account exclusions retain priority.
+
+### Classification measurements
+
+The diagnostic suite has 72 scenario-written ragebait examples, 26 organic-ad examples, and 14 AI disclosure examples. The ragebait metrics below use 30 positive and 35 negative cases. Seven ambiguous cases have no binary label. The results measure these fixtures and do not estimate general X accuracy.
+
+| Auto-hide profile | Baseline TP/FP/TN/FN | Updated TP/FP/TN/FN | Baseline → updated F1 |
+| --- | --- | --- | --- |
+| Conservative | 1 / 0 / 35 / 29 | 14 / 0 / 35 / 16 | 0.065 → 0.636 |
+| Balanced | 2 / 2 / 33 / 28 | 16 / 0 / 35 / 14 | 0.118 → 0.696 |
+| Aggressive | 4 / 6 / 29 / 26 | 16 / 0 / 35 / 14 | 0.200 → 0.696 |
+
+Balanced precision and recall move from 50.0% and 6.7% to 100% and 53.3% on this fixture. The earlier rule hid a benign “Unpopular opinion” about exercise and a report quoting an inflammatory politician. The updated auto-hide profile leaves both visible, along with the seven ambiguous cases. False negatives include unsupported-language bait and harassment that avoids familiar direct-address or taunt patterns. The benchmark emits group statistics and individual case IDs for both hide and collapse.
+
+For organic promotions, the previous semantic rule recognized 3 of 10 disclosed or spam cases and flagged 8 of 16 benign cases. The new rule recognized 10 of 10 and flagged 0 of 16. Examples include preserving a shop recommendation, a product launch, and criticism of `#ad` disclosure rules. AI disclosure rules identified 3 of 3 explicit claims and flagged 0 of 11 discussion, editing, or other nondisclosure examples. The baseline scored 2 of 3 and flagged 2 nondisclosures.
+
+The pinned iSarcasmEval test sets provided 200 author-labeled English sarcastic examples, 200 Arabic sarcastic examples, and 49 expert-labeled English satire examples. Both versions preserved all of those labeled subsets in all three hide profiles. The English task sets overlap. These labels measure sarcasm and satire rather than ragebait intent. No independently labeled ragebait corpus of 1,000 examples was established. [SemEval task paper](https://aclanthology.org/2022.semeval-1.111/) · [Pinned test source and license](https://github.com/iabufarha/iSarcasmEval/tree/dfc708b53bde1bb571abfb5692f63231c2232195)
+
+The packaged WASM text model flagged 9 of 16 generated passages and 0 of 24 human passages at 0.98. Six passages fell into the ambiguous band, including two generated passages. Four Claude Opus 5 samples and two Qwen samples were among the misses. This sample includes academic, encyclopedic, and literary passages. It does not cover paraphrased or mixed authorship in production. The image smoke test evaluated four human-created inputs (a portrait, Earth photograph, spacecraft photograph, and diagram) at 0.96. Three had no detected evidence, and the Earth photograph was ambiguous. A missing photo failed independently. There is no image recall estimate from this sample. [TextSight corpus and terms](https://huggingface.co/datasets/textsightai/ai-text-detection-benchmark-2026/tree/423b1768f0827675295fd6dc3cd255ad2f411183) · [NASA portrait](https://commons.wikimedia.org/wiki/File:John_Glenn_at_the_Cape_in_1962.jpg) · [NASA horizon](https://commons.wikimedia.org/wiki/File:Earth_horizon_photo_by_Carpenter_on-board_Aurora_7.jpg) · [Webb image credits](https://commons.wikimedia.org/wiki/File:James_Webb_Space_Telescope_primary_mirror_captured_by_it_from_Lagrange_2_point.jpg) · [NASA diagram](https://commons.wikimedia.org/wiki/File:NASA-UltimaThule-Formation-Diagram-20190318.jpg)
+
+### Research and model selection
+
+- Bouncer independently runs contextual, text, and image detectors, tracks skipped and failed detector states, prioritizes posts near the viewport, and replays cached results. Contextual desktop classification can use a local generative model with structured category prompts. Its standard AI detectors call Imbue services, with a separate native iOS text path. X Algorithm’s earlier implementation used independent local classifiers but lacked a shared resource limit, durable score cache, and explicit handling of partial results. This update implements those architectural ideas locally. Bouncer is AGPL-3.0 and no code was incorporated. No comparable Bouncer accuracy result was measured. [Inspected Bouncer revision](https://github.com/imbue-ai/bouncer/tree/3f2524eef3c66d2db27e9e609fec5dc41d6bbecc)
+- Retained the existing pinned MIT TMR q8 text model (125,855,418 bytes) and Apache-2.0 Tamarillo image FP32 model (88,527,361 bytes). Existing thresholds and the 35-word minimum stay in place. The published image card reports sensitivity to X-like recompression. Evaluation here used the small X variant. Larger variants and video-frame inference need validated positive and negative test sets before adding bandwidth or CPU cost. [Pinned TMR model](https://huggingface.co/onnx-community/tmr-ai-text-detector-ONNX/tree/b9aa251e5bcda7e429fcc936767d921435945b60) · [Pinned Tamarillo model](https://huggingface.co/Tamarillo/ai-image-forensics-guard-tiny/tree/9f10e7139ec3d3a1a408ca1fd66b9a24e9600f9c)
+- The existing BGE Micro option produces sentence embeddings. Generic sentiment, toxicity, and sarcasm models target different labels from intentional engagement bait. No candidate neural model was run on the contextual fixture, so the release uses the lightweight rules for the contextual stage. [BGE Micro model card](https://huggingface.co/SmartComponents/bge-micro-v2)
+- C2PA verification requires a signed manifest and validation against the media and issuer. Provider watermarks such as SynthID cover supported model families. Missing credentials or a missing watermark give no basis for identifying authorship. The extension does not submit user media to verification services. Videos and GIFs are handled only through disclosures. [C2PA Content Credentials specification](https://spec.c2pa.org/specifications/specifications/2.5/specs/ContentCredentials.html) · [Google SynthID scope](https://support.google.com/gemini/answer/16722517?hl=en)
+
+### Performance and verification
+
+In the final runner, the text model took approximately 3.41 s to load. Batches of eight uncached text checks took 4.21–7.98 s of cumulative inference. The image model took approximately 1.80 s to load, with 2.05 s spent on four scored images and one failed request. After a full browser restart, four cached text outcomes returned without model loading or inference. The worker serializes model work and terminates when idle. Model process memory and inference on physical Android were not measured.
+
+The sequential 220-batch runs used the same Windows runner and processed 3,520 posts per version.
+
+| Measurement | Baseline | Updated |
+| --- | ---: | ---: |
+| Network transform average / p95 / maximum | 0.18 / 0.30 / 1.00 ms | 0.17 / 0.30 / 0.40 ms |
+| Fixture timeline median / p95 / maximum | 3.5 / 159.5 / 269.0 ms | 3.7 / 142.1 / 255.8 ms |
+| Recorded long tasks | 0 | 0 |
+| Page JavaScript heap change | −20.33 MB | +23.96 MB |
+| Blocked-country posts reaching the renderer | 0 | 0 |
+| AboutAccountQuery calls | 4 | 3 |
+
+The page heap is a before-and-after sample affected by garbage collection. The test does not establish steady-state memory or model memory. [Verification run](https://github.com/Maserbytes/x-algorithm/actions/runs/47108771131)
+
+The new regressions cover ad-only preferences, paid replacement and insertion modules, disclosure coverage, combined content and country filtering, and reversible corrections. The model suite exercises real WASM inference, a failed media request, a blocked cold download, cancellation, and persisted results after service-worker and browser restart. The existing clustering fixture uses fixed relative timestamps for a reproducible input order. The geographic performance test uses warmup and median samples with its existing throughput assertions.
+
+Authenticated Chrome DevTools confirmed that the updated build hydrated its country cache, reported 46 total pre-render removals during the live check, and performed both text and image inference with the existing preferences. The live removal total includes all enabled hard filters. The Chromium mobile stress fixture uses 4× CPU throttling. A physical Android device was unavailable.
+
 ## 1.3.0 — 2026-12-02
 
 Complete timeline filtering architecture rebuild: genuine pre-render network filtering, multi-level L1/L2/L3 country metadata cache, coordinated cross-tab lookup scheduler, and slim DOM companion layer.

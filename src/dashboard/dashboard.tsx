@@ -37,6 +37,7 @@ import {
   formatBlockedTimestamp,
 } from '../geo/blocked-log-utils';
 import { BUILTIN_TOPICS } from '../ml/topics-taxonomy';
+import { setNativeAds } from '../filters/promotion';
 import { RAGEBAIT_CATEGORIES } from '../presets/defaults';
 import { BipolarSlider } from '../ui/components/BipolarSlider';
 import { CountryPicker } from '../ui/components/CountryPicker';
@@ -974,7 +975,7 @@ function DashboardApp() {
               <div>
                 <h2 class="xa-card-title">Semantic Ragebait & Manipulation Shield</h2>
                 <p class="xa-card-desc" style={{ marginBottom: 0 }}>
-                  User-controlled sensitivity and action per category. Distinguishes satire, humor, and reasoned criticism from outrage bait.
+                  Choose a sensitivity and action for each category. The native X timeline supports collapse and hide. Reduced ranking applies to the local ranking preview.
                 </p>
               </div>
               <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
@@ -1046,7 +1047,7 @@ function DashboardApp() {
                           }}
                         >
                           <option value="none">No filtering</option>
-                          <option value="demote">Reduced ranking</option>
+                          <option value="demote">Reduced ranking in preview</option>
                           <option value="collapse">Collapse post</option>
                           <option value="hide">Hide completely</option>
                         </select>
@@ -1176,10 +1177,10 @@ function DashboardApp() {
                   [
                     ['hideSpoilers', 'Hide Spoilers'],
                     ['hideGiveaways', 'Hide Giveaways & Contests'],
-                    ['hideAdsPromotions', 'Hide Ads & Promotional Content'],
+                    ['hideAdsPromotions', 'Hide Paid Ads on X'],
                     ['hideRepetitiveMemes', 'Hide Repetitive Memes'],
                     ['hideSuspectedAiSpam', 'Hide Suspected AI Engagement Spam'],
-                    ['hideAiGeneratedContent', 'Hide Likely AI-Generated Text and Images'],
+                    ['hideAiGeneratedContent', 'Hide AI-Generated Content'],
                   ] as Array<[keyof UserPreferences['filters'], string]>
                 ).map(([fk, flabel]) => (
                   <label key={fk} class="xa-check-row">
@@ -1190,7 +1191,9 @@ function DashboardApp() {
                         void commitPrefs({
                           ...prefs,
                           activePresetId: 'custom',
-                          filters: { ...prefs.filters, [fk]: (e.target as HTMLInputElement).checked },
+                          filters: fk === 'hideAdsPromotions'
+                            ? setNativeAds(prefs.filters, (e.target as HTMLInputElement).checked)
+                            : { ...prefs.filters, [fk]: (e.target as HTMLInputElement).checked },
                         })
                       }
                     />

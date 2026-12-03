@@ -130,6 +130,39 @@ describe('v1.3.0 L1 Country Cache', () => {
 });
 
 describe('v1.3.0 Pre-Render Network Transformer', () => {
+  it('removes wrapper-marked paid placements from replacement modules and insertions', () => {
+    const cache = new L1CountryCache(100);
+    const config = extractPreRenderConfig(createDefaultPreferences(), 1);
+    const payload = buildTimelinePayload({ cursor: null, nextCursor: 'next', tweets: [], terminated: false });
+    const makeItem = (id: string) => buildGraphqlEntry({ id, authorId: '10', handle: 'test_author', text: 'Fixture' }).content.itemContent;
+    const promotedMetadata = { impressionId: 'fixture' };
+    const authorless = { tweet_results: { result: { rest_id: '10031', legacy: { full_text: 'Paid without a known author' } } } };
+    payload.data.home.home_timeline_urt.instructions.push(
+      { type: 'TimelinePinEntry', entry: { entryId: 'paid_pin', promotedMetadata, content: { itemContent: authorless } } },
+      {
+        type: 'TimelineReplaceEntry',
+        entry: { entryId: 'replacement', content: { items: [
+          { entryId: 'paid_replacement', promotedMetadata, item: { itemContent: makeItem('10032') } },
+          { entryId: 'organic_replacement', item: { itemContent: makeItem('10033') } },
+        ] } },
+      },
+      {
+        type: 'TimelineAddToModule',
+        moduleItems: [
+          { entryId: 'paid_insertion', item: { promotedMetadata, itemContent: makeItem('10034') } },
+          { entryId: 'organic_insertion', item: { itemContent: makeItem('10035') } },
+        ],
+      },
+    );
+    const result = transformTimelinePayload({ payload, source: 'for_you', opName: 'HomeTimeline', config, cache, now: Date.now() });
+    const instructions = result.payload.data.home.home_timeline_urt.instructions;
+    expect(instructions.some((row: any) => row.type === 'TimelinePinEntry')).toBe(false);
+    expect(instructions.find((row: any) => row.type === 'TimelineReplaceEntry').entry.content.items.map((item: any) => item.entryId))
+      .toEqual(['organic_replacement']);
+    expect(instructions.find((row: any) => row.type === 'TimelineAddToModule').moduleItems.map((item: any) => item.entryId))
+      .toEqual(['organic_insertion']);
+  });
+
   it('filters TimelineAddEntries, modules, reposts, quotes, pins, replacements, and preserves cursors', () => {
     const now = Date.now();
     const prefs = createDefaultPreferences();
@@ -1315,24 +1348,34 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
       authors: [{ id: String(500_000 + (i % 2_000)), handle: `evicted_lk_${i % 2_000}` }],
     }));
 
-    const tL1Start = performance.now();
-    for (const p of testBatch) evaluatePostPreRender(p, cfg, l1, now, null);
-    const tL1Ms = performance.now() - tL1Start;
-
     const hitBatch = Array.from({ length: 20_000 }, (_, i) => ({
       id: `h_${i}`,
       authors: [{ id: String(200_000 + (i % 2_000)), handle: `jp_keep_${i % 2_000}` }],
     }));
-    const tL1HitStart = performance.now();
-    for (const p of hitBatch) evaluatePostPreRender(p, cfg, l1, now, null);
-    const tL1HitMs = performance.now() - tL1HitStart;
-
-    const tL0Start = performance.now();
-    let l0BlockedHits = 0;
-    for (const p of testBatch) {
-      if (evaluatePostPreRender(p, cfg, l1, now, largeL0).verdict === 'block_country') l0BlockedHits++;
+    const variants = [
+      { posts: testBatch, blocked: null, times: [] as number[], hits: [] as number[] },
+      { posts: hitBatch, blocked: null, times: [] as number[], hits: [] as number[] },
+      { posts: testBatch, blocked: largeL0, times: [] as number[], hits: [] as number[] },
+    ];
+    // Warm each code path and rotate the measurement order across trials.
+    for (let trial = -1; trial < 7; trial++) {
+      for (let offset = 0; offset < variants.length; offset++) {
+        const sample = variants[(trial + 1 + offset) % variants.length]!;
+        const start = performance.now();
+        let hits = 0;
+        for (const post of sample.posts) {
+          if (evaluatePostPreRender(post, cfg, l1, now, sample.blocked).verdict === 'block_country') hits++;
+        }
+        if (trial < 0) continue;
+        sample.times.push(performance.now() - start);
+        sample.hits.push(hits);
+      }
     }
-    const tL0Ms = performance.now() - tL0Start;
+    const medians = variants.map(({ times }) => times.sort((a, b) => a - b)[3]!);
+    const tL1Ms = medians[0]!;
+    const tL1HitMs = medians[1]!;
+    const tL0Ms = medians[2]!;
+    const l0BlockedHits = Math.min(...variants[2]!.hits);
 
     console.info(
       `[L0 BENCHMARK] 20k posts (50k L0 / 10k L1): withL0=${tL0Ms.toFixed(2)}ms (caught=${l0BlockedHits}), L1Hit=${tL1HitMs.toFixed(2)}ms, L1Miss=${tL1Ms.toFixed(2)}ms`,
