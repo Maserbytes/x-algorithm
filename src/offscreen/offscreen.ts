@@ -15,16 +15,23 @@ const timeoutBackoff = new Map<string, number>();
 let worker: Worker | undefined;
 let active: Job | undefined;
 let activeDetector: AiDetectorKind | undefined;
+let idleReleaseId: string | undefined;
+let workerReleased = false;
+const IDLE_RELEASE_MS = 45_000;
+const IDLE_TERMINATE_MS = 90_000;
+const RELEASE_TIMEOUT_MS = 5_000;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let releaseTimer: ReturnType<typeof setTimeout> | undefined;
 
 function finish(response: unknown, restart = false): void {
   clearTimeout(timer);
   clearTimeout(releaseTimer);
+  idleReleaseId = undefined;
   if (restart) {
     worker?.terminate();
     worker = undefined;
     activeDetector = undefined;
+    workerReleased = false;
   }
   const job = active;
   active = undefined;
@@ -33,7 +40,7 @@ function finish(response: unknown, restart = false): void {
 }
 
 function dispatch(): void {
-  if (active) return;
+  if (active || idleReleaseId) return;
   clearTimeout(timer);
   clearTimeout(releaseTimer);
   const now = Date.now();
@@ -65,12 +72,19 @@ function dispatch(): void {
         worker = instance;
         activeDetector = undefined;
         instance.onmessage = (event) => {
-          if (worker === instance && active?.id === event.data?.id) finish(event.data);
+          if (worker !== instance || typeof event.data?.id !== 'string') return;
+          if (event.data.id === idleReleaseId) {
+            workerReleased = event.data.ok === true;
+            finish(event.data, !workerReleased);
+          } else if (event.data.id === active?.id) {
+            finish(event.data);
+          }
         };
         instance.onerror = () => {
           if (worker === instance) finish({ ok: false, status: 'failed', error: 'Local model worker failed' }, true);
         };
       }
+      workerReleased = false;
       if (detector) activeDetector = detector;
       timer = setTimeout(() => {
         if (detector) timeoutBackoff.set(detector, Date.now() + 60_000);
@@ -83,18 +97,28 @@ function dispatch(): void {
     }
     return;
   }
-  if (worker) {
+  if (worker && !workerReleased) {
     releaseTimer = setTimeout(() => {
-      if (!active && !queue.length && worker) {
-        activeDetector = undefined;
-        worker.postMessage({ type: 'release_ai', id: `release-${Date.now()}` } satisfies WorkerRequest);
+      if (active || queue.length || !worker) return;
+      // Release both model types before admitting another job into this worker.
+      // In particular, asynchronous ONNX disposal can overlap a new allocation
+      // if release is sent as an untracked message.
+      activeDetector = undefined;
+      idleReleaseId = crypto.randomUUID();
+      timer = setTimeout(() => finish({ ok: false }, true), RELEASE_TIMEOUT_MS);
+      try {
+        worker.postMessage({ type: 'release_ai', id: idleReleaseId } satisfies WorkerRequest);
+      } catch {
+        finish({ ok: false }, true);
       }
-    }, 45_000);
+    }, IDLE_RELEASE_MS);
+  } else if (worker) {
     timer = setTimeout(() => {
       worker?.terminate();
       worker = undefined;
       activeDetector = undefined;
-    }, 90_000);
+      workerReleased = false;
+    }, IDLE_TERMINATE_MS - IDLE_RELEASE_MS);
   }
 }
 

@@ -1,0 +1,37 @@
+# X Algorithm engineering journal
+
+## Checkpoint 1 — 2026-12-03
+
+**Protected baseline:** `2e7630e682d4be3f5f2e5698a648e50d7b54661d` on `feat/v1.3.0-architecture-rebuild`. Work goes on `dot/autonomous-optimization`. No merges or releases.
+
+### Constraints and architecture
+
+- Protect country/account identity decisions before rendering: the MAIN world uses the L0 blocked-ID layer and L1 country metadata, while the background service worker keeps the L2 database/mirror and coordinates native-compatible rate-limited lookups. The isolated DOM layer handles fallback and late metadata. Content and neural results must not restore hard-blocked cards.
+- Disclosures and deterministic ad/content signals are distinct from neural classification. The desktop offscreen worker serializes local text/image detection and optional semantic embeddings. Text is English-only and minimum-length gated; the image model reads the X CDN small photo variant before a 224×224 crop. Edge Android feed classification is disclosure/rules-only; the dashboard can still run an explicitly requested local embedding benchmark in its own worker.
+- Preserve thresholds, optional features, existing databases/settings, privacy, Chrome/Edge/Edge Android compatibility, and native scrolling. No new permissions, external inference, or rate-limit workarounds. Use the cloud for build/test; do not spend a Codex run on routine work.
+
+### Verification
+
+| Check | Baseline | Checkpoint |
+| --- | --- | --- |
+| TypeScript | Pass | Pass |
+| Vitest | 55/55 | 58/58, including new worker lifecycle regressions |
+| Build, package, ZIP integrity | Desktop and Android built and packaged | Desktop and Android built and packaged |
+| Content benchmark | Ran | Ran; content scoring code unchanged |
+| Browser E2E, stress, end-to-end model suite | Could not run here | Not qualified; no browser-based performance claim |
+
+The cloud execution environment exposed 9 logical CPUs, about 9.7 GiB reported memory, Node 24.22.3, and no visible GPU device. The system Chromium launcher was incomplete. A downloaded, version-matched Chrome for Testing binary ran its version check, but the execution environment denied the browser's required socket operation, including on the approved execution path. No changes to the browser or host security were made. No authenticated X, Windows low-end, or physical Android validation was performed. The built country/DOM entry points are byte-identical to baseline at this checkpoint.
+
+### Findings and decisions
+
+1. **Fix worker lifecycle before adding acceleration.** A fake-clock test reproduced dispatch of new inference while a previous ONNX session was being disposed at the 45-second idle boundary. The offscreen scheduler now waits for the release acknowledgement; a hung or failed release terminates the worker and allows fresh work to proceed. A successful release keeps the worker idle for another 45 seconds before termination. Test coverage includes a delayed release, idle termination without repeat release, and a hung release with late replies from the discarded worker. This is a correctness/resource-overlap fix, not a measured inference speedup.
+2. **No live batching change.** Reproduce with `node scripts/bench-image-kernel.mjs /path/to/model.onnx`. Download the exact [pinned FP32 ONNX weights](https://huggingface.co/Tamarillo/ai-image-forensics-guard-tiny/resolve/9f10e7139ec3d3a1a408ca1fd66b9a24e9600f9c/onnx/model.onnx). CPU-only Node WASM, one thread, fixed preprocessed synthetic tensors, six warm runs per shape in rotated order. Session init after the file read: 1.46 s. First inference: 544 ms. Warm batch medians: 504 ms for one, 951 ms for two (476 ms/image), 1,967 ms for four (492 ms/image). First-input logits matched across these shapes. The Node process peak RSS across all shapes was ~733 MiB, not browser or incremental WASM memory. The ~6% median throughput gain for batch two does not justify nearly doubling time to return the first result on this evidence. This excludes network, decoding, preprocessing, disk-cache behavior, Chrome worker overhead and real feed load; it does not validate the reported Windows latency or detection quality.
+3. **Do not enable threads or WebGPU by default yet.** [ONNX Runtime's Web guidance](https://onnxruntime.ai/docs/tutorials/web/env-flags-and-session-options.html) requires cross-origin isolation for browser WASM threads. A Node WASM probe worked at one thread, but the multi-thread paths failed on runtime loading; this is an environment/runtime setup failure, not a speed comparison. Before any production change, verify isolation, asset loading/CORS, CPU contention and one-thread fallback in a real extension context. For WebGPU, require adapter/session success and actual latency/score comparisons; no compatibility claims from CPU-only execution.
+4. **Do not shrink the Android bundle by stripping shared ORT assets.** A build experiment reduced the archive from 27.06 to 6.69 MiB, but source review found the Android dashboard's manual neural embedding benchmark points to `ort/`. The experiment was reverted rather than removing a feature. A future packaging change needs a direct smoke test for that dashboard path.
+5. **Separate accuracy from latency.** The [pinned model family card](https://huggingface.co/Tamarillo/ai-image-forensics-guard-tiny) reports material degradation on recompressed media. Its published results are not independent evidence for X Algorithm's higher threshold. [Bouncer](https://github.com/imbue-ai/bouncer) shows how a competitor separates semantic filtering and dedicated detection, with optional model backends. Its repository is AGPL-3.0; no code was reused. Treat the product as inspiration, not a locally matched performance comparison.
+
+### Next passes
+
+- Evaluate the exact image model and one small license-compatible candidate on labeled public images with source identity tracked across controls and recompression; include photos, digital/human artwork, screenshots and mixed/edited images. Mark uncertain labels and report abstentions. Keep candidate tuning separate from the held-out comparison. Keep original model/threshold as default until the evidence supports a change.
+- Benchmark a fresh extension profile, local asset cache, and resident model separately on supported real hardware. Report download/worker startup/preprocessing/queueing/inference independently. Test throughput together with time to first result, peak memory, and scrolling responsiveness with an extension-disabled control.
+- Before release candidacy, run fixture E2E/stress/model suites, browser restarts, and live authenticated scrolling/original country exclusions on approved hardware. Physical Android remains a separate check. No model-weight or country-filter change is in this checkpoint.
