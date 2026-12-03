@@ -1,5 +1,5 @@
-import type { FilteredPostRecord } from '../types/domain';
-import { COUNTRIES, formatGeoProvenanceLabel } from './countries';
+import type { FilteredPostRecord, GeoMetadata, PostCandidate } from '../types/domain';
+import { COUNTRIES, formatGeoProvenanceLabel, relatedLocationAuthors } from './countries';
 
 export function formatBlockedStageLabel(stage?: FilteredPostRecord['blockedStage']): string {
   switch (stage) {
@@ -8,9 +8,56 @@ export function formatBlockedStageLabel(stage?: FilteredPostRecord['blockedStage
     case 'fallback':
       return 'Fallback hidden';
     case 'pre_render':
-    default:
       return 'Pre-render stripped';
+    default:
+      return 'Stage not recorded';
   }
+}
+
+export function hasRecordedLocation(rec: FilteredPostRecord): boolean {
+  // Explicit null is a captured unknown, not permission to attach current data.
+  return rec.matchedLocationCode !== undefined || rec.matchedLocationLabel !== undefined ||
+    rec.matchedProvenance !== undefined;
+}
+
+export function preserveRecordedCountryAudit(
+  existing: FilteredPostRecord, incoming: FilteredPostRecord,
+): boolean {
+  return existing.category === 'country' && incoming.category === 'country' &&
+    Boolean(existing.blockedStage || hasRecordedLocation(existing)) &&
+    !incoming.blockedStage && !hasRecordedLocation(incoming);
+}
+
+// Enrichment of legacy records is viewer-only. Never persist current cache data
+// as historical evidence, and never pair a quote/repost handle with the outer ID.
+export function enrichCountryAuditRecord(
+  rec: FilteredPostRecord,
+  post: PostCandidate | undefined,
+  lookup: (accountId: string, handle: string) =>
+    Pick<GeoMetadata, 'handle' | 'code' | 'label' | 'provenance'> | null,
+): FilteredPostRecord {
+  const normalize = (value: string | undefined) => (value ?? '').replace(/^@/, '').toLowerCase();
+  const reasonMention = rec.reasons.map((reason) => /\(@([a-z0-9_]{1,15})\)/i.exec(reason)?.[1]).find(Boolean);
+  const matchedHandle = normalize(rec.matchedHandle || reasonMention || rec.authorHandle);
+  let cachedGeo: ReturnType<typeof lookup> = null;
+  if (post && matchedHandle && !hasRecordedLocation(rec)) {
+    const author = [{ id: post.authorId, handle: post.authorHandle }, ...relatedLocationAuthors(post)]
+      .find(({ handle }) => normalize(handle) === matchedHandle);
+    const hit = author && lookup(author.id, matchedHandle);
+    if (hit && normalize(hit.handle) === matchedHandle && (hit.code || hit.label)) cachedGeo = hit;
+  }
+  return {
+    ...rec,
+    authorName: rec.authorName || post?.authorName,
+    textSnippet: rec.textSnippet || post?.text?.replace(/\s+/g, ' ').trim().slice(0, 220) || undefined,
+    matchedHandle: matchedHandle || rec.authorHandle,
+    ...(cachedGeo ? {
+      locationFromCurrentCache: true,
+      matchedLocationCode: cachedGeo.code,
+      matchedLocationLabel: cachedGeo.label,
+      matchedProvenance: cachedGeo.provenance,
+    } : {}),
+  };
 }
 
 export function formatBlockedLocationSummary(rec: FilteredPostRecord): {
@@ -42,7 +89,8 @@ export function formatBlockedLocationSummary(rec: FilteredPostRecord): {
 
   return {
     locationText,
-    provenanceText: formatGeoProvenanceLabel(rec.matchedProvenance ?? 'unknown'),
+    provenanceText: (rec.locationFromCurrentCache ? 'Current cache: ' : '') +
+      formatGeoProvenanceLabel(rec.matchedProvenance ?? 'unknown'),
     matchedHandle,
     isDifferentAccount: Boolean(matchedHandle && authorHandle && matchedHandle !== authorHandle),
   };

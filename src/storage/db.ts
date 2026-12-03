@@ -7,6 +7,7 @@ import {
   preferredGeo,
   reconcileGeoMetadata,
 } from '../geo/countries';
+import { preserveRecordedCountryAudit } from '../geo/blocked-log-utils';
 import type { CompactL1Tuple } from '../geo/country-cache';
 import type {
   AccountProfile,
@@ -856,7 +857,8 @@ export async function saveFilteredLog(records: FilteredPostRecord[]): Promise<vo
     const existing = await reqPromise<FilteredPostRecord | undefined>(store.get(rec.postId));
     if (
       existing &&
-      (LOG_CATEGORY_PRIORITY[existing.category] ?? 0) > (LOG_CATEGORY_PRIORITY[rec.category] ?? 0)
+      ((LOG_CATEGORY_PRIORITY[existing.category] ?? 0) > (LOG_CATEGORY_PRIORITY[rec.category] ?? 0) ||
+        preserveRecordedCountryAudit(existing, rec))
     ) {
       continue;
     }

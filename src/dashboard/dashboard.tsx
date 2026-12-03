@@ -868,7 +868,7 @@ function DashboardApp() {
                   {(() => {
                     const q = countryBlockedQuery.trim().toLowerCase();
                     const filtered = countryBlockedPosts.filter((rec) => {
-                      if (countryBlockedStage !== 'all' && (rec.blockedStage || 'pre_render') !== countryBlockedStage) {
+                      if (countryBlockedStage !== 'all' && rec.blockedStage !== countryBlockedStage) {
                         return false;
                       }
                       if (!q) return true;

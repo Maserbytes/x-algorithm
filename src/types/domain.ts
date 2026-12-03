@@ -465,6 +465,8 @@ export interface FilteredPostRecord {
   matchedLocationCode?: string | null;
   matchedLocationLabel?: string | null;
   matchedProvenance?: GeoProvenance;
+  /** Viewer-only enrichment for legacy rows; never written as audit evidence. */
+  locationFromCurrentCache?: boolean;
   blockedStage?: 'pre_render' | 'dom_live' | 'fallback';
 }
 

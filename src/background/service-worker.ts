@@ -1,3 +1,4 @@
+import { enrichCountryAuditRecord, hasRecordedLocation } from '../geo/blocked-log-utils';
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
 import {
   aiInputKey,
@@ -1833,31 +1834,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         .filter((r) => r.category === 'country')
         .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
       const sliced = countryOnly.slice(0, limit);
-      const missingTextIds = sliced.filter((r) => !r.textSnippet).map((r) => r.postId);
+      const lookupIds = sliced.filter((rec) => !rec.textSnippet || !hasRecordedLocation(rec)).map((rec) => rec.postId);
       const postLookup = new Map<string, PostCandidate>();
-      if (missingTextIds.length) {
-        const foundPosts = await getPostsById(missingTextIds).catch(() => []);
+      if (lookupIds.length) {
+        const foundPosts = await getPostsById(lookupIds).catch(() => []);
         for (const post of foundPosts) {
           if (post) postLookup.set(post.id, post);
         }
       }
-      const enriched = sliced.map((rec) => {
-        const post = postLookup.get(rec.postId);
-        const reasonMention = rec.reasons.map((r) => /\(@([a-z0-9_]{1,15})\)/i.exec(r)?.[1]).find(Boolean);
-        const matchHandle = (rec.matchedHandle || reasonMention || rec.authorHandle || '').toLowerCase();
-        const cachedGeo = !rec.matchedLocationLabel && matchHandle ? swL1Cache.get(post?.authorId, matchHandle) : null;
-        const snippet = rec.textSnippet || (post?.text ? (post.text.replace(/\s+/g, ' ').trim().slice(0, 220)) : '');
-        return {
-          ...rec,
-          authorName: rec.authorName || post?.authorName,
-          textSnippet: snippet || undefined,
-          matchedHandle: matchHandle || rec.authorHandle,
-          matchedLocationCode: rec.matchedLocationCode ?? cachedGeo?.code ?? null,
-          matchedLocationLabel: rec.matchedLocationLabel ?? cachedGeo?.label ?? null,
-          matchedProvenance: rec.matchedProvenance ?? cachedGeo?.provenance,
-          blockedStage: rec.blockedStage ?? 'pre_render',
-        };
-      });
+      const enriched = sliced.map((rec) =>
+        enrichCountryAuditRecord(rec, postLookup.get(rec.postId), (id, handle) => swL1Cache.get(id, handle)),
+      );
       return { ok: true, totalCount: countryOnly.length, items: enriched };
     }
 
