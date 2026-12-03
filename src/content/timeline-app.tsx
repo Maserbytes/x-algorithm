@@ -322,6 +322,11 @@ function primaryTweetText(article: HTMLElement, quote: HTMLElement | null): HTML
     .find((node) => !quote?.contains(node));
 }
 
+function articlePhotos(article: HTMLElement, quote: HTMLElement | null): HTMLImageElement[] {
+  return Array.from(article.querySelectorAll<HTMLImageElement>('img[src*="pbs.twimg.com/media/"]'))
+    .filter((image) => !quote?.contains(image) && !image.closest('[data-testid="videoPlayer"], [data-testid="card.wrapper"]')).slice(0, 4);
+}
+
 function hasAiLabel(article: HTMLElement, quote: HTMLElement | null): boolean {
   return Array.from(article.querySelectorAll<HTMLElement>('[aria-label], span')).some(
     (element) =>
@@ -948,9 +953,8 @@ function evaluateSingleArticle(
   const authorText = primaryTweetText(article, quoteCard);
   const textSample = authorText?.textContent || '';
   const quoteText = quoteCard?.querySelector('[data-testid="tweetText"]')?.textContent?.trim() ?? '';
-  const photos = Array.from(article.querySelectorAll<HTMLImageElement>('img[src*="pbs.twimg.com/media/"]'))
-    .filter((image) => !quoteCard?.contains(image) && !image.closest('[data-testid="videoPlayer"], [data-testid="card.wrapper"]')).slice(0, 4);
-  const mediaSignature = prefs?.filters.hideAiGeneratedContent ? photos.map((image) => image.src).join('|') : '';
+  const photos = prefs && neuralAiEnabled(prefs.filters) ? articlePhotos(article, quoteCard) : undefined;
+  const mediaSignature = photos?.map((image) => image.src).join('|') ?? '';
   const sig = `${id}|${primaryId}|${handle}|${quote?.id ?? ''}|${quoteId}|${quote?.handle ?? ''}|${repostId}|${repostHandle ?? ''}|${source}|${hashText(textSample)}|${hashText(quoteText)}|${authorText?.lang ?? ''}|${mediaSignature}|${aiLabel ? 1 : 0}|${promoted ? 1 : 0}`;
 
   const prev = cardStates.get(article);
@@ -974,7 +978,7 @@ function evaluateSingleArticle(
   const post =
     prev?.sig === sig
       ? prev.post
-      : parseArticle(article, source, id, handle, promoted, aiLabel, quote, repostHandle, authorText, quoteText, photos);
+      : parseArticle(article, source, id, handle, promoted, aiLabel, quote, repostHandle, authorText, quoteText, photos ?? articlePhotos(article, quoteCard));
   const related = relatedLocationAuthors(post);
   const authors = [
     { id: post.authorId, handle: post.authorHandle },

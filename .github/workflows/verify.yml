@@ -28,6 +28,18 @@ jobs:
       - run: npm run test:stress
         if: ${{ !cancelled() }}
 
+      - name: Run baseline stress on the same runner
+        if: ${{ !cancelled() && !contains(github.event.head_commit.message, 'Reproduce') }}
+        shell: pwsh
+        run: |
+          git fetch --depth=1 origin 8b208c0e9e40cc89b51cc7c5dd247a8a0d1ce314
+          git worktree add --detach baseline-run 8b208c0e9e40cc89b51cc7c5dd247a8a0d1ce314
+          Push-Location baseline-run
+          npm ci
+          npm run build
+          npm run test:stress
+          Pop-Location
+
       - name: Reproduce organic ad gate bug at baseline
         if: ${{ contains(github.event.head_commit.message, 'Reproduce') }}
         shell: bash
@@ -52,5 +64,6 @@ jobs:
       - run: npx playwright install chromium
       - run: npm run build
       - run: npm run test:models
+
 
 

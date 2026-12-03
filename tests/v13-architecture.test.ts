@@ -1371,7 +1371,10 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
         sample.hits.push(hits);
       }
     }
-    const [tL1Ms, tL1HitMs, tL0Ms] = variants.map(({ times }) => times.sort((a, b) => a - b)[3]!);
+    const medians = variants.map(({ times }) => times.sort((a, b) => a - b)[3]!);
+    const tL1Ms = medians[0]!;
+    const tL1HitMs = medians[1]!;
+    const tL0Ms = medians[2]!;
     const l0BlockedHits = Math.min(...variants[2]!.hits);
 
     console.info(
@@ -1379,8 +1382,8 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
     );
     expect(isL0CodeExcluded('LK', prefs.country)).toBe(true);
     expect(l0BlockedHits).toBe(20_000);
-    expect(tL0Ms!).toBeLessThan(tL1HitMs!);
-    expect(tL0Ms!).toBeLessThan(tL1Ms!);
-    expect(tL0Ms!).toBeLessThan(600);
+    expect(tL0Ms).toBeLessThan(tL1HitMs);
+    expect(tL0Ms).toBeLessThan(tL1Ms);
+    expect(tL0Ms).toBeLessThan(600);
   });
 });
