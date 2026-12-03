@@ -1,0 +1,445 @@
+{
+  "fp32": {
+    "sha256": "6e2d9fb000bcbd1552c7cdb719d8e5fdf378a589c7f56ad391808537c6aac832",
+    "modelBytes": 88527361,
+    "sessionMs": 1845.050663,
+    "warmMedianMs": 661.3409140000003,
+    "warmP95Ms": 970.6602100000018,
+    "threshold": 0.912,
+    "testPhotos": 18,
+    "positive_recall": {
+      "diffusiondb:jpeg45": {
+        "total": 32,
+        "flagged": 8
+      },
+      "diffusiondb:source": {
+        "total": 32,
+        "flagged": 7
+      },
+      "pamela-art:jpeg45": {
+        "total": 12,
+        "flagged": 1
+      },
+      "pamela-art:source": {
+        "total": 12,
+        "flagged": 1
+      },
+      "pamela-photorealism:jpeg45": {
+        "total": 12,
+        "flagged": 4
+      },
+      "pamela-photorealism:source": {
+        "total": 12,
+        "flagged": 3
+      }
+    },
+    "test_false_positives": {
+      "commons-architecture:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-architecture:source": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-food:jpeg45": {
+        "total": 6,
+        "flagged": 2
+      },
+      "commons-food:source": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-landscape:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-landscape:source": {
+        "total": 6,
+        "flagged": 0
+      }
+    },
+    "heldout_originals_with_any_false_positive": 2
+  },
+  "int8": {
+    "sha256": "d0eced92c7be57954e8ec3258b86f9f85218e3ee7b4d72e66e16a2022bd57724",
+    "modelBytes": 25241820,
+    "sessionMs": 889.7003870000001,
+    "warmMedianMs": 393.0810619999975,
+    "warmP95Ms": 512.500336000001,
+    "threshold": 0.908,
+    "testPhotos": 18,
+    "positive_recall": {
+      "diffusiondb:jpeg45": {
+        "total": 32,
+        "flagged": 9
+      },
+      "diffusiondb:source": {
+        "total": 32,
+        "flagged": 7
+      },
+      "pamela-art:jpeg45": {
+        "total": 12,
+        "flagged": 1
+      },
+      "pamela-art:source": {
+        "total": 12,
+        "flagged": 1
+      },
+      "pamela-photorealism:jpeg45": {
+        "total": 12,
+        "flagged": 4
+      },
+      "pamela-photorealism:source": {
+        "total": 12,
+        "flagged": 2
+      }
+    },
+    "test_false_positives": {
+      "commons-architecture:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-architecture:source": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-food:jpeg45": {
+        "total": 6,
+        "flagged": 2
+      },
+      "commons-food:source": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-landscape:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-landscape:source": {
+        "total": 6,
+        "flagged": 0
+      }
+    },
+    "heldout_originals_with_any_false_positive": 2
+  },
+  "pe-tiny": {
+    "sha256": "87cf796d2ca7cd20039e17c4be40ff4559f58d16d29410e38e3fb8234e60c10e",
+    "modelBytes": 12509961,
+    "sessionMs": 929.525095,
+    "warmMedianMs": 198.83110499999748,
+    "warmP95Ms": 246.28969799999686,
+    "threshold": 0.955,
+    "testPhotos": 18,
+    "positive_recall": {
+      "diffusiondb:jpeg45": {
+        "total": 32,
+        "flagged": 0
+      },
+      "diffusiondb:source": {
+        "total": 32,
+        "flagged": 0
+      },
+      "pamela-art:jpeg45": {
+        "total": 12,
+        "flagged": 0
+      },
+      "pamela-art:source": {
+        "total": 12,
+        "flagged": 0
+      },
+      "pamela-photorealism:jpeg45": {
+        "total": 12,
+        "flagged": 0
+      },
+      "pamela-photorealism:source": {
+        "total": 12,
+        "flagged": 1
+      }
+    },
+    "test_false_positives": {
+      "commons-architecture:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-architecture:source": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-food:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-food:source": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-landscape:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-landscape:source": {
+        "total": 6,
+        "flagged": 0
+      }
+    },
+    "heldout_originals_with_any_false_positive": 0
+  },
+  "pe-small": {
+    "sha256": "7c65b8ec821821c298e995db8e2efffe31b4b2293fc72f7be2c7af2432ce9d91",
+    "modelBytes": 47477440,
+    "sessionMs": 1290.825906,
+    "warmMedianMs": 685.2994099999996,
+    "warmP95Ms": 1151.3511430000071,
+    "threshold": 0.929,
+    "testPhotos": 18,
+    "positive_recall": {
+      "diffusiondb:jpeg45": {
+        "total": 32,
+        "flagged": 4
+      },
+      "diffusiondb:source": {
+        "total": 32,
+        "flagged": 9
+      },
+      "pamela-art:jpeg45": {
+        "total": 12,
+        "flagged": 0
+      },
+      "pamela-art:source": {
+        "total": 12,
+        "flagged": 0
+      },
+      "pamela-photorealism:jpeg45": {
+        "total": 12,
+        "flagged": 0
+      },
+      "pamela-photorealism:source": {
+        "total": 12,
+        "flagged": 2
+      }
+    },
+    "test_false_positives": {
+      "commons-architecture:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-architecture:source": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-food:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-food:source": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-landscape:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-landscape:source": {
+        "total": 6,
+        "flagged": 0
+      }
+    },
+    "heldout_originals_with_any_false_positive": 0
+  },
+  "gpttrace": {
+    "sha256": "9eeafb1e166965d02071f276effe2e054162908e9ff2896fd557a6768ca5e452",
+    "modelBytes": 23860732,
+    "sessionMs": 924.492901,
+    "warmMedianMs": 1127.9893000000156,
+    "warmP95Ms": 1897.420603999999,
+    "threshold": 0.388,
+    "testPhotos": 18,
+    "positive_recall": {
+      "diffusiondb:jpeg45": {
+        "total": 32,
+        "flagged": 27
+      },
+      "diffusiondb:source": {
+        "total": 32,
+        "flagged": 31
+      },
+      "pamela-art:jpeg45": {
+        "total": 12,
+        "flagged": 3
+      },
+      "pamela-art:source": {
+        "total": 12,
+        "flagged": 8
+      },
+      "pamela-photorealism:jpeg45": {
+        "total": 12,
+        "flagged": 8
+      },
+      "pamela-photorealism:source": {
+        "total": 12,
+        "flagged": 11
+      }
+    },
+    "test_false_positives": {
+      "commons-architecture:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-architecture:source": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-food:jpeg45": {
+        "total": 6,
+        "flagged": 2
+      },
+      "commons-food:source": {
+        "total": 6,
+        "flagged": 1
+      },
+      "commons-landscape:jpeg45": {
+        "total": 6,
+        "flagged": 0
+      },
+      "commons-landscape:source": {
+        "total": 6,
+        "flagged": 0
+      }
+    },
+    "heldout_originals_with_any_false_positive": 2
+  },
+  "tamarilloAtDeployedThreshold": {
+    "fp32": {
+      "sha256": "6e2d9fb000bcbd1552c7cdb719d8e5fdf378a589c7f56ad391808537c6aac832",
+      "modelBytes": 88527361,
+      "sessionMs": 1841.7756459999998,
+      "processorLoadMs": 4.756472000000031,
+      "processPeakRssKiB": 720756,
+      "threshold": 0.96,
+      "firstInferenceMs": 697.3265120000001,
+      "warmMedianMs": 701.6095610000002,
+      "warmP95Ms": 1165.9566990000021,
+      "preprocessMedianMs": 26.3438900000001,
+      "jpeg45": {
+        "tp": 0,
+        "fp": 1,
+        "tn": 17,
+        "fn": 0,
+        "precision": 0.0,
+        "recall": null,
+        "fpr": 0.05555555555555555,
+        "groups": {
+          "commons-architecture": {
+            "n": 6,
+            "likely": 0,
+            "ambiguous": 0
+          },
+          "commons-food": {
+            "n": 6,
+            "likely": 1,
+            "ambiguous": 1
+          },
+          "commons-landscape": {
+            "n": 6,
+            "likely": 0,
+            "ambiguous": 0
+          }
+        }
+      },
+      "source": {
+        "tp": 0,
+        "fp": 0,
+        "tn": 18,
+        "fn": 0,
+        "precision": null,
+        "recall": null,
+        "fpr": 0.0,
+        "groups": {
+          "commons-architecture": {
+            "n": 6,
+            "likely": 0,
+            "ambiguous": 0
+          },
+          "commons-food": {
+            "n": 6,
+            "likely": 0,
+            "ambiguous": 0
+          },
+          "commons-landscape": {
+            "n": 6,
+            "likely": 0,
+            "ambiguous": 0
+          }
+        }
+      }
+    },
+    "candidate": {
+      "sha256": "d0eced92c7be57954e8ec3258b86f9f85218e3ee7b4d72e66e16a2022bd57724",
+      "modelBytes": 25241820,
+      "sessionMs": 1149.557167,
+      "processorLoadMs": 5.17393299999992,
+      "processPeakRssKiB": 525556,
+      "threshold": 0.96,
+      "firstInferenceMs": 837.5999919999999,
+      "warmMedianMs": 732.0369790000004,
+      "warmP95Ms": 876.685528,
+      "preprocessMedianMs": 38.07784900000024,
+      "jpeg45": {
+        "tp": 0,
+        "fp": 1,
+        "tn": 17,
+        "fn": 0,
+        "precision": 0.0,
+        "recall": null,
+        "fpr": 0.05555555555555555,
+        "groups": {
+          "commons-architecture": {
+            "n": 6,
+            "likely": 0,
+            "ambiguous": 0
+          },
+          "commons-food": {
+            "n": 6,
+            "likely": 1,
+            "ambiguous": 1
+          },
+          "commons-landscape": {
+            "n": 6,
+            "likely": 0,
+            "ambiguous": 0
+          }
+        }
+      },
+      "source": {
+        "tp": 0,
+        "fp": 0,
+        "tn": 18,
+        "fn": 0,
+        "precision": null,
+        "recall": null,
+        "fpr": 0.0,
+        "groups": {
+          "commons-architecture": {
+            "n": 6,
+            "likely": 0,
+            "ambiguous": 0
+          },
+          "commons-food": {
+            "n": 6,
+            "likely": 0,
+            "ambiguous": 0
+          },
+          "commons-landscape": {
+            "n": 6,
+            "likely": 0,
+            "ambiguous": 0
+          }
+        }
+      }
+    },
+    "meanAbsScoreDelta": 0.007808586241589933,
+    "maxAbsScoreDelta": 0.08507159191156705,
+    "hideDecisionFlips": []
+  }
+}

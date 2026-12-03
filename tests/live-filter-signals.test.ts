@@ -49,3 +49,18 @@ it('keeps native ad controls independent from legacy organic promotion defaults'
   expect(classifyOrganicPromotion(post('We published a new dashboard with better accessibility.'))).toBeNull();
   expect(classifyOrganicPromotion(post('Buy now, guaranteed returns.'))).toBe('spam');
 });
+
+it('does not mistake quoted ads, affiliate education or questions for the author’s promotion', () => {
+  const classify = (text: string) => classifyOrganicPromotion({ text } as PostCandidate);
+  expect(classify('A caller told me “Buy now, guaranteed returns.” I walked away.')).toBeNull();
+  expect(classify('A scam screenshot said "#ad"; the replies spotted it.')).toBeNull();
+  expect(classify('How do #affiliate links work?')).toBeNull();
+  expect(classify('What does #affiliate mean?')).toBeNull();
+  expect(classify('Sponsored by whom?')).toBeNull();
+  expect(classify('Sponsored by Example Studio? No, it is an independent review.')).toBeNull();
+  expect(classify('This post contains affiliate links? No.')).toBeNull();
+  expect(classify('Sponsored by "Example Studio"')).toBe('sponsorship');
+  expect(classify('Affiliate disclosure: I tested this before recommending it.')).toBe('affiliate');
+  expect(classify('This is the lens I use. #affiliate and sample shots in the thread.')).toBe('affiliate');
+  expect(classify('Paid partnership with Example Studio\nI disclose every paid post.')).toBe('sponsorship');
+});
