@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { launchExtensionHarness, type FixtureTweetSpec, type TimelinePageBatch } from './x-harness.ts';
+import { runContentScenarios } from './content-suite.ts';
 
 const DIST_DIR = path.resolve(import.meta.dirname, '../../dist');
 
@@ -735,7 +736,7 @@ await runTest('11. Unavailable stale refresh stays blocked across L1 clear + bro
       const now = Date.now();
       const oldTs = now - 10 * 86_400_000;
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const req = indexedDB.open('XAlgorithmDB', 2);
+        const req = indexedDB.open('XAlgorithmDB');
         req.onupgradeneeded = () => {
           const d = req.result;
           const s = d.objectStoreNames.contains('geo') ? req.transaction!.objectStore('geo') : d.createObjectStore('geo', { keyPath: 'accountId' });
@@ -865,7 +866,7 @@ await runTest('12. Rapid regional toggling rejects stale L0 syncs and unknown ac
       await send('xalg:ingest_about_account', { accountId: '9920', handle: 'lk_toggle_u', accountBasedIn: 'Sri Lanka', locationAccurate: true });
       await send('xalg:ingest_about_account', { accountId: '9921', handle: 'in_toggle_u', accountBasedIn: 'India', locationAccurate: true });
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const req = indexedDB.open('XAlgorithmDB', 2);
+        const req = indexedDB.open('XAlgorithmDB');
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
@@ -926,4 +927,5 @@ async function sessionRestartStop(h: Awaited<ReturnType<typeof launchExtensionHa
   await h.stopServiceWorkers();
 }
 
+await runContentScenarios(DIST_DIR, runTest);
 console.log('ALL BROWSER E2E TESTS PASSED');

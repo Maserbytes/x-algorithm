@@ -17,6 +17,17 @@ jobs:
       - run: npm run build
         if: ${{ !cancelled() }}
       - run: npm run test:browser
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !contains(github.event.head_commit.message, 'Reproduce') }}
       - run: npm run test:stress
         if: ${{ !cancelled() }}
+
+      - name: Reproduce organic ad gate bug at baseline
+        if: ${{ contains(github.event.head_commit.message, 'Reproduce') }}
+        shell: bash
+        run: |
+          export E2E_FILTER=13.
+          set +e
+          npm run test:browser > ad-reproduction.log 2>&1
+          result=$?
+          cat ad-reproduction.log
+          test "$result" -ne 0 && grep -F 'Ad-only settings left the disclosed organic sponsor visible' ad-reproduction.log
