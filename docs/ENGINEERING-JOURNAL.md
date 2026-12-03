@@ -70,3 +70,11 @@ The current check passed typecheck, 71 unit/integration tests, content benchmark
 ## Checkpoint 6 — built-artifact gate
 
 Packaging now fails before writing either ZIP if an extension widens hosts/permissions, allows remote scripts, grants Android offscreen privileges, loses required WASM or entry points, introduces model weights, or serves different timeline code across variants. Six contract tests cover valid packages and permission, CSP, missing-file, weight and parity failures. Typecheck, all 77 automated tests, content benchmark, and both ZIP integrity checks pass. [Release verification](RELEASE-VERIFICATION.md) records the distinction between the verified preview and the remaining browser and authenticated-live gates.
+
+### Live Windows/Chrome checkpoint and country audit separation
+
+The installed desktop preview at `19d6c76` loaded and processed an authenticated Home timeline in a dedicated tab. Smooth and Strict were exercised with the same temporary region exclusion and the original installation disabled. Preview settings and the original installation were restored afterward. The country audit mixed local ranked-pool exclusions with actual native-timeline stages; unlabelled records cannot be counted as native removals or used to infer exposure. The test did observe pre-render and live DOM audit records, but was not a controlled leak-rate or performance trial.
+
+The follow-up records country exclusions in the local ranked preview under an explicit, filterable stage and prevents those records from replacing native audit evidence. Old records retain “Stage not recorded”; no migration or inference is applied. The change does not alter filtering rules and does not itself establish that Smooth leaked. Verified typecheck, 78 unit/integration tests, production builds, content benchmark and both package contracts.
+
+For a dedicated scrolling leak trial, establish a candidate with independent evidence (X Account Based In, X's own Ad marker, or an explicit creator AI disclosure). Record only aggregate observed positives, no whole-feed screenshots or user identifiers. A changing Home feed without a verified positive is exposure sampling, not a matched control or a zero-leak claim.

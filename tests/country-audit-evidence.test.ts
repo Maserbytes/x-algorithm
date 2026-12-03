@@ -62,4 +62,14 @@ describe('country audit attribution', () => {
     expect(preserveRecordedCountryAudit(recorded, { ...newer, blockedStage: 'pre_render' })).toBe(false);
     expect(preserveRecordedCountryAudit(recorded, { ...newer, category: 'account' })).toBe(false);
   });
+
+  it('labels ranking-only exclusions without overwriting live evidence', () => {
+    const ranked = { ...earlier, blockedStage: 'ranked_preview' } as const;
+    const live = { ...earlier, blockedStage: 'pre_render' } as const;
+    expect(formatBlockedStageLabel(ranked.blockedStage)).toBe('Ranked preview only');
+    expect(preserveRecordedCountryAudit(live, ranked)).toBe(true);
+    expect(preserveRecordedCountryAudit({ ...earlier, matchedLocationCode: null }, ranked)).toBe(true);
+    expect(preserveRecordedCountryAudit(ranked, live)).toBe(false);
+    expect(preserveRecordedCountryAudit(earlier, ranked)).toBe(false);
+  });
 });

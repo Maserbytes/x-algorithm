@@ -9,6 +9,8 @@ export function formatBlockedStageLabel(stage?: FilteredPostRecord['blockedStage
       return 'Fallback hidden';
     case 'pre_render':
       return 'Pre-render stripped';
+    case 'ranked_preview':
+      return 'Ranked preview only';
     default:
       return 'Stage not recorded';
   }
@@ -23,8 +25,13 @@ export function hasRecordedLocation(rec: FilteredPostRecord): boolean {
 export function preserveRecordedCountryAudit(
   existing: FilteredPostRecord, incoming: FilteredPostRecord,
 ): boolean {
-  return existing.category === 'country' && incoming.category === 'country' &&
-    Boolean(existing.blockedStage || hasRecordedLocation(existing)) &&
+  if (existing.category !== 'country' || incoming.category !== 'country') return false;
+  // Recomputing the ranked candidate pool never proves a native-timeline removal.
+  const existingLiveStage = existing.blockedStage && existing.blockedStage !== 'ranked_preview';
+  if (incoming.blockedStage === 'ranked_preview') {
+    return Boolean(existingLiveStage || hasRecordedLocation(existing));
+  }
+  return Boolean(existing.blockedStage || hasRecordedLocation(existing)) &&
     !incoming.blockedStage && !hasRecordedLocation(incoming);
 }
 
