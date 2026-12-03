@@ -4,13 +4,16 @@ import {
   parseUserProfilePayload,
 } from '../collector/graphql-parser';
 import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
+import { resolvePlatformLocation } from '../geo/countries';
 import {
+  L0BlockedAccounts,
   L1CountryCache,
   decodeL1Tuples,
   encodeL1Tuples,
   evaluatePostPreRender,
   warmCountryRules,
   type CompactL1Tuple,
+  type L1GeoEntry,
   type PreRenderFilterConfig,
 } from '../geo/country-cache';
 import {
@@ -83,7 +86,8 @@ import type { FeedSource } from '../types/domain';
   let latestClientFeatures: Record<string, boolean> = { ...DEFAULT_FEATURES };
   let lastWebpackChunkCount = -1;
 
-  // v1.3.0 L1 cache, pre-render config, strict buffer, and diagnostics
+  // v1.3.0 L0 + L1 cache, pre-render config, strict buffer, and diagnostics
+  const l0Cache = new L0BlockedAccounts(50_000);
   const l1Cache = new L1CountryCache(10_000);
   let l1Hydrated = false;
   const l1ReadyWaiters: Array<() => void> = [];
@@ -306,7 +310,7 @@ import type { FeedSource } from '../types/domain';
     const ready: BufferedStrictEntry[] = [];
     for (const [id, item] of strictBuffer) {
       if (item.source !== source) continue;
-      const res = evaluatePostPreRender(item.meta, filterConfig, l1Cache, now);
+      const res = evaluatePostPreRender(item.meta, filterConfig, l1Cache, now, l0Cache);
       if (res.verdict === 'allow') {
         ready.push(item);
       } else if (res.verdict !== 'withhold_strict') {
@@ -322,7 +326,7 @@ import type { FeedSource } from '../types/domain';
     let readyCount = 0;
     let pendingCount = 0;
     for (const [id, item] of strictBuffer) {
-      const res = evaluatePostPreRender(item.meta, filterConfig, l1Cache, now);
+      const res = evaluatePostPreRender(item.meta, filterConfig, l1Cache, now, l0Cache);
       if (res.verdict === 'allow') readyCount++;
       else if (res.verdict === 'withhold_strict') pendingCount++;
       else strictBuffer.delete(id);
@@ -406,7 +410,7 @@ import type { FeedSource } from '../types/domain';
       };
     }
 
-    const canPreFilter = Boolean(l1Hydrated && filterConfig && filterConfig.filterEnabled);
+    const canPreFilter = Boolean(filterConfig && filterConfig.filterEnabled);
     let parsedObj = rawPayload;
     let parseMs = 0;
     if (!parsedObj && rawText !== null) {
@@ -441,6 +445,7 @@ import type { FeedSource } from '../types/domain';
       opName,
       config: filterConfig,
       cache: l1Cache,
+      l0: l0Cache,
       strictBufferSupply: strictSupply,
     });
     const transformMs = performance.now() - tt0;
@@ -524,6 +529,41 @@ import type { FeedSource } from '../types/domain';
     );
   }
 
+  function applyInlinePlatformUpdate(params: {
+    accountId?: string;
+    handle?: string;
+    platformLocation?: string | null;
+    locationAccurate?: boolean | null;
+  }): void {
+    const handle = String(params.handle || '').toLowerCase();
+    const id = String(params.accountId || '');
+    const rawLoc = params.platformLocation ? String(params.platformLocation).trim() : '';
+    if (!rawLoc || (!handle && !/^\d+$/.test(id))) return;
+    const now = Date.now();
+    const resolved = resolvePlatformLocation(rawLoc);
+    const refreshDays = Math.max(1, filterConfig?.country?.refreshDays ?? 7);
+    const entry: L1GeoEntry = {
+      accountId: id || (handle ? `handle:${handle}` : ''),
+      handle,
+      code: resolved.code,
+      label: resolved.label,
+      macroRegion: resolved.macroRegion,
+      provenance: 'platform_inferred',
+      locationAccurate: typeof params.locationAccurate === 'boolean' ? params.locationAccurate : null,
+      updatedAt: now,
+      nextRefreshAt: now + refreshDays * 86_400_000,
+      negativeUntil: null,
+      lastFailureAt: null,
+      consecutiveFailures: 0,
+    };
+    l1Cache.set(entry);
+    if (filterConfig?.country) {
+      l0Cache.updateFromEntry(entry, filterConfig.country);
+    }
+    updateDiagnosticExposure();
+    emitStrictBufferStatus();
+  }
+
   function handleNonTimelineGraphQL(
     info: { queryId: string; opName: string; url: URL },
     status: number,
@@ -559,13 +599,31 @@ import type { FeedSource } from '../types/domain';
           // ignore
         }
         const about = parseAboutAccountPayload(payload, fallbackHandle);
-        if (about) emit('about_account', { ...about, fromNative: true });
+        if (about) {
+          applyInlinePlatformUpdate({
+            accountId: about.accountId,
+            handle: about.handle,
+            platformLocation: about.accountBasedIn,
+            locationAccurate: about.locationAccurate,
+          });
+          emit('about_account', { ...about, fromNative: true });
+        }
         return;
       }
 
       if (info.opName === 'UserByScreenName' || info.opName === 'UserByRestId') {
         const acc = parseUserProfilePayload(payload);
-        if (acc) emit('account_profile', acc);
+        if (acc) {
+          if (acc.platformLocation) {
+            applyInlinePlatformUpdate({
+              accountId: acc.id,
+              handle: acc.handle,
+              platformLocation: acc.platformLocation,
+              locationAccurate: acc.locationAccurate,
+            });
+          }
+          emit('account_profile', acc);
+        }
       }
     } catch {
       // never disrupt host X network handling
@@ -598,7 +656,7 @@ import type { FeedSource } from '../types/domain';
         // Wait briefly for initial extension L1 hydration on cold startup so first timeline batch pre-filters cleanly
         // (0ms delay on warm loads or when disabled; waits up to 2.5s only on cold SW + cleared storage mirror)
         if (!l1Hydrated) {
-          await waitForInitialHydration(2500);
+          await waitForInitialHydration(4000);
         }
 
         // Zero-overhead pass-through when filtering is explicitly disabled
@@ -989,16 +1047,21 @@ import type { FeedSource } from '../types/domain';
     if (!msg || msg.channel !== CHANNEL || msg.from !== 'extension') return;
 
     if (msg.type === 'l1_hydrate') {
-      const { tuples, config, diagnosticsEnabled } = msg.payload as {
+      const { tuples, config, diagnosticsEnabled, l0Pairs } = msg.payload as {
         tuples?: CompactL1Tuple[];
         config?: PreRenderFilterConfig;
         diagnosticsEnabled?: boolean;
+        l0Pairs?: Array<[string, string]>;
       };
       if (Array.isArray(tuples)) l1Cache.hydrate(decodeL1Tuples(tuples));
       if (config) {
         filterConfig = config;
         l1Cache.setProtectedCountry(config.country);
         warmCountryRules(config.country);
+        if (Array.isArray(l0Pairs)) {
+          l0Cache.hydratePairs(l0Pairs, config.country, true);
+        }
+        l0Cache.recompute(config.country, l1Cache);
       }
       l1Hydrated = true;
       resolveL1Ready();
@@ -1011,8 +1074,24 @@ import type { FeedSource } from '../types/domain';
     if (msg.type === 'l1_delta') {
       const { tuples } = msg.payload as { tuples?: CompactL1Tuple[] };
       if (Array.isArray(tuples) && tuples.length) {
-        l1Cache.hydrate(decodeL1Tuples(tuples));
+        const decoded = decodeL1Tuples(tuples);
+        l1Cache.hydrate(decoded);
+        if (filterConfig?.country) {
+          for (const entry of decoded) {
+            l0Cache.updateFromEntry(entry, filterConfig.country);
+          }
+        }
         updateDiagnosticExposure();
+        emitStrictBufferStatus();
+      }
+      return;
+    }
+
+    if (msg.type === 'l0_sync') {
+      const { l0Pairs } = (msg.payload || {}) as { l0Pairs?: Array<[string, string]> };
+      if (Array.isArray(l0Pairs) && filterConfig?.country) {
+        l0Cache.hydratePairs(l0Pairs, filterConfig.country, true);
+        l0Cache.recompute(filterConfig.country, l1Cache);
         emitStrictBufferStatus();
       }
       return;
@@ -1026,6 +1105,7 @@ import type { FeedSource } from '../types/domain';
       filterConfig = config;
       l1Cache.setProtectedCountry(config.country);
       warmCountryRules(config.country);
+      l0Cache.recompute(config.country, l1Cache);
       if ((config.country.filteringMode ?? 'smooth') !== 'strict') {
         strictBuffer.clear();
         pausedStrictCursor = null;
@@ -1125,6 +1205,14 @@ import type { FeedSource } from '../types/domain';
           { withAuxiliaryUserLabels: false },
         );
         const acc = res.ok && res.data ? parseUserProfilePayload(res.data) : null;
+        if (acc?.platformLocation) {
+          applyInlinePlatformUpdate({
+            accountId: acc.id,
+            handle: acc.handle,
+            platformLocation: acc.platformLocation,
+            locationAccurate: acc.locationAccurate,
+          });
+        }
         reply({ ok: Boolean(acc), status: res.status, account: acc });
         return;
       }
@@ -1148,6 +1236,14 @@ import type { FeedSource } from '../types/domain';
             (!rawUser || rawUser.__typename === 'UserUnavailable' || rawUser.__typename === 'UserTombstone'),
         );
         const about = res.ok && res.data ? parseAboutAccountPayload(res.data, screenName) : null;
+        if (about?.accountBasedIn) {
+          applyInlinePlatformUpdate({
+            accountId: about.accountId,
+            handle: about.handle,
+            platformLocation: about.accountBasedIn,
+            locationAccurate: about.locationAccurate,
+          });
+        }
         reply({ ok: Boolean(about), status: res.status, retryAt: res.retryAt, about, unavailable });
         return;
       }

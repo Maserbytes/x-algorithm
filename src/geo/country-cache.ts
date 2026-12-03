@@ -1,9 +1,13 @@
 import {
   MACRO_REGIONS,
+  getAuthoritativeRegionForCode,
   getCountryByCode,
   getCountryCodesInRegion,
+  getEffectiveCountrySets,
   hasLocationExclusions,
   isCountryExcluded,
+  normalizeCountryCode,
+  normalizeRegionId,
   resolveUmbrellaPlatformRegions,
 } from './countries';
 import type {
@@ -91,12 +95,14 @@ export function extractPreRenderConfig(prefs: UserPreferences, revision = 1): Pr
 }
 
 export function toL1GeoEntry(geo: GeoMetadata): L1GeoEntry {
+  const normCode = normalizeCountryCode(geo.code);
+  const authRegion = getAuthoritativeRegionForCode(normCode);
   return {
     accountId: String(geo.accountId || ''),
     handle: String(geo.handle || '').toLowerCase(),
-    code: geo.code ?? null,
+    code: normCode,
     label: geo.label ?? null,
-    macroRegion: geo.macroRegion ?? null,
+    macroRegion: authRegion ?? (normCode?.startsWith('RAW:') ? null : normalizeRegionId(geo.macroRegion)),
     provenance: geo.provenance,
     locationAccurate: geo.locationAccurate ?? null,
     updatedAt: geo.updatedAt || 0,
@@ -133,17 +139,19 @@ function l1RetentionTier(
   now: number,
 ): number {
   const isFresh = entry.provenance === 'platform_inferred' && entry.nextRefreshAt > now;
-  if (isFresh && rules) {
-    const code = entry.code && !entry.code.startsWith('RAW:') ? entry.code : null;
+  const code = normalizeCountryCode(entry.code);
+  const authRegion = getAuthoritativeRegionForCode(code) ?? (code?.startsWith('RAW:') ? null : normalizeRegionId(entry.macroRegion));
+  if (entry.provenance === 'platform_inferred' && rules) {
+    const cleanCountryCode = code && !code.startsWith('RAW:') ? code : null;
     if (
-      (entry.macroRegion && (rules.blockedRegionsSet.has(entry.macroRegion) || rules.overlappingRegionsSet.has(entry.macroRegion))) ||
-      (code && rules.excludedSet.has(code))
+      (authRegion && (rules.blockedRegionsSet.has(authRegion) || rules.overlappingRegionsSet.has(authRegion))) ||
+      (cleanCountryCode && rules.excludedSet.has(cleanCountryCode))
     ) {
-      return 3; // Confirmed blocked or overlapping platform country/region — keep last!
+      return 3; // Confirmed blocked or overlapping platform country/region — keep last even near expiry!
     }
-    return 2; // Confirmed allowed / resolved platform metadata
+    if (isFresh) return 2;
   }
-  if (entry.provenance === 'platform_inferred' && isFresh) return 2;
+  if (isFresh) return 2;
   if (entry.provenance === 'profile_self_reported') return 1;
   if (entry.negativeUntil && entry.negativeUntil > now) return 1;
   if (entry.lastFailureAt && entry.consecutiveFailures > 0) return 1;
@@ -193,12 +201,14 @@ export function decodeL1Tuples(tuples: CompactL1Tuple[]): L1GeoEntry[] {
   const out: L1GeoEntry[] = [];
   for (const t of tuples) {
     if (!Array.isArray(t) || t.length < 9) continue;
+    const normCode = normalizeCountryCode(t[2]);
+    const authRegion = getAuthoritativeRegionForCode(normCode);
     out.push({
       accountId: String(t[0] || ''),
       handle: String(t[1] || '').toLowerCase(),
-      code: t[2] ?? null,
+      code: normCode,
       label: t[3] ?? null,
-      macroRegion: t[4] ?? null,
+      macroRegion: authRegion ?? (normCode?.startsWith('RAW:') ? null : normalizeRegionId(t[4])),
       provenance: charToProvenance(t[5] || 'u'),
       locationAccurate: t[6] === 1 ? true : t[6] === 0 ? false : null,
       updatedAt: Number(t[7]) || 0,
@@ -218,12 +228,14 @@ export function hasActiveCountryRules(country: CountrySettings): boolean {
 interface CompiledCountryRules {
   hasExclusions: boolean;
   rulesActive: boolean;
+  directExcludedSet: Set<string>;
   excludedSet: Set<string>;
   blockedRegionsSet: Set<string>;
   overlappingRegionsSet: Set<string>;
   requireConfirmed: boolean;
   lookupPlatform: boolean;
   hideUnknown: boolean;
+  l0Blocks: Map<string, { reason: string; code: string; label: string | null } | null>;
 }
 
 const compiledRulesCache = new WeakMap<CountrySettings, { sig: string; compiled: CompiledCountryRules }>();
@@ -241,24 +253,20 @@ function compileCountryRules(country: CountrySettings): CompiledCountryRules {
     country.preferences,
     country.groups,
     country.unknownPolicy,
+    country.filteringMode,
     country.requireConfirmedLocation,
     country.lookupPlatformMetadata,
   ]);
   const cached = compiledRulesCache.get(country);
   if (cached && cached.sig === sig) return cached.compiled;
 
-  const excludedSet = new Set<string>(country.excludedCodes);
-  for (const [code, pref] of Object.entries(country.preferences || {})) {
-    if (pref === 0) excludedSet.add(code);
-  }
-  for (const g of country.groups || []) {
-    if (g.action === 'exclude' || g.preference === 0) {
-      for (const code of g.codes) excludedSet.add(code);
-    }
-  }
-  const blockedRegionsSet = new Set<string>(country.blockedRegions || []);
+  const effectiveSets = getEffectiveCountrySets(country);
+  const directExcludedSet = effectiveSets.directExcludedCodes;
+  const blockedRegionsSet = new Set<string>(effectiveSets.blockedRegions);
+  // Expand every blocked region into all its constituent country codes so lookup never depends solely on cached geo.macroRegion
+  const excludedSet = effectiveSets.effectiveExcludedCodes;
   const hasExclusions = blockedRegionsSet.size > 0 || excludedSet.size > 0;
-  const overlappingRegionsSet = new Set<string>();
+  const overlappingRegionsSet = new Set<string>(blockedRegionsSet);
   if (hasExclusions) {
     for (const [regionId, codes] of REGION_CODES_MAP) {
       if (codes.some((code) => excludedSet.has(code))) {
@@ -269,12 +277,14 @@ function compileCountryRules(country: CountrySettings): CompiledCountryRules {
   const compiled: CompiledCountryRules = {
     hasExclusions,
     rulesActive: hasExclusions || country.unknownPolicy === 'hide',
+    directExcludedSet,
     excludedSet,
     blockedRegionsSet,
     overlappingRegionsSet,
     requireConfirmed: Boolean(country.requireConfirmedLocation),
     lookupPlatform: Boolean(country.lookupPlatformMetadata),
     hideUnknown: country.unknownPolicy === 'hide',
+    l0Blocks: new Map(),
   };
   compiledRulesCache.set(country, { sig, compiled });
   return compiled;
@@ -287,7 +297,9 @@ function checkUmbrellaOverlap(
   const umbrella = resolveUmbrellaPlatformRegions(codeOrLabel);
   if (!umbrella) return null;
   const overlapsBlocked = umbrella.countryCodes?.length
-    ? umbrella.countryCodes.some((c) => {
+    ? umbrella.countryCodes.some((rawCode) => {
+        const c = normalizeCountryCode(rawCode);
+        if (!c) return false;
         if (rules.excludedSet.has(c)) return true;
         const country = getCountryByCode(c);
         return Boolean(country?.region && rules.blockedRegionsSet.has(country.region));
@@ -301,13 +313,21 @@ export function checkLocationRule(
   country: CountrySettings,
 ): string | null {
   const rules = compileCountryRules(country);
-  const code = geo?.code && !geo.code.startsWith('RAW:') ? geo.code : null;
-  const umbrellaCheck = geo?.code?.startsWith('RAW:') ? checkUmbrellaOverlap(geo.code, rules) : null;
-  if (geo?.macroRegion && rules.blockedRegionsSet.has(geo.macroRegion)) {
-    return 'Blocked region: ' + (REGION_LABEL_MAP.get(geo.macroRegion as any) || geo.macroRegion);
+  const rawCode = normalizeCountryCode(geo?.code);
+  const code = rawCode && !rawCode.startsWith('RAW:') ? rawCode : null;
+  const umbrellaCheck = rawCode?.startsWith('RAW:') ? checkUmbrellaOverlap(rawCode, rules) : null;
+  // Derive authoritative region from ISO catalog rather than trusting stale/missing/wrong geo.macroRegion
+  const authoritativeRegion = code
+    ? code.startsWith('REG:')
+      ? getAuthoritativeRegionForCode(code) ?? normalizeRegionId(geo?.macroRegion)
+      : getAuthoritativeRegionForCode(code)
+    : null;
+
+  if (authoritativeRegion && rules.blockedRegionsSet.has(authoritativeRegion)) {
+    return 'Blocked region: ' + (REGION_LABEL_MAP.get(authoritativeRegion) || authoritativeRegion);
   }
   if (code && rules.excludedSet.has(code)) {
-    return 'Excluded country/region (' + (geo?.label || code) + ')';
+    return 'Excluded country/region (' + (geo?.label || getCountryByCode(code)?.name || code) + ')';
   }
   if (!code && !umbrellaCheck && rules.hideUnknown) {
     return 'Unknown location hidden by preference';
@@ -327,7 +347,13 @@ export function checkLocationRule(
   if (trusted && code && getCountryByCode(code)) {
     return null;
   }
-  if (trusted && code?.startsWith('REG:') && geo?.macroRegion && !rules.overlappingRegionsSet.has(geo.macroRegion) && REGION_LABEL_MAP.has(geo.macroRegion as any)) {
+  if (
+    trusted &&
+    code?.startsWith('REG:') &&
+    authoritativeRegion &&
+    !rules.overlappingRegionsSet.has(authoritativeRegion) &&
+    REGION_LABEL_MAP.has(authoritativeRegion)
+  ) {
     return null;
   }
   if (trusted && umbrellaCheck) {
@@ -349,10 +375,10 @@ function pickBetterL1(a: L1GeoEntry | undefined, b: L1GeoEntry): L1GeoEntry {
   const ra = l1Rank(a);
   const rb = l1Rank(b);
   if (rb !== ra) return rb > ra ? b : a;
-  if (b.updatedAt !== a.updatedAt) return b.updatedAt > a.updatedAt ? b : a;
   const aCode = a.code ? 1 : 0;
   const bCode = b.code ? 1 : 0;
   if (bCode !== aCode) return bCode > aCode ? b : a;
+  if (b.updatedAt !== a.updatedAt) return b.updatedAt > a.updatedAt ? b : a;
   const aNum = NUMERIC_ID_RE.test(a.accountId) ? 1 : 0;
   const bNum = NUMERIC_ID_RE.test(b.accountId) ? 1 : 0;
   if (bNum !== aNum) return bNum > aNum ? b : a;
@@ -401,18 +427,39 @@ export class L1CountryCache {
   }
 
   set(raw: L1GeoEntry): void {
-    const handle = raw.handle.toLowerCase();
-    const entry: L1GeoEntry = { ...raw, handle };
+    const handle = String(raw.handle || '').toLowerCase();
+    const normCode = normalizeCountryCode(raw.code);
+    const authRegion = getAuthoritativeRegionForCode(normCode);
+    const entry: L1GeoEntry = {
+      ...raw,
+      handle,
+      code: normCode,
+      macroRegion: authRegion ?? (normCode?.startsWith('RAW:') ? null : normalizeRegionId(raw.macroRegion)),
+    };
 
     if (entry.accountId) {
       const prevHandle = this.handleById.get(entry.accountId);
-      if (prevHandle && prevHandle !== handle) {
+      if (prevHandle && prevHandle !== handle && handle) {
         const mapped = this.byHandle.get(prevHandle);
         if (mapped && mapped.accountId === entry.accountId) {
           this.byHandle.delete(prevHandle);
         }
+        this.pendingHandles.delete(prevHandle);
       }
-      const existing = this.byId.get(entry.accountId);
+
+      // Reconcile any synthetic `handle:<handle>` entry before writing numeric ID record
+      let existing = this.byId.get(entry.accountId);
+      if (NUMERIC_ID_RE.test(entry.accountId) && handle) {
+        const syntheticKey = `handle:${handle}`;
+        const synById = this.byId.get(syntheticKey);
+        const synAlias = this.byHandle.get(handle);
+        const synEntry = synById || (synAlias?.accountId === syntheticKey ? synAlias : undefined);
+        if (synEntry) {
+          existing = pickBetterL1(existing, { ...synEntry, accountId: entry.accountId });
+          this.byId.delete(syntheticKey);
+        }
+      }
+
       const chosen = pickBetterL1(existing, entry);
       this.byId.delete(entry.accountId);
       this.byId.set(entry.accountId, chosen);
@@ -420,7 +467,12 @@ export class L1CountryCache {
         this.handleById.set(chosen.accountId, chosen.handle);
         const existingAlias = this.byHandle.get(chosen.handle);
         // If handle moved to a new numeric account, overwrite; otherwise keep better
-        if (!existingAlias || (NUMERIC_ID_RE.test(chosen.accountId) && NUMERIC_ID_RE.test(existingAlias.accountId) && existingAlias.accountId !== chosen.accountId)) {
+        if (
+          !existingAlias ||
+          (NUMERIC_ID_RE.test(chosen.accountId) &&
+            NUMERIC_ID_RE.test(existingAlias.accountId) &&
+            existingAlias.accountId !== chosen.accountId)
+        ) {
           this.byHandle.delete(chosen.handle);
           this.byHandle.set(chosen.handle, chosen);
         } else {
@@ -553,15 +605,17 @@ export class L1CountryCache {
     );
 
     const ruleReason = checkLocationRule(entry, country);
-    const code = entry.code && !entry.code.startsWith('RAW:') ? entry.code : null;
-    const umbrellaCheck = entry.code?.startsWith('RAW:') ? checkUmbrellaOverlap(entry.code, rules) : null;
+    const normCode = normalizeCountryCode(entry.code);
+    const code = normCode && !normCode.startsWith('RAW:') ? normCode : null;
+    const authRegion = code ? getAuthoritativeRegionForCode(code) ?? normalizeRegionId(entry.macroRegion) : null;
+    const umbrellaCheck = normCode?.startsWith('RAW:') ? checkUmbrellaOverlap(normCode, rules) : null;
     const isExplicitCountryOrRegionBlock = Boolean(
-      (entry.macroRegion && rules.blockedRegionsSet.has(entry.macroRegion)) ||
+      (authRegion && rules.blockedRegionsSet.has(authRegion)) ||
       (code && rules.excludedSet.has(code)) ||
       umbrellaCheck?.overlapsBlocked,
     );
 
-    // Explicitly excluded country/region or un-clearable overlapping region with fresh platform metadata
+    // Explicitly excluded country/region or un-clearable overlapping region stays blocked even while stale/re-verifying
     if (ruleReason) {
       if (isExplicitCountryOrRegionBlock) {
         return {
@@ -571,16 +625,16 @@ export class L1CountryCache {
           needsLookup: canLookup && !isFreshPlatform && !isNegativelyCached && !isTempFailed && !this.isPending(normHandle, now),
         };
       }
-      if (isFreshPlatform && (code || umbrellaCheck)) {
-        // E.g. REG:south_asia or RAW:europe when a constituent country/region is blocked, or locationAccurate: false
+      if (entry.provenance === 'platform_inferred' && !isNegativelyCached && (code || umbrellaCheck)) {
+        // Keep previously flagged platform records excluded across cache refresh without exposing them in Smooth mode
         return {
           status: 'excluded',
           entry,
           reason: ruleReason,
-          needsLookup: false,
+          needsLookup: canLookup && !isFreshPlatform && !isTempFailed && !this.isPending(normHandle, now),
         };
       }
-      if (isFreshPlatform && entry.code?.startsWith('RAW:')) {
+      if (isFreshPlatform && normCode?.startsWith('RAW:')) {
         // Fresh platform metadata returned an unmapped non-ISO string; avoid re-querying X until nextRefreshAt
         return {
           status: 'unavailable',
@@ -697,11 +751,188 @@ export interface MatchedBlockedAuthor {
   provenance: GeoProvenance;
 }
 
+function isL0CodeWithRules(code: string | null | undefined, rules: CompiledCountryRules): string | null {
+  if (!rules.hasExclusions || !code) return null;
+  const norm = normalizeCountryCode(code);
+  if (!norm) return null;
+  if (norm.startsWith('RAW:')) {
+    return checkUmbrellaOverlap(norm, rules)?.overlapsBlocked ? norm : null;
+  }
+  if (rules.excludedSet.has(norm)) return norm;
+  const region = getAuthoritativeRegionForCode(norm);
+  return region && rules.blockedRegionsSet.has(region) ? norm : null;
+}
+
+export function isL0CodeExcluded(code: string | null | undefined, country: CountrySettings): boolean {
+  return Boolean(isL0CodeWithRules(code, compileCountryRules(country)));
+}
+
+export function isL0EligibleBlockedEntry(
+  entry: Pick<L1GeoEntry, 'accountId' | 'code' | 'provenance' | 'negativeUntil'>,
+  country: CountrySettings,
+): string | null {
+  if (!NUMERIC_ID_RE.test(entry.accountId)) return null;
+  if (entry.provenance !== 'platform_inferred' || entry.negativeUntil) return null;
+  return isL0CodeWithRules(entry.code, compileCountryRules(country));
+}
+
+function getL0BlockWithRules(
+  code: string,
+  rules: CompiledCountryRules,
+  country: CountrySettings,
+): { reason: string; code: string; label: string | null } | null {
+  const cached = rules.l0Blocks.get(code);
+  if (cached !== undefined) return cached;
+  const norm = isL0CodeWithRules(code, rules);
+  if (!norm) {
+    rules.l0Blocks.set(code, null);
+    return null;
+  }
+  const authRegion = getAuthoritativeRegionForCode(norm);
+  const label = norm.startsWith('RAW:')
+    ? resolveUmbrellaPlatformRegions(norm)?.label || norm.slice(4)
+    : norm.startsWith('REG:')
+    ? (authRegion ? REGION_LABEL_MAP.get(authRegion) : null) || norm.slice(4)
+    : getCountryByCode(norm)?.name || norm;
+  const reason =
+    checkLocationRule(
+      {
+        code: norm,
+        label,
+        macroRegion: authRegion,
+        provenance: 'platform_inferred',
+        locationAccurate: true,
+      },
+      country,
+    ) || 'Excluded country/region (' + (label || norm) + ')';
+  const desc = { reason, code: norm, label };
+  rules.l0Blocks.set(code, desc);
+  if (norm !== code) rules.l0Blocks.set(norm, desc);
+  return desc;
+}
+
+export function describeL0Block(
+  code: string,
+  country: CountrySettings,
+): { reason: string; code: string; label: string | null } {
+  const rules = compileCountryRules(country);
+  const resolved = getL0BlockWithRules(code, rules, country);
+  if (resolved) return resolved;
+  const norm = normalizeCountryCode(code) || code;
+  const authRegion = getAuthoritativeRegionForCode(norm);
+  const label = getCountryByCode(norm)?.name || norm;
+  return { reason: 'Excluded country/region (' + (label || norm) + ')', code: norm, label };
+}
+
+/**
+ * Lightweight bounded L0 blocked-identity memory layer mapping verified excluded numeric
+ * account IDs -> normalized location code. Recomputed dynamically from persistent country
+ * metadata and current effective exclusions; never stores irreversible account blocks.
+ */
+export class L0BlockedAccounts {
+  private readonly maxEntries: number;
+  private readonly blockedIds = new Map<string, string>();
+
+  constructor(maxEntries = 50_000) {
+    this.maxEntries = maxEntries;
+  }
+
+  get size(): number {
+    return this.blockedIds.size;
+  }
+
+  clear(): void {
+    this.blockedIds.clear();
+  }
+
+  get(accountId?: string | null): string | null {
+    if (!accountId || !this.blockedIds.size) return null;
+    return this.blockedIds.get(accountId) ?? null;
+  }
+
+  has(accountId?: string | null): boolean {
+    return Boolean(accountId && this.blockedIds.size > 0 && this.blockedIds.has(accountId));
+  }
+
+  delete(accountId?: string | null): void {
+    if (accountId) this.blockedIds.delete(accountId);
+  }
+
+  updateFromEntry(entry: L1GeoEntry, country: CountrySettings): void {
+    if (!NUMERIC_ID_RE.test(entry.accountId)) return;
+    const code = isL0EligibleBlockedEntry(entry, country);
+    if (!code) {
+      this.blockedIds.delete(entry.accountId);
+      return;
+    }
+    this.setPair(entry.accountId, code);
+  }
+
+  setPair(accountId: string, code: string): void {
+    if (!NUMERIC_ID_RE.test(accountId) || !code) return;
+    this.blockedIds.delete(accountId);
+    this.blockedIds.set(accountId, code);
+    while (this.blockedIds.size > this.maxEntries) {
+      this.blockedIds.delete(this.blockedIds.keys().next().value!);
+    }
+  }
+
+  recompute(
+    country: CountrySettings,
+    l1Cache?: L1CountryCache,
+    authoritativePairs?: Array<[string, string]>,
+  ): void {
+    if (!compileCountryRules(country).hasExclusions) {
+      this.blockedIds.clear();
+      return;
+    }
+    for (const [id, code] of this.blockedIds) {
+      if (!isL0CodeExcluded(code, country)) {
+        this.blockedIds.delete(id);
+      }
+    }
+    if (authoritativePairs?.length) {
+      for (const [id, rawCode] of authoritativePairs) {
+        const norm = normalizeCountryCode(rawCode);
+        if (norm && isL0CodeExcluded(norm, country)) {
+          this.setPair(id, norm);
+        }
+      }
+    }
+    if (l1Cache) {
+      for (const entry of l1Cache.values()) {
+        this.updateFromEntry(entry, country);
+      }
+    }
+  }
+
+  hydratePairs(pairs: Array<[string, string]>, country: CountrySettings, replace = false): void {
+    if (replace) this.blockedIds.clear();
+    if (!compileCountryRules(country).hasExclusions) {
+      this.blockedIds.clear();
+      return;
+    }
+    for (const [id, rawCode] of pairs) {
+      const norm = normalizeCountryCode(rawCode);
+      if (norm && isL0CodeExcluded(norm, country)) {
+        this.setPair(id, norm);
+      }
+    }
+  }
+
+  exportPairs(limit = this.maxEntries): Array<[string, string]> {
+    if (this.blockedIds.size <= limit) return Array.from(this.blockedIds.entries());
+    const entries = Array.from(this.blockedIds.entries());
+    return entries.slice(entries.length - limit);
+  }
+}
+
 export function evaluatePostPreRender(
   post: BatchPostAuthors,
   config: PreRenderFilterConfig,
   cache: L1CountryCache,
   now = Date.now(),
+  l0?: L0BlockedAccounts | null,
 ): {
   verdict: PreRenderVerdict;
   reason: string | null;
@@ -716,7 +947,7 @@ export function evaluatePostPreRender(
   if (config.hideAdsPromotions && post.isPromoted) {
     return { verdict: 'block_ad', reason: 'Paid ad on X', unknownAuthors: [], cacheHits: 0, cacheMisses: 0 };
   }
-  const primaryHandle = post.authors[0]?.handle.toLowerCase() || '';
+  const primaryHandle = (post.authors[0]?.handle || '').toLowerCase();
   if (
     primaryHandle &&
     (config.blockedHandles.includes(primaryHandle) || config.blockedOverrideHandles.includes(primaryHandle))
@@ -737,16 +968,43 @@ export function evaluatePostPreRender(
   let cacheMisses = 0;
 
   for (const author of post.authors) {
-    const cls = cache.classify(author.id, author.handle, config.country, now);
+    const authorHandle = (author.handle || '').toLowerCase();
+
+    // L0 fast-path: O(1) numeric-ID exclusion check above L1/L2 (skipped when no exclusions active)
+    if (l0 && rules.hasExclusions && NUMERIC_ID_RE.test(author.id)) {
+      const l0Code = l0.get(author.id);
+      if (l0Code) {
+        const desc = getL0BlockWithRules(l0Code, rules, config.country);
+        if (desc) {
+          const suffix = authorHandle && primaryHandle && authorHandle !== primaryHandle ? ` (@${authorHandle})` : '';
+          cacheHits++;
+          return {
+            verdict: 'block_country',
+            reason: desc.reason + suffix,
+            matchedAuthor: {
+              handle: authorHandle || cache.get(author.id, null)?.handle || author.id,
+              code: desc.code,
+              label: desc.label,
+              provenance: 'platform_inferred',
+            },
+            unknownAuthors: [],
+            cacheHits,
+            cacheMisses,
+          };
+        }
+      }
+    }
+
+    const cls = cache.classify(author.id, authorHandle, config.country, now);
     if (cls.status === 'allowed' || cls.status === 'excluded' || cls.status === 'unavailable') cacheHits++;
     else cacheMisses++;
     if (cls.status === 'excluded') {
-      const suffix = author.handle !== primaryHandle ? ` (@${author.handle})` : '';
+      const suffix = authorHandle && primaryHandle && authorHandle !== primaryHandle ? ` (@${authorHandle})` : '';
       return {
         verdict: 'block_country',
         reason: (cls.reason || 'Excluded country/region') + suffix,
         matchedAuthor: {
-          handle: author.handle.toLowerCase(),
+          handle: authorHandle || cls.entry?.handle || author.id,
           code: cls.entry?.code ?? null,
           label: cls.entry?.label ?? null,
           provenance: cls.entry?.provenance ?? 'unknown',
@@ -756,8 +1014,8 @@ export function evaluatePostPreRender(
         cacheMisses,
       };
     }
-    if (cls.needsLookup && VALID_HANDLE_RE.test(author.handle.toLowerCase())) {
-      unknownAuthors.push({ id: author.id, handle: author.handle.toLowerCase() });
+    if (cls.needsLookup && VALID_HANDLE_RE.test(authorHandle)) {
+      unknownAuthors.push({ id: author.id, handle: authorHandle });
     }
     if (cls.status !== 'allowed') {
       // Check if unavailable/unknown/pending/temp_failure/stale must be withheld in strict mode
@@ -766,9 +1024,9 @@ export function evaluatePostPreRender(
           // Confirmed unavailable and policy blocks unknown/requires confirmed
           return {
             verdict: 'block_country',
-            reason: cls.reason + (author.handle !== primaryHandle ? ` (@${author.handle})` : ''),
+            reason: cls.reason + (authorHandle && primaryHandle && authorHandle !== primaryHandle ? ` (@${authorHandle})` : ''),
             matchedAuthor: {
-              handle: author.handle.toLowerCase(),
+              handle: authorHandle || cls.entry?.handle || author.id,
               code: cls.entry?.code ?? null,
               label: cls.entry?.label ?? null,
               provenance: cls.entry?.provenance ?? 'unknown',
@@ -792,7 +1050,7 @@ export function evaluatePostPreRender(
             verdict: 'block_country',
             reason: cls.reason || 'Unknown location hidden by preference',
             matchedAuthor: {
-              handle: author.handle.toLowerCase(),
+              handle: authorHandle || cls.entry?.handle || author.id,
               code: cls.entry?.code ?? null,
               label: cls.entry?.label ?? null,
               provenance: cls.entry?.provenance ?? 'unknown',

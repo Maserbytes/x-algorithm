@@ -11,6 +11,7 @@ import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
 import { evaluateDeterministicContentRules } from '../filters/filter-engine';
 import { hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
 import {
+  L0BlockedAccounts,
   L1CountryCache,
   decodeL1Tuples,
   evaluatePostPreRender,
@@ -29,6 +30,7 @@ import {
   registerBridgeCallbacks,
   sendBg,
   sendConfigUpdateToPage,
+  sendL0SyncToPage,
   sendL1DeltaToPage,
   sendL1Hydrate,
   setupPageBridgeListeners,
@@ -48,6 +50,7 @@ const FROZEN_ATTR = 'data-xa-frozen';
 const MAX_CONTENT_BATCH = 20;
 const MAX_CARDS_PER_FRAME = 20;
 
+const l0Cache = new L0BlockedAccounts(50_000);
 const l1Cache = new L1CountryCache(10_000);
 const PAGE_SESSION_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const diagnostics = new PerfDiagnostics();
@@ -803,6 +806,7 @@ function evaluateSingleArticle(
       filterConfig,
       l1Cache,
       now,
+      l0Cache,
     );
 
     if (hardRes.unknownAuthors.length && !deterministicExcluded) {
@@ -1005,6 +1009,7 @@ function applyPreferences(next: UserPreferences): void {
   prefs = next;
   enabled = next.filterEnabled;
   l1Cache.setProtectedCountry(next.country);
+  l0Cache.recompute(next.country, l1Cache);
   prefsRevision++;
   filterConfig = extractPreRenderConfig(next, prefsRevision);
   diagnostics.setEnabled(Boolean(next.engine?.diagnosticsEnabled));
@@ -1143,18 +1148,40 @@ function handleL1Updates(tuples: CompactL1Tuple[]): void {
   if (!tuples.length) return;
   const decoded = decodeL1Tuples(tuples);
   l1Cache.hydrate(decoded);
+  if (filterConfig?.country) {
+    for (const entry of decoded) {
+      l0Cache.updateFromEntry(entry, filterConfig.country);
+    }
+  }
   geoRevision++;
 
   if (!enabled || !onFeed || !filterConfig) return;
   const source = activeSource();
   const now = Date.now();
   const impacted = new Set<HTMLElement>();
+  const updatedIds = new Set<string>();
   for (const entry of decoded) {
-    const set = articlesByHandle.get(entry.handle);
+    if (entry.accountId) updatedIds.add(entry.accountId);
+    const set = entry.handle ? articlesByHandle.get(entry.handle) : undefined;
     if (set) {
       for (const article of set) {
         if (article.isConnected) impacted.add(article);
       }
+    }
+  }
+  // If an account renamed or ID changed, also check mounted cards whose resolved ID matches
+  if (impacted.size === 0 && updatedIds.size > 0) {
+    for (const article of visibleTimelineArticles()) {
+      const state = cardStates.get(article);
+      if (!state) continue;
+      const matchesId =
+        updatedIds.has(state.post.authorId) ||
+        (state.post.quotedPost?.authorId && updatedIds.has(state.post.quotedPost.authorId)) ||
+        state.authors.some((h) => {
+          const entry = l1Cache.get(null, h);
+          return Boolean(entry?.accountId && updatedIds.has(entry.accountId));
+        });
+      if (matchesId) impacted.add(article);
     }
   }
   if (!impacted.size) return;
@@ -1168,6 +1195,16 @@ function handleL1Updates(tuples: CompactL1Tuple[]): void {
   if (toLookup.length) enqueueUnknownAuthors(toLookup);
   if (contentPending.size) scheduleContentFlush(40);
   updateStatusControls();
+}
+
+function handleL0Sync(pairs: Array<[string, string]>): void {
+  if (!filterConfig?.country) return;
+  l0Cache.hydratePairs(pairs, filterConfig.country, true);
+  l0Cache.recompute(filterConfig.country, l1Cache);
+  geoRevision++;
+  if (!enabled || !onFeed) return;
+  for (const card of visibleTimelineArticles()) dirtyCards.add(card);
+  scheduleScan();
 }
 
 function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
@@ -1216,6 +1253,7 @@ setupPageBridgeListeners();
 registerBridgeCallbacks({
   onPrefsUpdated: applyPreferences,
   onL1Delta: (tuples) => handleL1Updates(tuples),
+  onL0Sync: (pairs) => handleL0Sync(pairs),
   onRateLimitUpdated: (until, stats) => {
     rateLimitedUntil = Math.max(0, until);
     if (stats) schedulerStats = stats;
@@ -1258,10 +1296,16 @@ function hydrateFastFromLocalStorage(): void {
           l1Cache.hydrate(decodeL1Tuples(storedL1!.tuples!));
         }
         if (storedPrefs && !prefs) {
+          l0Cache.recompute(storedPrefs.country, l1Cache);
           const cfg = extractPreRenderConfig(storedPrefs, prefsRevision);
           if (hasStoredTuples || !storedPrefs.filterEnabled) {
             l1SentToPage = true;
-            sendL1Hydrate(hasStoredTuples ? storedL1!.tuples! : [], cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled));
+            sendL1Hydrate(
+              hasStoredTuples ? storedL1!.tuples! : [],
+              cfg,
+              Boolean(storedPrefs.engine?.diagnosticsEnabled),
+              l0Cache.exportPairs(),
+            );
           } else {
             sendConfigUpdateToPage(cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled));
           }
@@ -1281,6 +1325,7 @@ function bootstrapFromBackground(): void {
     ok: boolean;
     prefs?: UserPreferences;
     tuples?: CompactL1Tuple[];
+    l0Pairs?: Array<[string, string]>;
     rateLimitedUntil?: number;
     schedulerStats?: SchedulerStatusInfo;
   }>('xalg:get_bootstrap').then((res) => {
@@ -1291,11 +1336,20 @@ function bootstrapFromBackground(): void {
     if (res.ok && res.prefs) {
       bootstrapRetryCount = 0;
       const cfg = extractPreRenderConfig(res.prefs, prefsRevision);
-      l1SentToPage = true;
-      sendL1Hydrate(res.tuples ?? [], cfg, Boolean(res.prefs.engine?.diagnosticsEnabled));
       if (res.tuples?.length) {
         l1Cache.hydrate(decodeL1Tuples(res.tuples));
       }
+      if (Array.isArray(res.l0Pairs)) {
+        l0Cache.hydratePairs(res.l0Pairs, res.prefs.country, true);
+      }
+      l0Cache.recompute(res.prefs.country, l1Cache);
+      l1SentToPage = true;
+      sendL1Hydrate(
+        res.tuples ?? [],
+        cfg,
+        Boolean(res.prefs.engine?.diagnosticsEnabled),
+        l0Cache.exportPairs(),
+      );
       applyPreferences(res.prefs);
       scheduleScan();
       return;

@@ -1,8 +1,17 @@
-import { preferredGeo } from '../geo/countries';
+import {
+  UMBRELLA_PLATFORM_REGIONS,
+  getAuthoritativeRegionForCode,
+  getCountryCodesInRegion,
+  getEffectiveCountrySets,
+  normalizeCountryCode,
+  preferredGeo,
+  reconcileGeoMetadata,
+} from '../geo/countries';
 import type { CompactL1Tuple } from '../geo/country-cache';
 import type {
   AccountProfile,
   AlgorithmPreset,
+  CountrySettings,
   EmergingTopicCluster,
   FilteredPostRecord,
   GeoMetadata,
@@ -337,7 +346,9 @@ export async function getTopGeoMetadataForL1(limit = 10_000, priorityCodes: stri
   // Pass 1: Immediately pull confirmed accounts matching excluded/priority country codes in bulk IPC reads
   if (store.indexNames.contains('code')) {
     const codeIdx = store.index('code');
-    const uniquePriority = Array.from(new Set(priorityCodes.filter(Boolean))).slice(0, 24);
+    const uniquePriority = Array.from(
+      new Set(priorityCodes.map((c) => normalizeCountryCode(c)).filter((c): c is string => Boolean(c))),
+    ).slice(0, 256);
     if (uniquePriority.length) {
       const perCodeRows = await Promise.all(
         uniquePriority.map((c) => reqPromise<GeoMetadata[]>(codeIdx.getAll(c, limit)).catch(() => [])),
@@ -347,22 +358,24 @@ export async function getTopGeoMetadataForL1(limit = 10_000, priorityCodes: stri
       }
     }
 
-    // Pass 2: Pull remaining confirmed accounts (null codes are excluded from IDB `code` index)
+    // Pass 2: Pull remaining confirmed accounts in one bulk index transfer (null codes are excluded from IDB `code` index)
     if (collected.size < limit) {
-      const remaining = Math.max(0, limit - collected.size);
-      const generalConfirmed = await reqPromise<GeoMetadata[]>(codeIdx.getAll(undefined, remaining)).catch(() => []);
-      for (const r of generalConfirmed) recordRow(r);
+      const generalConfirmed = await reqPromise<GeoMetadata[]>(codeIdx.getAll(undefined, limit)).catch(() => []);
+      for (const r of generalConfirmed) {
+        recordRow(r);
+        if (collected.size >= limit) break;
+      }
     }
   }
 
-  // Pass 3: Bounded recent window (max 1,200 steps) to recover recent umbrella/unknown entries
-  if (collected.size < limit) {
+  // Pass 3: Short bounded recent window (max 250 steps) only when confirmed pool is still small
+  if (collected.size < Math.min(limit, 4000)) {
     const cursorTarget = store.indexNames.contains('updatedAt')
       ? store.index('updatedAt').openCursor(null, 'prev')
       : store.openCursor();
     await new Promise<void>((resolve, reject) => {
       let steps = 0;
-      const maxSteps = Math.min(1200, Math.max(200, limit - collected.size + 400));
+      const maxSteps = Math.min(250, limit - collected.size);
       cursorTarget.onsuccess = () => {
         const cursor = cursorTarget.result;
         if (!cursor || steps >= maxSteps || collected.size >= limit) {
@@ -381,15 +394,82 @@ export async function getTopGeoMetadataForL1(limit = 10_000, priorityCodes: stri
     return Array.from(collected.values());
   }
 
-  const prioritySet = new Set(priorityCodes);
+  const prioritySet = new Set(
+    priorityCodes.map((c) => normalizeCountryCode(c)).filter((c): c is string => Boolean(c)),
+  );
   return Array.from(collected.values())
     .sort((a, b) => {
-      const aPrio = a.code && prioritySet.has(a.code) ? 2 : a.provenance === 'platform_inferred' || a.code ? 1 : 0;
-      const bPrio = b.code && prioritySet.has(b.code) ? 2 : b.provenance === 'platform_inferred' || b.code ? 1 : 0;
+      const aCode = normalizeCountryCode(a.code);
+      const bCode = normalizeCountryCode(b.code);
+      const aPrio = aCode && prioritySet.has(aCode) ? 2 : a.provenance === 'platform_inferred' || aCode ? 1 : 0;
+      const bPrio = bCode && prioritySet.has(bCode) ? 2 : b.provenance === 'platform_inferred' || bCode ? 1 : 0;
       if (aPrio !== bPrio) return bPrio - aPrio;
       return (b.updatedAt || 0) - (a.updatedAt || 0);
     })
     .slice(0, limit);
+}
+
+/**
+ * Queries ONLY the IndexedDB `code` index for verified excluded accounts to populate the
+ * L0 blocked-identity memory layer without scanning non-excluded L2 entries.
+ */
+export async function getExcludedIdsFromL2(
+  country: CountrySettings,
+  limit = 50_000,
+): Promise<Array<[string, string]>> {
+  if (limit <= 0 || typeof indexedDB === 'undefined') return [];
+  const sets = getEffectiveCountrySets(country);
+  if (!sets.blockedRegions.size && !sets.effectiveExcludedCodes.size) return [];
+
+  const targetKeys = new Set<string>(sets.effectiveExcludedCodes);
+  const overlappingRegions = new Set<string>(sets.blockedRegions);
+  for (const reg of sets.blockedRegions) {
+    targetKeys.add(`REG:${reg}`);
+  }
+  for (const code of sets.effectiveExcludedCodes) {
+    const reg = getAuthoritativeRegionForCode(code);
+    if (reg) {
+      overlappingRegions.add(reg);
+      targetKeys.add(`REG:${reg}`);
+    }
+  }
+  for (const [rawKey, def] of Object.entries(UMBRELLA_PLATFORM_REGIONS)) {
+    const overlaps = def.countryCodes?.length
+      ? def.countryCodes.some((c) => {
+          const norm = normalizeCountryCode(c);
+          if (!norm) return false;
+          if (sets.effectiveExcludedCodes.has(norm)) return true;
+          const r = getAuthoritativeRegionForCode(norm);
+          return Boolean(r && sets.blockedRegions.has(r));
+        })
+      : def.regions.some((r) => sets.blockedRegions.has(r) || overlappingRegions.has(r));
+    if (overlaps) targetKeys.add(`RAW:${rawKey}`);
+  }
+
+  const db = await openDatabase();
+  const tx = db.transaction('geo', 'readonly');
+  const store = tx.objectStore('geo');
+  if (!store.indexNames.contains('code')) return [];
+  const codeIdx = store.index('code');
+  const keys = Array.from(targetKeys);
+  const chunks = await Promise.all(
+    keys.map((key) => reqPromise<GeoMetadata[]>(codeIdx.getAll(key, limit)).catch(() => [])),
+  );
+
+  const pairs = new Map<string, string>();
+  for (const rows of chunks) {
+    for (const row of rows) {
+      if (!row?.accountId || !/^\d+$/.test(row.accountId)) continue;
+      if (row.provenance !== 'platform_inferred' || row.negativeUntil) continue;
+      const norm = normalizeCountryCode(row.code);
+      if (!norm) continue;
+      if (!pairs.has(row.accountId)) {
+        pairs.set(row.accountId, norm);
+        if (pairs.size >= limit) return Array.from(pairs.entries());
+      }
+    }
+  }
+  return Array.from(pairs.entries());
 }
 
 const recentGeoRows = new Map<string, { record: GeoMetadata | null; expiresAt: number }>();
@@ -449,8 +529,18 @@ export async function upsertGeoMetadata(items: GeoMetadata[]): Promise<void> {
         await reqPromise(store.delete(syntheticKey));
       }
     }
-    const next = preferredGeo(merged, item);
-    if (next === item) await reqPromise(store.put(item));
+    const next = reconcileGeoMetadata(item, merged);
+    if (
+      !existing ||
+      next.code !== existing.code ||
+      next.handle !== existing.handle ||
+      next.provenance !== existing.provenance ||
+      next.updatedAt !== existing.updatedAt ||
+      next.nextRefreshAt !== existing.nextRefreshAt ||
+      next.locationAccurate !== existing.locationAccurate
+    ) {
+      await reqPromise(store.put(next));
+    }
   }
   await txDone(tx);
   geoWriteRevision += 1;

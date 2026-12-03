@@ -50,9 +50,21 @@ export function callPageBridge<T = any>(type: string, payload?: unknown, timeout
   });
 }
 
-export function sendL1Hydrate(tuples: CompactL1Tuple[], config: PreRenderFilterConfig, diagnosticsEnabled: boolean): void {
+export function sendL1Hydrate(
+  tuples: CompactL1Tuple[],
+  config: PreRenderFilterConfig,
+  diagnosticsEnabled: boolean,
+  l0Pairs?: Array<[string, string]>,
+): void {
   window.postMessage(
-    { channel: CHANNEL, from: 'extension', type: 'l1_hydrate', payload: { tuples, config, diagnosticsEnabled } },
+    { channel: CHANNEL, from: 'extension', type: 'l1_hydrate', payload: { tuples, config, diagnosticsEnabled, l0Pairs } },
+    ORIGIN,
+  );
+}
+
+export function sendL0SyncToPage(l0Pairs: Array<[string, string]>): void {
+  window.postMessage(
+    { channel: CHANNEL, from: 'extension', type: 'l0_sync', payload: { l0Pairs } },
     ORIGIN,
   );
 }
@@ -108,6 +120,7 @@ let onTimelineCaptured: ((payload: TimelineCapturedPayload) => void) | null = nu
 let onTimelineFallback: ((info: { source: FeedSource; opName: string }) => void) | null = null;
 let onStrictBufferStatus: ((status: StrictBufferStatus) => void) | null = null;
 let onL1Delta: ((tuples: CompactL1Tuple[], revision: number) => void) | null = null;
+let onL0Sync: ((l0Pairs: Array<[string, string]>) => void) | null = null;
 let onPrefsUpdated: ((prefs: UserPreferences) => void) | null = null;
 let onRateLimitUpdated: ((until: number, stats?: any) => void) | null = null;
 
@@ -117,6 +130,7 @@ export function registerBridgeCallbacks(callbacks: {
   onTimelineFallback?: (info: { source: FeedSource; opName: string }) => void;
   onStrictBufferStatus?: (status: StrictBufferStatus) => void;
   onL1Delta?: (tuples: CompactL1Tuple[], revision: number) => void;
+  onL0Sync?: (l0Pairs: Array<[string, string]>) => void;
   onPrefsUpdated?: (prefs: UserPreferences) => void;
   onRateLimitUpdated?: (until: number, stats?: any) => void;
 }): void {
@@ -125,6 +139,7 @@ export function registerBridgeCallbacks(callbacks: {
   onTimelineFallback = callbacks.onTimelineFallback || null;
   onStrictBufferStatus = callbacks.onStrictBufferStatus || null;
   onL1Delta = callbacks.onL1Delta || null;
+  onL0Sync = callbacks.onL0Sync || null;
   onPrefsUpdated = callbacks.onPrefsUpdated || null;
   onRateLimitUpdated = callbacks.onRateLimitUpdated || null;
 }
@@ -208,6 +223,12 @@ export function setupPageBridgeListeners(): void {
       const tuples = message.payload.tuples as CompactL1Tuple[];
       sendL1DeltaToPage(tuples);
       onL1Delta?.(tuples, Number(message.payload.revision) || 0);
+      return;
+    }
+    if (message?.type === 'xalg:l0_sync' && Array.isArray(message.payload?.pairs)) {
+      const l0Pairs = message.payload.pairs as Array<[string, string]>;
+      sendL0SyncToPage(l0Pairs);
+      onL0Sync?.(l0Pairs);
       return;
     }
     if (message?.type === 'xalg:rate_limit_updated') {

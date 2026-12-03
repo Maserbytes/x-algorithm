@@ -1,6 +1,12 @@
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
-import { COUNTRIES, MACRO_REGIONS } from '../geo/countries';
+import {
+  COUNTRIES,
+  MACRO_REGIONS,
+  getEffectiveCountrySets,
+  normalizeCountryCode,
+  normalizeRegionId,
+} from '../geo/countries';
 import {
   buildAboutAccountUrl,
   buildPostUrl,
@@ -168,27 +174,40 @@ function PopupApp() {
 
   if (!prefs) return <div class="xa-popup">Loading…</div>;
 
-  const blockedRegions = prefs.country.blockedRegions || [];
-  const excluded = new Set(prefs.country.excludedCodes || []);
+  const blockedRegions = (prefs.country.blockedRegions || []).map((r) => normalizeRegionId(r) || r);
+  const countrySets = getEffectiveCountrySets(prefs.country);
+  const directExcluded = countrySets.directExcludedCodes;
+  const effectiveExcluded = countrySets.effectiveExcludedCodes;
   const blockedHandles = new Set((prefs.filters.blockedHandles || []).map((h) => h.toLowerCase()));
 
   const toggleRegion = (id: string) => {
-    const next = blockedRegions.includes(id)
-      ? blockedRegions.filter((r) => r !== id)
-      : [...blockedRegions, id];
+    const normId = normalizeRegionId(id) || id;
+    const isBlocked = blockedRegions.includes(normId);
+    const next = isBlocked
+      ? blockedRegions.filter((r) => r !== normId)
+      : [...blockedRegions, normId];
+    // Preserve individual excludedCodes & preferences independently of region toggles
     void commit(
       { ...prefs, country: { ...prefs.country, blockedRegions: next } },
-      `${MACRO_REGIONS.find((r) => r.id === id)?.label || id} ${next.includes(id) ? 'blocked' : 'unblocked'}`
+      `${MACRO_REGIONS.find((r) => r.id === normId)?.label || normId} ${next.includes(normId) ? 'blocked' : 'unblocked'}`
     );
   };
 
   const toggleCountry = (code: string) => {
-    const next = excluded.has(code)
-      ? prefs.country.excludedCodes.filter((c) => c !== code)
-      : [...prefs.country.excludedCodes, code];
+    const normCode = normalizeCountryCode(code) || code.toUpperCase();
+    const currentlyDirect = (prefs.country.excludedCodes || []).some(
+      (c) => normalizeCountryCode(c) === normCode,
+    );
+    const next = currentlyDirect
+      ? prefs.country.excludedCodes.filter((c) => normalizeCountryCode(c) !== normCode)
+      : [...prefs.country.excludedCodes, normCode];
+    const nextPrefs = { ...(prefs.country.preferences || {}) };
+    if (currentlyDirect && nextPrefs[normCode] === 0) {
+      delete nextPrefs[normCode];
+    }
     void commit(
-      { ...prefs, country: { ...prefs.country, excludedCodes: next } },
-      `${code} ${next.includes(code) ? 'blocked' : 'unblocked'}`
+      { ...prefs, country: { ...prefs.country, excludedCodes: next, preferences: nextPrefs } },
+      `${normCode} ${next.includes(normCode) ? 'blocked' : 'unblocked'}`
     );
   };
 
@@ -319,8 +338,12 @@ function PopupApp() {
                   country && (
                     <Check
                       key={country.code}
-                      label={`${country.code} · ${country.name}`}
-                      checked={excluded.has(country.code)}
+                      label={`${country.code} · ${country.name}${
+                        !directExcluded.has(country.code) && countrySets.blockedRegions.has(country.region)
+                          ? ' (region)'
+                          : ''
+                      }`}
+                      checked={effectiveExcluded.has(country.code)}
                       onClick={() => toggleCountry(country.code)}
                     />
                   )

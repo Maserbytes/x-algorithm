@@ -153,11 +153,28 @@ function platformLocationFields(about: any) {
   };
 }
 
+function unwrapUserNode(rawUser: any): any {
+  let node = rawUser;
+  for (let depth = 0; depth < 4 && node && typeof node === 'object'; depth++) {
+    if (node.user && typeof node.user === 'object') {
+      node = node.user;
+      continue;
+    }
+    if (node.result && typeof node.result === 'object' && node.result !== node) {
+      node = node.result;
+      continue;
+    }
+    break;
+  }
+  return node;
+}
+
 function extractUserObject(rawUser: any): AccountProfile | null {
-  const user = rawUser?.result || rawUser;
+  const user = unwrapUserNode(rawUser);
   if (!user || typeof user !== 'object') return null;
-  const id = String(user.rest_id || '');
-  const handle = normalizeHandle(user.core?.screen_name || user.legacy?.screen_name);
+  if (user.__typename === 'UserUnavailable' || user.__typename === 'UserTombstone') return null;
+  const id = String(user.rest_id || user.id_str || '');
+  const handle = normalizeHandle(user.core?.screen_name || user.legacy?.screen_name || user.screen_name);
   if (!id || !handle) return null;
 
   const persp = user.relationship_perspectives || {};
@@ -461,17 +478,18 @@ export function parseTimelinePayload(payload: any, source: FeedSource): ParsedTi
 }
 
 export function parseAboutAccountPayload(payload: any, fallbackHandle = ''): ParsedAboutAccountResult | null {
-  const res =
+  const raw =
     payload?.data?.user_result_by_screen_name?.result ||
     payload?.data?.user_result?.result ||
     payload?.data?.user?.result;
+  const res = unwrapUserNode(raw);
   if (!res || typeof res !== 'object') return null;
 
   if (res.__typename === 'UserUnavailable' || res.__typename === 'UserTombstone') return null;
 
   const about = res.about_profile || res.aboutProfile || res;
-  const accountId = String(res.rest_id || '');
-  const handle = normalizeHandle(res.core?.screen_name || res.legacy?.screen_name || fallbackHandle);
+  const accountId = String(res.rest_id || res.id_str || '');
+  const handle = normalizeHandle(res.core?.screen_name || res.legacy?.screen_name || res.screen_name || fallbackHandle);
   if (!handle) return null;
   return {
     accountId,

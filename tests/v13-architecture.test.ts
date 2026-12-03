@@ -1,12 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import { PerfDiagnostics } from '../src/diagnostics/perf-diagnostics';
 import {
+  L0BlockedAccounts,
   L1CountryCache,
+  checkLocationRule,
   decodeL1Tuples,
   encodeL1Tuples,
   evaluatePostPreRender,
   extractPreRenderConfig,
+  isL0CodeExcluded,
   toL1GeoEntry,
+  type CompactL1Tuple,
 } from '../src/geo/country-cache';
 import {
   buildAboutAccountUrl,
@@ -14,7 +18,16 @@ import {
   formatBlockedLocationSummary,
   formatBlockedStageLabel,
 } from '../src/geo/blocked-log-utils';
-import { buildGeoMetadata } from '../src/geo/countries';
+import {
+  MACRO_REGIONS,
+  buildGeoMetadata,
+  getCountryCodesInRegion,
+  getEffectiveExcludedCodes,
+  isCountryExcluded,
+  normalizeCountryCode,
+  reconcileGeoMetadata,
+} from '../src/geo/countries';
+import { evaluateHardFilters } from '../src/filters/filter-engine';
 import { GeoLookupScheduler } from '../src/geo/lookup-scheduler';
 import { transformTimelinePayload } from '../src/injected/timeline-transformer';
 import { createDefaultPreferences } from '../src/presets/defaults';
@@ -706,5 +719,628 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
     expect(formatBlockedStageLabel('dom_live')).toBe('Live DOM hidden');
     expect(buildPostUrl('us_quoter', '5002')).toBe('https://x.com/us_quoter/status/5002');
     expect(buildAboutAccountUrl('sa_quoted')).toBe('https://x.com/sa_quoted/about');
+  });
+
+  it('inherits all constituent countries for every blocked region even with null/stale macroRegion and preserves independent exclusions', () => {
+    const now = 1_750_000_000_000;
+    const southAsiaCodes = ['IN', 'PK', 'BD', 'LK', 'NP', 'BT', 'MV', 'AF'];
+    for (const filteringMode of ['smooth', 'strict'] as const) {
+      const prefs = createDefaultPreferences();
+      prefs.filterEnabled = true;
+      prefs.country.excludedCodes = [];
+      prefs.country.blockedRegions = ['south_asia'];
+      prefs.country.filteringMode = filteringMode;
+      prefs.country.requireConfirmedLocation = true;
+
+      for (const code of southAsiaCodes) {
+        expect(isCountryExcluded(prefs.country, code)).toBe(true);
+        expect(isCountryExcluded(prefs.country, ` ${code.toLowerCase()} `)).toBe(true);
+
+        // Null macroRegion and even corrupted/stale macroRegion must still be excluded via catalog lookup
+        const nullMacro = {
+          code: code.toLowerCase(),
+          label: null,
+          macroRegion: null,
+          provenance: 'platform_inferred' as const,
+          locationAccurate: true,
+        };
+        const wrongMacro = { ...nullMacro, macroRegion: 'east_asia' as const };
+        expect(checkLocationRule(nullMacro, prefs.country)).toContain('Blocked region');
+        expect(checkLocationRule(wrongMacro, prefs.country)).toContain('Blocked region');
+
+        const cache = new L1CountryCache(50);
+        cache.set({
+          accountId: `sa_${code}`,
+          handle: `user_${code.toLowerCase()}`,
+          code: code.toLowerCase(),
+          label: null,
+          macroRegion: null,
+          provenance: 'platform_inferred',
+          locationAccurate: true,
+          updatedAt: now,
+          nextRefreshAt: now + 86_400_000,
+          negativeUntil: null,
+          lastFailureAt: null,
+          consecutiveFailures: 0,
+        });
+        expect(cache.classify(`sa_${code}`, `user_${code.toLowerCase()}`, prefs.country, now)).toMatchObject({
+          status: 'excluded',
+          needsLookup: false,
+        });
+
+        const evalRes = evaluatePostPreRender(
+          { id: `p_${code}`, authors: [{ id: `sa_${code}`, handle: `user_${code.toLowerCase()}` }] },
+          extractPreRenderConfig(prefs, 1),
+          cache,
+          now,
+        );
+        expect(evalRes.verdict).toBe('block_country');
+
+        const hard = evaluateHardFilters(
+          {
+            id: `p_${code}`,
+            canonicalId: `p_${code}`,
+            authorId: `sa_${code}`,
+            authorHandle: `user_${code.toLowerCase()}`,
+            authorName: code,
+            authorAvatar: '',
+            authorVerified: false,
+            authorBlueVerified: false,
+            isFollowing: false,
+            isFollowedBy: false,
+            isMutual: false,
+            createdAt: now,
+            collectedAt: now,
+            lastSeenAt: now,
+            sources: ['for_you'],
+            kind: 'post',
+            isThread: false,
+            inReplyToId: null,
+            inReplyToHandle: null,
+            repostedByHandle: null,
+            repostedByName: null,
+            text: 'Test post',
+            isLongForm: false,
+            language: 'en',
+            formats: ['text'],
+            media: [],
+            poll: null,
+            card: null,
+            quotedPost: null,
+            urls: [],
+            hashtags: [],
+            mentions: [],
+            metrics: { views: 100, likes: 1, reposts: 0, replies: 0, bookmarks: 0, quotes: 0 },
+            viewerState: { liked: false, reposted: false, bookmarked: false },
+            textHash: 'h',
+          },
+          { ...cache.get(`sa_${code}`, null)!, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 },
+          prefs,
+        );
+        expect(hard).not.toBeNull();
+        expect(hard?.primaryCategory).toBe('country');
+        expect(hard?.reasons[0]).toContain('Blocked region');
+      }
+    }
+
+    // Verify legacy compact tuple decode with null macroRegion and Sri Lanka (LK)
+    const legacyTuples: CompactL1Tuple[] = [['9901', 'lk_legacy', 'lk', 'Sri Lanka', null, 'p', 1, now, now + 86_400_000, 0, 0, 0]];
+    const decodedCache = new L1CountryCache(50);
+    decodedCache.hydrate(decodeL1Tuples(legacyTuples));
+    const saPrefs = createDefaultPreferences();
+    saPrefs.filterEnabled = true;
+    saPrefs.country.excludedCodes = [];
+    saPrefs.country.blockedRegions = ['south_asia'];
+    expect(decodedCache.classify('9901', 'lk_legacy', saPrefs.country, now).status).toBe('excluded');
+
+    // Loop over every supported macro-region and confirm all constituent countries inherit exclusion
+    for (const region of MACRO_REGIONS) {
+      const codes = getCountryCodesInRegion(region.id);
+      expect(codes.length).toBeGreaterThan(0);
+      const regionPrefs = createDefaultPreferences();
+      regionPrefs.filterEnabled = true;
+      regionPrefs.country.excludedCodes = [];
+      regionPrefs.country.blockedRegions = [region.id];
+      for (const code of codes) {
+        expect(isCountryExcluded(regionPrefs.country, code)).toBe(true);
+        expect(
+          checkLocationRule(
+            { code, label: null, macroRegion: null, provenance: 'platform_inferred', locationAccurate: true },
+            regionPrefs.country,
+          ),
+        ).toContain('Blocked region');
+      }
+    }
+
+    // Preserve explicit individual excludedCodes independently when toggling blockedRegions, with zero new lookups
+    const basePrefs = createDefaultPreferences();
+    basePrefs.filterEnabled = true;
+    basePrefs.country.excludedCodes = ['IN'];
+    basePrefs.country.blockedRegions = ['south_asia'];
+    expect(Array.from(getEffectiveExcludedCodes(basePrefs.country))).toEqual(expect.arrayContaining(southAsiaCodes));
+
+    const toggleCache = new L1CountryCache(100);
+    toggleCache.set(toL1GeoEntry(buildGeoMetadata({ accountId: '101', handle: 'in_acc', platformLocation: 'India', locationAccurate: true })));
+    toggleCache.set(toL1GeoEntry(buildGeoMetadata({ accountId: '102', handle: 'lk_acc', platformLocation: 'Sri Lanka', locationAccurate: true })));
+    toggleCache.set(toL1GeoEntry(buildGeoMetadata({ accountId: '103', handle: 'af_broad', platformLocation: 'Africa', locationAccurate: true })));
+    for (const e of toggleCache.values()) {
+      toggleCache.set({ ...e, updatedAt: now, nextRefreshAt: now + 86_400_000 });
+    }
+
+    // Africa stays allowed when only South Asia + India are blocked (broad-region ambiguity preserved)
+    expect(toggleCache.classify('103', 'af_broad', basePrefs.country, now)).toMatchObject({ status: 'allowed', needsLookup: false });
+
+    const toggledOff = { ...basePrefs, country: { ...basePrefs.country, blockedRegions: [] as string[] } };
+    expect(toggledOff.country.excludedCodes).toEqual(['IN']);
+    const lkEntry = buildGraphqlEntry({ id: '6102', authorId: '102', handle: 'lk_acc', text: 'Colombo news' });
+    const inEntry = buildGraphqlEntry({ id: '6101', authorId: '101', handle: 'in_acc', text: 'Delhi news' });
+    const payload = {
+      data: {
+        home: {
+          home_timeline_urt: {
+            instructions: [{ type: 'TimelineAddEntries', entries: [lkEntry, inEntry] }],
+          },
+        },
+      },
+    };
+    const resAfterUnblock = transformTimelinePayload({
+      payload,
+      source: 'for_you',
+      opName: 'HomeTimeline',
+      config: extractPreRenderConfig(toggledOff, 1),
+      cache: toggleCache,
+    });
+    expect(resAfterUnblock.unknownAuthors).toHaveLength(0);
+    expect(resAfterUnblock.blocked.map((b) => b.authorHandle)).toEqual(['in_acc']);
+    expect(resAfterUnblock.emittedTweetCount).toBe(1);
+  });
+
+  it('reconciles conflicting/corrected metadata within TTL, prevents blocked accounts downgrading on refresh, and reproduces @MuzanKizuki fixture without hardcoding', () => {
+    const now = 1_760_000_000_000;
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = ['IN'];
+    prefs.country.blockedRegions = [];
+    prefs.country.requireConfirmedLocation = true;
+
+    // 1. Metadata reconciliation precedence: platform > bio, newer platform > older platform within TTL
+    const initialPlatform = buildGeoMetadata({
+      accountId: '1926702454118223872',
+      handle: 'MuzanKizuki',
+      platformLocation: 'Africa',
+      locationAccurate: true,
+      profileLocation: 'Tokyo, Japan',
+    });
+    initialPlatform.updatedAt = now;
+    const staleBioLater = buildGeoMetadata({
+      accountId: '1926702454118223872',
+      handle: 'MuzanKizuki',
+      profileLocation: 'Tokyo, Japan',
+    });
+    staleBioLater.updatedAt = now + 5_000;
+    expect(reconcileGeoMetadata(staleBioLater, initialPlatform).code).toBe('RAW:africa');
+
+    const olderWrongPlatform = buildGeoMetadata({
+      accountId: '1926702454118223872',
+      handle: 'MuzanKizuki',
+      platformLocation: 'India',
+      locationAccurate: true,
+    });
+    olderWrongPlatform.updatedAt = now - 10_000;
+    expect(reconcileGeoMetadata(olderWrongPlatform, initialPlatform).code).toBe('RAW:africa');
+
+    // 2. Sanitized @MuzanKizuki modern GraphQL fixture (core.screen_name without user.legacy)
+    const muzanEntry = {
+      entryId: 'tweet-2128383484435574941',
+      sortIndex: '2128383484435574941',
+      content: {
+        entryType: 'TimelineTimelineItem',
+        itemContent: {
+          itemType: 'TimelineTweet',
+          tweet_results: {
+            result: {
+              __typename: 'Tweet',
+              rest_id: '2128383484435574941',
+              core: {
+                user_results: {
+                  result: {
+                    __typename: 'User',
+                    rest_id: '1926702454118223872',
+                    core: { screen_name: 'MuzanKizuki', name: 'K.Muzan' },
+                    location: { location: 'Tokyo, Japan' },
+                    about_profile: { account_based_in: 'Africa', location_accurate: true },
+                  },
+                },
+              },
+              legacy: {
+                id_str: '2128383484435574941',
+                full_text: 'Sample post fixture',
+              },
+            },
+          },
+        },
+      },
+    };
+    const cache = new L1CountryCache(100);
+    const l0 = new L0BlockedAccounts(1000);
+    const makePayload = (entry: any) => ({
+      data: { home: { home_timeline_urt: { instructions: [{ type: 'TimelineAddEntries', entries: [entry] }] } } },
+    });
+
+    const firstPass = transformTimelinePayload({
+      payload: makePayload(structuredClone(muzanEntry)),
+      source: 'for_you',
+      opName: 'HomeTimeline',
+      config: extractPreRenderConfig(prefs, 1),
+      cache,
+      l0,
+    });
+    expect(firstPass.emittedTweetCount).toBe(1);
+    expect(cache.get('1926702454118223872', 'muzankizuki')?.code).toBe('RAW:africa');
+    expect(l0.has('1926702454118223872')).toBe(false);
+
+    // Blocking overlapping region (sub_saharan_africa) blocks RAW:africa cleanly
+    const regionOverlapPrefs = {
+      ...prefs,
+      country: { ...prefs.country, excludedCodes: [], blockedRegions: ['sub_saharan_africa'] },
+    };
+    expect(
+      cache.classify('1926702454118223872', 'muzankizuki', regionOverlapPrefs.country, Date.now()).status,
+    ).toBe('excluded');
+
+    // Within-TTL correction: if platform reports India later, L1 and L0 update immediately
+    const correctedEntry = structuredClone(muzanEntry);
+    correctedEntry.content.itemContent.tweet_results.result.core.user_results.result.about_profile = {
+      account_based_in: 'India',
+      location_accurate: true,
+    };
+    const correctedPass = transformTimelinePayload({
+      payload: makePayload(correctedEntry),
+      source: 'for_you',
+      opName: 'HomeTimeline',
+      config: extractPreRenderConfig(prefs, 1),
+      cache,
+      l0,
+    });
+    expect(correctedPass.blocked).toHaveLength(1);
+    expect(cache.get('1926702454118223872', 'muzankizuki')?.code).toBe('IN');
+    expect(l0.get('1926702454118223872')).toBe('IN');
+
+    // 3. Stale/pending/temp_failure confirmed-excluded account never downgrades to allowed during refresh
+    const staleExcludedCache = new L1CountryCache(100);
+    staleExcludedCache.set({
+      accountId: '55501',
+      handle: 'stale_in',
+      code: 'IN',
+      label: 'India',
+      macroRegion: 'south_asia',
+      provenance: 'platform_inferred',
+      locationAccurate: true,
+      updatedAt: now - 10 * 86_400_000,
+      nextRefreshAt: now - 1000,
+      negativeUntil: null,
+      lastFailureAt: now - 500,
+      consecutiveFailures: 2,
+    });
+    staleExcludedCache.markPending('stale_in', now);
+    expect(staleExcludedCache.classify('55501', 'stale_in', prefs.country, now)).toMatchObject({
+      status: 'excluded',
+      needsLookup: false,
+    });
+  });
+
+  it('closes author-extraction bypasses (wrapped users, numeric user_id_str fallback, quotes/reposts, Strict unresolved withholding)', () => {
+    const now = 1_760_000_000_000;
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = [];
+    prefs.country.blockedRegions = ['south_asia'];
+    prefs.country.filteringMode = 'strict';
+    prefs.country.requireConfirmedLocation = true;
+
+    const cache = new L1CountryCache(100);
+    const l0 = new L0BlockedAccounts(1000);
+    const seedIn = toL1GeoEntry(buildGeoMetadata({ accountId: '7701', handle: 'wrapped_in', platformLocation: 'India', locationAccurate: true }));
+    const seedLk = toL1GeoEntry(buildGeoMetadata({ accountId: '7702', handle: 'quote_lk', platformLocation: 'Sri Lanka', locationAccurate: true }));
+    const seedNumOnly = toL1GeoEntry(buildGeoMetadata({ accountId: '7703', handle: 'num_only_in', platformLocation: 'India', locationAccurate: true }));
+    const seedReposter = toL1GeoEntry(buildGeoMetadata({ accountId: '7704', handle: 'reposter_lk', platformLocation: 'Sri Lanka', locationAccurate: true }));
+    for (const e of [seedIn, seedLk, seedNumOnly, seedReposter]) {
+      const fresh = { ...e, updatedAt: now, nextRefreshAt: now + 86_400_000 };
+      cache.set(fresh);
+      l0.updateFromEntry(fresh, prefs.country);
+    }
+
+    // 1. UserWithVisibilityResults + TweetWithVisibilityResults
+    const wrappedEntry = {
+      entryId: 'tweet-8101',
+      sortIndex: '8101',
+      content: {
+        entryType: 'TimelineTimelineItem',
+        itemContent: {
+          itemType: 'TimelineTweet',
+          tweet_results: {
+            result: {
+              __typename: 'TweetWithVisibilityResults',
+              tweet: {
+                rest_id: '8101',
+                core: {
+                  user_results: {
+                    result: {
+                      __typename: 'UserWithVisibilityResults',
+                      user: {
+                        rest_id: '7701',
+                        core: { screen_name: 'wrapped_in' },
+                      },
+                    },
+                  },
+                },
+                legacy: { id_str: '8101', full_text: 'Wrapped tweet and user' },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    // 2. Missing screen_name but numeric legacy.user_id_str present -> recovered and blocked by L0/L1
+    const numericOnlyEntry = {
+      entryId: 'tweet-8102',
+      sortIndex: '8102',
+      content: {
+        entryType: 'TimelineTimelineItem',
+        itemContent: {
+          itemType: 'TimelineTweet',
+          tweet_results: {
+            result: {
+              __typename: 'Tweet',
+              rest_id: '8102',
+              core: { user_results: { result: {} } },
+              legacy: { id_str: '8102', user_id_str: '7703', full_text: 'Missing screen_name, only user_id_str' },
+            },
+          },
+        },
+      },
+    };
+
+    // 3. Repost where target tweet author is missing but reposter (reposter_lk) is in South Asia -> blocked!
+    const repostBlockedEntry = {
+      entryId: 'tweet-8103',
+      sortIndex: '8103',
+      content: {
+        entryType: 'TimelineTimelineItem',
+        itemContent: {
+          itemType: 'TimelineTweet',
+          tweet_results: {
+            result: {
+              __typename: 'Tweet',
+              rest_id: '8103',
+              core: {
+                user_results: {
+                  result: {
+                    rest_id: '7704',
+                    core: { screen_name: 'reposter_lk' },
+                  },
+                },
+              },
+              legacy: {
+                id_str: '8103',
+                full_text: 'RT @unknown_orig: hello',
+                retweeted_status_result: {
+                  result: {
+                    __typename: 'Tweet',
+                    rest_id: '81030',
+                    core: { user_results: { result: {} } },
+                    legacy: { id_str: '81030', full_text: 'hello' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    // 4. Quoted tweet wrapped in TweetWithVisibilityResults belonging to Sri Lanka (LK) -> blocked!
+    const quotedLkEntry = buildGraphqlEntry({ id: '8104', authorId: '7799', handle: 'jp_safe_quoter', text: 'Look at this quote' });
+    cache.set({
+      ...toL1GeoEntry(buildGeoMetadata({ accountId: '7799', handle: 'jp_safe_quoter', platformLocation: 'Japan', locationAccurate: true })),
+      updatedAt: now,
+      nextRefreshAt: now + 86_400_000,
+    });
+    (quotedLkEntry.content.itemContent.tweet_results.result as any).quoted_status_result = {
+      result: {
+        __typename: 'TweetWithVisibilityResults',
+        tweet: {
+          rest_id: '81040',
+          core: { user_results: { result: { rest_id: '7702', core: { screen_name: 'quote_lk' } } } },
+          legacy: { id_str: '81040', full_text: 'Colombo update' },
+        },
+      },
+    };
+
+    // 5. Identifiable tweet content with completely stripped author identity -> withheld in Strict mode (never leaked!)
+    const unresolvableEntry = {
+      entryId: 'tweet-8105',
+      sortIndex: '8105',
+      content: {
+        entryType: 'TimelineTimelineItem',
+        itemContent: {
+          itemType: 'TimelineTweet',
+          tweet_results: {
+            result: {
+              __typename: 'Tweet',
+              rest_id: '8105',
+              core: { user_results: { result: {} } },
+              legacy: { id_str: '8105', full_text: 'Stripped author object leak attempt' },
+            },
+          },
+        },
+      },
+    };
+
+    // 6. Pure non-tweet cursor entry must remain preserved
+    const cursorEntry = {
+      entryId: 'cursor-bottom-8105',
+      content: { entryType: 'TimelineTimelineCursor', cursorType: 'Bottom', value: 'cur_bottom_1' },
+    };
+
+    const res = transformTimelinePayload({
+      payload: {
+        data: {
+          home: {
+            home_timeline_urt: {
+              instructions: [
+                {
+                  type: 'TimelineAddEntries',
+                  entries: [wrappedEntry, numericOnlyEntry, repostBlockedEntry, quotedLkEntry, unresolvableEntry, cursorEntry],
+                },
+              ],
+            },
+          },
+        },
+      },
+      source: 'for_you',
+      opName: 'HomeTimeline',
+      config: extractPreRenderConfig(prefs, 1),
+      cache,
+      l0,
+    });
+
+    expect(res.emittedTweetCount).toBe(0);
+    expect(res.blocked).toHaveLength(4);
+    expect(res.withheld.some((w) => w.id === '8105')).toBe(true);
+    expect(res.bottomCursor).toBe('cur_bottom_1');
+  });
+
+  it('validates L0BlockedAccounts parity, L1-eviction + handle-rename reliability gain, and lookup benchmark', () => {
+    const now = 1_760_000_000_000;
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = [];
+    prefs.country.blockedRegions = ['south_asia'];
+    prefs.country.filteringMode = 'smooth';
+    prefs.country.requireConfirmedLocation = true;
+    const cfg = extractPreRenderConfig(prefs, 1);
+
+    // 1. Reliability gain: fill 10,000-entry L1 cache with 2,000 excluded IDs first, then 10,000 allowed JP entries -> L1 evicts the 2,000 excluded entries,
+    //    whereas L0 hydrated from persistent L2 pairs preserves 50,000 IDs and catches evicted + renamed accounts!
+    const l1 = new L1CountryCache(10_000);
+    const l2Pairs: Array<[string, string]> = [];
+    const l0 = new L0BlockedAccounts(50_000);
+
+    for (let i = 0; i < 2_000; i++) {
+      const id = String(100_000 + i);
+      l2Pairs.push([id, 'LK']);
+      l1.set({
+        accountId: id,
+        handle: `evicted_lk_${i}`,
+        code: 'LK',
+        label: 'Sri Lanka',
+        macroRegion: 'south_asia',
+        provenance: 'platform_inferred',
+        locationAccurate: true,
+        updatedAt: now,
+        nextRefreshAt: now + 86_400_000,
+        negativeUntil: null,
+        lastFailureAt: null,
+        consecutiveFailures: 0,
+      });
+    }
+    for (let i = 0; i < 10_000; i++) {
+      const id = String(200_000 + i);
+      l1.set({
+        accountId: id,
+        handle: `jp_keep_${i}`,
+        code: 'JP',
+        label: 'Japan',
+        macroRegion: 'east_asia',
+        provenance: 'platform_inferred',
+        locationAccurate: true,
+        updatedAt: now,
+        nextRefreshAt: now + 86_400_000,
+        negativeUntil: null,
+        lastFailureAt: null,
+        consecutiveFailures: 0,
+      });
+    }
+    l0.recompute(prefs.country, l1, l2Pairs);
+    expect(l1.size).toBeLessThanOrEqual(10_000);
+    expect(l0.size).toBe(2_000);
+
+    let l1OnlyCaught = 0;
+    let l0Caught = 0;
+    for (let i = 0; i < 200; i++) {
+      const id = String(100_000 + i);
+      const post = { id: `p_${i}`, authors: [{ id, handle: `renamed_lk_${i}` }] };
+      if (evaluatePostPreRender(post, cfg, l1, now, null).verdict === 'block_country') l1OnlyCaught++;
+      if (evaluatePostPreRender(post, cfg, l1, now, l0).verdict === 'block_country') l0Caught++;
+    }
+    expect(l1OnlyCaught).toBe(0);
+    expect(l0Caught).toBe(200);
+
+    // 2. Parity across allowed, excluded, region-blocked, broad-umbrella, and rule-removal recompute
+    const paritySamples = [
+      { id: '301', handle: 'p_in', loc: 'India' },
+      { id: '302', handle: 'p_lk', loc: 'Sri Lanka' },
+      { id: '303', handle: 'p_jp', loc: 'Japan' },
+      { id: '304', handle: 'p_af', loc: 'Africa' },
+      { id: '305', handle: 'p_sa', loc: 'South Asia' },
+    ];
+    const parityL1 = new L1CountryCache(100);
+    const parityL0 = new L0BlockedAccounts(100);
+    for (const s of paritySamples) {
+      const e = { ...toL1GeoEntry(buildGeoMetadata({ accountId: s.id, handle: s.handle, platformLocation: s.loc, locationAccurate: true })), updatedAt: now, nextRefreshAt: now + 86_400_000 };
+      parityL1.set(e);
+      parityL0.updateFromEntry(e, prefs.country);
+    }
+    for (const s of paritySamples) {
+      const withoutL0 = evaluatePostPreRender({ id: s.id, authors: [{ id: s.id, handle: s.handle }] }, cfg, parityL1, now, null);
+      const withL0 = evaluatePostPreRender({ id: s.id, authors: [{ id: s.id, handle: s.handle }] }, cfg, parityL1, now, parityL0);
+      expect(withL0.verdict).toBe(withoutL0.verdict);
+      expect(withL0.matchedAuthor?.code ?? null).toBe(withoutL0.matchedAuthor?.code ?? null);
+    }
+
+    // Recompute immediately drops unblocked country/region IDs from L0
+    const clearedCfg = extractPreRenderConfig({ ...prefs, country: { ...prefs.country, excludedCodes: [], blockedRegions: [] } }, 2);
+    parityL0.recompute(clearedCfg.country, parityL1);
+    expect(parityL0.size).toBe(0);
+    expect(evaluatePostPreRender({ id: '302', authors: [{ id: '302', handle: 'p_lk' }] }, clearedCfg, parityL1, now, parityL0).verdict).toBe('allow');
+
+    // 3. Throughput benchmark: 20,000 L0-assisted evaluations vs L1-hit & L1-miss across 50,000 excluded IDs
+    const largeL0 = new L0BlockedAccounts(50_000);
+    const largePairs: Array<[string, string]> = Array.from({ length: 50_000 }, (_, i) => [String(500_000 + i), normalizeCountryCode('LK')!]);
+    largeL0.hydratePairs(largePairs, prefs.country, true);
+    const testBatch = Array.from({ length: 20_000 }, (_, i) => ({
+      id: `b_${i}`,
+      authors: [{ id: String(500_000 + (i % 2_000)), handle: `evicted_lk_${i % 2_000}` }],
+    }));
+
+    const tL1Start = performance.now();
+    for (const p of testBatch) evaluatePostPreRender(p, cfg, l1, now, null);
+    const tL1Ms = performance.now() - tL1Start;
+
+    const hitBatch = Array.from({ length: 20_000 }, (_, i) => ({
+      id: `h_${i}`,
+      authors: [{ id: String(200_000 + (i % 2_000)), handle: `jp_keep_${i % 2_000}` }],
+    }));
+    const tL1HitStart = performance.now();
+    for (const p of hitBatch) evaluatePostPreRender(p, cfg, l1, now, null);
+    const tL1HitMs = performance.now() - tL1HitStart;
+
+    const tL0Start = performance.now();
+    let l0BlockedHits = 0;
+    for (const p of testBatch) {
+      if (evaluatePostPreRender(p, cfg, l1, now, largeL0).verdict === 'block_country') l0BlockedHits++;
+    }
+    const tL0Ms = performance.now() - tL0Start;
+
+    console.info(
+      `[L0 BENCHMARK] 20k posts (50k L0 / 10k L1): withL0=${tL0Ms.toFixed(2)}ms (caught=${l0BlockedHits}), L1Hit=${tL1HitMs.toFixed(2)}ms, L1Miss=${tL1Ms.toFixed(2)}ms`,
+    );
+    expect(isL0CodeExcluded('LK', prefs.country)).toBe(true);
+    expect(l0BlockedHits).toBe(20_000);
+    expect(tL0Ms).toBeLessThan(tL1HitMs);
+    expect(tL0Ms).toBeLessThan(tL1Ms);
+    expect(tL0Ms).toBeLessThan(600);
   });
 });

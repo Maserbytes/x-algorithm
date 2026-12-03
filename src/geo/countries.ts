@@ -356,9 +356,47 @@ function buildCountryCatalog(): CountryEntry[] {
 export const COUNTRIES: CountryEntry[] = buildCountryCatalog();
 
 const COUNTRY_BY_CODE = new Map<string, CountryEntry>(COUNTRIES.map((c) => [c.code, c]));
+const MACRO_REGION_ID_SET = new Set<string>(MACRO_REGIONS.map((r) => r.id));
+const REGION_CODES_BY_ID = new Map<MacroRegionId, string[]>(
+  MACRO_REGIONS.map((r) => [r.id, COUNTRIES.filter((c) => c.region === r.id).map((c) => c.code)]),
+);
 const EXACT_NAME_INDEX = new Map<string, CountryEntry>();
 const ALIAS_INDEX = new Map<string, CountryEntry>();
 const REGION_ALIAS_INDEX = new Map<string, { id: MacroRegionId; label: string }>();
+
+export function normalizeCountryCode(raw: string | null | undefined): string | null {
+  if (raw == null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  if (/^reg:/i.test(trimmed)) {
+    const rest = trimmed.slice(4).trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    return rest ? `REG:${rest}` : null;
+  }
+  if (/^raw:/i.test(trimmed)) {
+    const rest = trimmed.slice(4).trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    return rest ? `RAW:${rest}` : null;
+  }
+  return trimmed.toUpperCase();
+}
+
+export function normalizeRegionId(raw: string | null | undefined): MacroRegionId | null {
+  if (raw == null) return null;
+  const cleaned = String(raw).trim().toLowerCase();
+  if (!cleaned) return null;
+  const stripped = cleaned.startsWith('reg:') ? cleaned.slice(4).trim() : cleaned;
+  if (MACRO_REGION_ID_SET.has(stripped)) return stripped as MacroRegionId;
+  const normalizedKey = stripped.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  if (MACRO_REGION_ID_SET.has(normalizedKey)) return normalizedKey as MacroRegionId;
+  return REGION_ALIAS_INDEX.get(cleaned)?.id ?? REGION_ALIAS_INDEX.get(normalizeGeoText(stripped))?.id ?? null;
+}
+
+export function getAuthoritativeRegionForCode(code: string | null | undefined): MacroRegionId | null {
+  const norm = normalizeCountryCode(code);
+  if (!norm) return null;
+  if (norm.startsWith('RAW:')) return null;
+  if (norm.startsWith('REG:')) return normalizeRegionId(norm.slice(4));
+  return COUNTRY_BY_CODE.get(norm)?.region ?? null;
+}
 
 for (const c of COUNTRIES) {
   EXACT_NAME_INDEX.set(c.name.toLowerCase(), c);
@@ -388,24 +426,123 @@ const NON_GEO_DENYLIST = new Set([
   'georgia peach', // ambiguous without country/state
 ]);
 
+export interface EffectiveCountrySets {
+  blockedRegions: Set<MacroRegionId>;
+  directExcludedCodes: Set<string>;
+  regionalExcludedCodes: Set<string>;
+  effectiveExcludedCodes: Set<string>;
+}
+
+const effectiveCountrySetsCache = new WeakMap<CountrySettings, { sig: string; sets: EffectiveCountrySets }>();
+
+export function expandBlockedRegionsToCodes(blockedRegions: readonly string[] | undefined): Set<string> {
+  const out = new Set<string>();
+  for (const rawRegion of blockedRegions || []) {
+    const regionId = normalizeRegionId(rawRegion);
+    if (!regionId) continue;
+    for (const code of REGION_CODES_BY_ID.get(regionId) || []) {
+      out.add(code);
+    }
+  }
+  return out;
+}
+
+export function getEffectiveCountrySets(country: CountrySettings): EffectiveCountrySets {
+  const sig = JSON.stringify([
+    country.excludedCodes,
+    country.blockedRegions,
+    country.preferences,
+    country.groups,
+  ]);
+  const cached = effectiveCountrySetsCache.get(country);
+  if (cached && cached.sig === sig) return cached.sets;
+
+  const directExcludedCodes = new Set<string>();
+  for (const rawCode of country.excludedCodes || []) {
+    const norm = normalizeCountryCode(rawCode);
+    if (norm) directExcludedCodes.add(norm);
+  }
+  for (const [rawCode, pref] of Object.entries(country.preferences || {})) {
+    if (pref === 0) {
+      const norm = normalizeCountryCode(rawCode);
+      if (norm) directExcludedCodes.add(norm);
+    }
+  }
+  for (const group of country.groups || []) {
+    if (group.action === 'exclude' || group.preference === 0) {
+      for (const rawCode of group.codes || []) {
+        const norm = normalizeCountryCode(rawCode);
+        if (norm) directExcludedCodes.add(norm);
+      }
+    }
+  }
+
+  const blockedRegions = new Set<MacroRegionId>();
+  const regionalExcludedCodes = new Set<string>();
+  for (const rawRegion of country.blockedRegions || []) {
+    const regionId = normalizeRegionId(rawRegion);
+    if (!regionId) continue;
+    blockedRegions.add(regionId);
+    for (const code of REGION_CODES_BY_ID.get(regionId) || []) {
+      regionalExcludedCodes.add(code);
+    }
+  }
+
+  const effectiveExcludedCodes = new Set<string>(directExcludedCodes);
+  for (const code of regionalExcludedCodes) {
+    effectiveExcludedCodes.add(code);
+  }
+
+  const sets: EffectiveCountrySets = {
+    blockedRegions,
+    directExcludedCodes,
+    regionalExcludedCodes,
+    effectiveExcludedCodes,
+  };
+  effectiveCountrySetsCache.set(country, { sig, sets });
+  return sets;
+}
+
+export function getDirectExcludedCodes(country: CountrySettings): Set<string> {
+  return getEffectiveCountrySets(country).directExcludedCodes;
+}
+
+export function getEffectiveExcludedCodes(country: CountrySettings): Set<string> {
+  return getEffectiveCountrySets(country).effectiveExcludedCodes;
+}
+
 export function hasLocationExclusions(country: CountrySettings): boolean {
-  return country.blockedRegions.length > 0 || country.excludedCodes.length > 0 ||
-    Object.values(country.preferences).includes(0) ||
-    country.groups.some((group) => group.action === 'exclude' || group.preference === 0);
+  const sets = getEffectiveCountrySets(country);
+  return sets.blockedRegions.size > 0 || sets.directExcludedCodes.size > 0;
+}
+
+export function isCountryDirectlyExcluded(country: CountrySettings, code: string): boolean {
+  const norm = normalizeCountryCode(code);
+  if (!norm) return false;
+  return getEffectiveCountrySets(country).directExcludedCodes.has(norm);
 }
 
 export function isCountryExcluded(country: CountrySettings, code: string): boolean {
-  return country.excludedCodes.includes(code) || country.preferences[code] === 0 ||
-    country.groups.some((group) => group.codes.includes(code) &&
-      (group.action === 'exclude' || group.preference === 0));
+  const norm = normalizeCountryCode(code);
+  if (!norm) return false;
+  const sets = getEffectiveCountrySets(country);
+  if (sets.effectiveExcludedCodes.has(norm)) return true;
+  if (norm.startsWith('REG:')) {
+    const reg = normalizeRegionId(norm.slice(4));
+    return Boolean(reg && sets.blockedRegions.has(reg));
+  }
+  const region = getAuthoritativeRegionForCode(norm);
+  return Boolean(region && sets.blockedRegions.has(region));
 }
 
 export function getCountryByCode(code: string): CountryEntry | null {
-  return COUNTRY_BY_CODE.get(code.toUpperCase()) || null;
+  const norm = normalizeCountryCode(code);
+  if (!norm) return null;
+  return COUNTRY_BY_CODE.get(norm) || null;
 }
 
 export function getCountryCodesInRegion(regionId: MacroRegionId): string[] {
-  return COUNTRIES.filter((c) => c.region === regionId).map((c) => c.code);
+  return [...(REGION_CODES_BY_ID.get(regionId) || [])];
 }
 
 /**
@@ -550,11 +687,14 @@ export function buildGeoMetadata(params: {
 
   // Never downgrade an already cached platform_inferred location unless explicitly invalidated
   if (params.previous?.provenance === 'platform_inferred' && params.previous.code) {
+    const prevNormCode = normalizeCountryCode(params.previous.code);
     return {
       ...params.previous,
+      accountId: /^\d+$/.test(params.accountId) ? params.accountId : params.previous.accountId,
+      handle: params.handle ? params.handle.toLowerCase() : params.previous.handle,
+      code: prevNormCode,
+      macroRegion: getAuthoritativeRegionForCode(prevNormCode) ?? params.previous.macroRegion ?? null,
       rawProfileLocation: rawProfile ?? params.previous.rawProfileLocation,
-      updatedAt: now,
-      nextRefreshAt: now + ttlMs,
     };
   }
 
@@ -602,14 +742,53 @@ export function preferredGeo(a?: GeoMetadata | null, b?: GeoMetadata | null): Ge
   const ra = rank(a);
   const rb = rank(b);
   if (ra !== rb) return ra > rb ? a : b;
-  if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
   const aCode = a.code ? 1 : 0;
   const bCode = b.code ? 1 : 0;
   if (aCode !== bCode) return aCode > bCode ? a : b;
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
   const aNum = /^\d+$/.test(a.accountId) ? 1 : 0;
   const bNum = /^\d+$/.test(b.accountId) ? 1 : 0;
   if (aNum !== bNum) return aNum > bNum ? a : b;
   return b;
+}
+
+export function reconcileGeoMetadata(
+  incoming: GeoMetadata,
+  existing?: GeoMetadata | null,
+): GeoMetadata {
+  const normCode = normalizeCountryCode(incoming.code);
+  const authRegion = getAuthoritativeRegionForCode(normCode) ?? (normCode?.startsWith('RAW:') ? null : normalizeRegionId(incoming.macroRegion));
+  const normalizedIncoming: GeoMetadata = {
+    ...incoming,
+    handle: String(incoming.handle || existing?.handle || '').toLowerCase(),
+    code: normCode,
+    macroRegion: authRegion,
+  };
+  if (!existing) return normalizedIncoming;
+  const normalizedExisting: GeoMetadata = {
+    ...existing,
+    code: normalizeCountryCode(existing.code),
+    macroRegion:
+      getAuthoritativeRegionForCode(existing.code) ??
+      (normalizeCountryCode(existing.code)?.startsWith('RAW:') ? null : normalizeRegionId(existing.macroRegion)),
+  };
+  const merged = preferredGeo(normalizedExisting, normalizedIncoming) ?? normalizedIncoming;
+  const mergedId = /^\d+$/.test(normalizedIncoming.accountId)
+    ? normalizedIncoming.accountId
+    : /^\d+$/.test(normalizedExisting.accountId)
+    ? normalizedExisting.accountId
+    : merged.accountId;
+  const mergedHandle =
+    merged === normalizedIncoming
+      ? normalizedIncoming.handle || normalizedExisting.handle
+      : normalizedIncoming.updatedAt >= normalizedExisting.updatedAt && normalizedIncoming.handle
+      ? normalizedIncoming.handle
+      : normalizedExisting.handle;
+  return {
+    ...merged,
+    accountId: mergedId,
+    handle: mergedHandle,
+  };
 }
 
 export function relatedLocationAuthors(post: PostCandidate): { id: string; handle: string }[] {

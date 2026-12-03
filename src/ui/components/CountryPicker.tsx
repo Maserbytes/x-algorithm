@@ -1,6 +1,13 @@
 import { useMemo, useState } from 'preact/hooks';
 import { Globe, Plus, Search, X } from 'lucide-preact';
-import { COUNTRIES, MACRO_REGIONS, getCountryCodesInRegion, type MacroRegionId } from '../../geo/countries';
+import {
+  COUNTRIES,
+  MACRO_REGIONS,
+  getCountryCodesInRegion,
+  getEffectiveCountrySets,
+  normalizeRegionId,
+  type MacroRegionId,
+} from '../../geo/countries';
 import type { CountrySettings, GeoGroup, UnknownLocationPolicy } from '../../types/domain';
 import { BipolarSlider } from './BipolarSlider';
 
@@ -29,6 +36,8 @@ export function CountryPicker({ country, onChange, compact = false }: CountryPic
     }).slice(0, compact ? 28 : 80);
   }, [query, selectedRegion, compact]);
 
+  const countrySets = useMemo(() => getEffectiveCountrySets(country), [country]);
+
   const activeCodes = useMemo(() => {
     const set = new Set<string>([
       ...Object.keys(country.preferences),
@@ -38,6 +47,13 @@ export function CountryPicker({ country, onChange, compact = false }: CountryPic
     ]);
     return Array.from(set);
   }, [country]);
+
+  const toggleRegionBlock = (regionId: MacroRegionId) => {
+    const current = (country.blockedRegions || []).map((r) => normalizeRegionId(r) || r);
+    const has = current.includes(regionId);
+    const nextRegions = has ? current.filter((r) => r !== regionId) : [...current, regionId];
+    onChange({ ...country, blockedRegions: nextRegions });
+  };
 
   const setCodePreference = (code: string, val: number) => {
     const next = structuredClone(country);
@@ -61,6 +77,14 @@ export function CountryPicker({ country, onChange, compact = false }: CountryPic
   };
 
   const applyRegionBulk = (regionId: MacroRegionId, val: number) => {
+    if (val === 0) {
+      // Blocking a region via blockedRegions automatically inherits constituent countries while keeping individual exclusions independent
+      const current = (country.blockedRegions || []).map((r) => normalizeRegionId(r) || r);
+      if (!current.includes(regionId)) {
+        onChange({ ...country, blockedRegions: [...current, regionId] });
+      }
+      return;
+    }
     const codes = getCountryCodesInRegion(regionId);
     const next = structuredClone(country);
     for (const code of codes) {
@@ -68,8 +92,7 @@ export function CountryPicker({ country, onChange, compact = false }: CountryPic
       next.prioritizedCodes = next.prioritizedCodes.filter((c) => c !== code);
       next.reducedCodes = next.reducedCodes.filter((c) => c !== code);
       next.excludedCodes = next.excludedCodes.filter((c) => c !== code);
-      if (val === 0) next.excludedCodes.push(code);
-      else if (val >= 70) next.prioritizedCodes.push(code);
+      if (val >= 70) next.prioritizedCodes.push(code);
       else if (val <= 30) next.reducedCodes.push(code);
     }
     onChange(next);
@@ -158,6 +181,32 @@ export function CountryPicker({ country, onChange, compact = false }: CountryPic
         </label>
       </div>
 
+      {/* Whole Region Blocks (inherits all constituent countries automatically) */}
+      <div class="xa-panel-box">
+        <div class="xa-field-title" style={{ marginBottom: '4px' }}>
+          Blocked Regions ({countrySets.blockedRegions.size})
+        </div>
+        <div class="xa-field-desc" style={{ marginBottom: '10px' }}>
+          Blocking a region automatically excludes every constituent country without modifying your individual country rules.
+        </div>
+        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+          {MACRO_REGIONS.map((region) => {
+            const active = countrySets.blockedRegions.has(region.id);
+            return (
+              <button
+                key={region.id}
+                type="button"
+                class={`xa-chip-btn ${active ? 'active-danger' : ''}`}
+                aria-pressed={active}
+                onClick={() => toggleRegionBlock(region.id)}
+              >
+                {region.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Searchable Country & Region Selector */}
       <div class="xa-panel-box">
         <div class="xa-row-between" style={{ gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
@@ -206,11 +255,19 @@ export function CountryPicker({ country, onChange, compact = false }: CountryPic
         <div class="xa-country-list">
           {filteredCountries.map((c) => {
             const pref = country.preferences[c.code] ?? 50;
+            const inheritedRegionBlock = countrySets.blockedRegions.has(c.region);
+            const directExcluded = countrySets.directExcludedCodes.has(c.code);
+            const effectivelyExcluded = countrySets.effectiveExcludedCodes.has(c.code);
             return (
               <div key={c.code} class="xa-country-row">
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
                   <span class="xa-code-pill xa-tabular">{c.code}</span>
                   <span class="xa-country-name">{c.name}</span>
+                  {inheritedRegionBlock && !directExcluded ? (
+                    <span class="xa-code-pill" style={{ fontSize: '10px', color: 'var(--xa-danger)' }}>
+                      via region
+                    </span>
+                  ) : null}
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <button
@@ -229,7 +286,7 @@ export function CountryPicker({ country, onChange, compact = false }: CountryPic
                   </button>
                   <button
                     type="button"
-                    class={`xa-chip-btn ${pref === 0 ? 'active-danger' : ''}`}
+                    class={`xa-chip-btn ${effectivelyExcluded || pref === 0 ? 'active-danger' : ''}`}
                     onClick={() => setCodePreference(c.code, 0)}
                   >
                     Exclude

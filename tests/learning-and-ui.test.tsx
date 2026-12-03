@@ -59,6 +59,45 @@ describe('UI Components & Explicit Override Hierarchy', () => {
     expect(host.textContent).toContain('Japan');
   });
 
+  it('shows inherited region status in CountryPicker and keeps individual excludedCodes intact when unblocking region', async () => {
+    const host = document.createElement('div');
+    let current: ReturnType<typeof createDefaultPreferences>['country'] = {
+      ...createDefaultPreferences().country,
+      excludedCodes: ['IN'],
+      blockedRegions: ['south_asia'],
+      preferences: { IN: 0 },
+    };
+    const renderPicker = () =>
+      render(
+        <CountryPicker
+          country={current}
+          onChange={(next) => {
+            current = next;
+          }}
+        />,
+        host
+      );
+    renderPicker();
+
+    const searchInput = host.querySelector('input[type="text"]') as HTMLInputElement;
+    searchInput.value = 'Sri Lanka';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(host.textContent).toContain('Sri Lanka');
+    expect(host.textContent).toContain('via region');
+
+    const southAsiaBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('South Asia')
+    ) as HTMLButtonElement | undefined;
+    expect(southAsiaBtn).toBeDefined();
+    southAsiaBtn!.click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(current.blockedRegions).toEqual([]);
+    expect(current.excludedCodes).toContain('IN');
+  });
+
   it('ensures explicit preferences override learned interests cleanly', () => {
     const prefs = createDefaultPreferences();
     prefs.topicPreferences = { gaming_esports: 5 }; // Explicit suppression

@@ -11,6 +11,7 @@ import {
   getAnalysesMap,
   getClusters,
   getEmbeddingsForModel,
+  getExcludedIdsFromL2,
   getFeedbackEvents,
   getFilteredLog,
   getGeoMetadataMap,
@@ -51,11 +52,15 @@ import {
   buildGeoMetadata,
   geoForPost,
   getCountryCodesInRegion,
+  getEffectiveExcludedCodes,
   hasLocationExclusions,
+  reconcileGeoMetadata,
   relatedLocationAuthors,
+  resolvePlatformLocation,
   type MacroRegionId,
 } from '../geo/countries';
 import {
+  L0BlockedAccounts,
   L1CountryCache,
   decodeL1Tuples,
   encodeL1Tuples,
@@ -86,6 +91,7 @@ let prefsCache: UserPreferences | null = null;
 let offscreenCreating: Promise<void> | null = null;
 let rateLimitedUntil = 0;
 let timelineRateLimitUntil = 0;
+const swL0Blocked = new L0BlockedAccounts(50_000);
 const swL1Cache = new L1CountryCache(10_000);
 let l1HydratePromise: Promise<void> | null = null;
 let l1Revision = 1;
@@ -128,6 +134,20 @@ async function readGeoMetadataMap(): Promise<Map<string, GeoMetadata>> {
   return getGeoMetadataMap();
 }
 
+async function recomputeSwL0FromL2(
+  country: UserPreferences['country'],
+  broadcast = true,
+): Promise<void> {
+  swL0Blocked.recompute(country, swL1Cache);
+  if (hasLocationExclusions(country)) {
+    const l2Pairs = await getExcludedIdsFromL2(country, 50_000).catch(() => [] as Array<[string, string]>);
+    swL0Blocked.recompute(country, swL1Cache, l2Pairs);
+  }
+  if (broadcast) {
+    void broadcastToXTabs('xalg:l0_sync', { pairs: swL0Blocked.exportPairs() });
+  }
+}
+
 async function ensureL1Hydrated(): Promise<void> {
   if (l1HydratePromise) return l1HydratePromise;
   l1HydratePromise = (async () => {
@@ -153,23 +173,29 @@ async function ensureL1Hydrated(): Promise<void> {
       }
       // Only hydrate from bounded L2 cursor when compact storage snapshot is cold/empty (avoids full getAll scan on large L2 stores)
       if (typeof indexedDB !== 'undefined' && storedL1.tuples.length === 0) {
-        const priorityCodes: string[] = [];
-        if (prefs?.country) {
-          priorityCodes.push(...prefs.country.excludedCodes);
-          for (const reg of prefs.country.blockedRegions) {
-            priorityCodes.push(`REG:${reg}`, ...getCountryCodesInRegion(reg as MacroRegionId));
-          }
-          for (const [c, p] of Object.entries(prefs.country.preferences || {})) {
-            if (p === 0) priorityCodes.push(c);
-          }
-        }
-        const topRows = await getTopGeoMetadataForL1(10_000, priorityCodes).catch(() => [] as GeoMetadata[]);
+        const priorityCodes = prefs?.country
+          ? Array.from(
+              new Set([
+                ...getEffectiveExcludedCodes(prefs.country),
+                ...prefs.country.blockedRegions.map((reg) => `REG:${reg}`),
+              ]),
+            )
+          : [];
+        const topRows = await getTopGeoMetadataForL1(8_000, priorityCodes).catch(() => [] as GeoMetadata[]);
         for (const geo of topRows) {
           swL1Cache.setFromGeoMetadata(geo);
         }
         if (topRows.length > 0) {
           scheduleL1Persist();
         }
+        if (prefs) {
+          swL0Blocked.recompute(prefs.country, swL1Cache);
+          if (topRows.length >= 7_500 && hasLocationExclusions(prefs.country)) {
+            void recomputeSwL0FromL2(prefs.country, true);
+          }
+        }
+      } else if (prefs) {
+        await recomputeSwL0FromL2(prefs.country, false);
       }
     } catch {
       // ignore hydration failures in unit-test environments without IDB
@@ -232,9 +258,22 @@ async function rehydrateMissingFromL2(
     seenAccountIds.add(k);
     const l1 = toL1GeoEntry(geo);
     const current = swL1Cache.get(l1.accountId, l1.handle);
-    if (!current || (l1.provenance === 'platform_inferred' && current.provenance !== 'platform_inferred') || l1.updatedAt > current.updatedAt) {
-      swL1Cache.set(l1);
-      recovered.push(l1);
+    const reconciled = current
+      ? toL1GeoEntry(
+          reconcileGeoMetadata(
+            { ...l1, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 },
+            { ...current, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 },
+          ),
+        )
+      : l1;
+    if (
+      !current ||
+      reconciled.code !== current.code ||
+      reconciled.provenance !== current.provenance ||
+      reconciled.updatedAt > current.updatedAt
+    ) {
+      swL1Cache.set(reconciled);
+      recovered.push(reconciled);
       l2CacheHits++;
     }
   }
@@ -245,7 +284,11 @@ async function rehydrateMissingFromL2(
 
 async function publishGeoUpdates(entries: L1GeoEntry[]): Promise<void> {
   if (!entries.length) return;
-  for (const e of entries) swL1Cache.set(e);
+  const prefs = await getPrefs().catch(() => null);
+  for (const e of entries) {
+    swL1Cache.set(e);
+    if (prefs) swL0Blocked.updateFromEntry(e, prefs.country);
+  }
   l1Revision++;
   scheduleL1Persist();
   const tuples: CompactL1Tuple[] = encodeL1Tuples(entries, entries.length);
@@ -308,20 +351,28 @@ const scheduler = new GeoLookupScheduler({
     return { ok: false, status: 0, error: 'Lookup tab unreachable' };
   },
   onOutcome: async (outcome) => {
+    await ensureL1Hydrated();
     const prefs = await getPrefs();
     const now = Date.now();
-    const accId = outcome.accountId || `handle:${outcome.handle}`;
-    const existing = swL1Cache.get(accId, outcome.handle);
+    const resolvedAccId = outcome.about?.accountId || outcome.accountId || `handle:${outcome.handle}`;
+    const existing = swL1Cache.get(resolvedAccId, outcome.handle) || swL1Cache.get(outcome.accountId, outcome.handle);
+    const existingPrevs = await getGeoMetadataForAccounts([{ id: resolvedAccId, handle: outcome.handle }]).catch(
+      () => new Map<string, GeoMetadata>(),
+    );
+    const dbPrev = geoForPost(existingPrevs, resolvedAccId, outcome.handle);
+    const prevMeta = dbPrev ?? (existing ? { ...existing, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null);
 
     if (outcome.outcome === 'resolved' && outcome.about?.accountBasedIn) {
-      const geo = buildGeoMetadata({
-        accountId: outcome.about.accountId || accId,
+      const built = buildGeoMetadata({
+        accountId: resolvedAccId,
         handle: outcome.handle,
         platformLocation: outcome.about.accountBasedIn,
         locationAccurate: outcome.about.locationAccurate,
+        profileLocation: prevMeta?.rawProfileLocation,
         refreshDays: prefs.country.refreshDays,
-        previous: existing ? { ...existing, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null,
+        previous: prevMeta,
       });
+      const geo = reconcileGeoMetadata(built, prevMeta);
       enqueueGeoDbWrite(geo);
       await flushGeoDbWrites();
       await publishGeoUpdates([toL1GeoEntry(geo)]);
@@ -330,22 +381,34 @@ const scheduler = new GeoLookupScheduler({
     }
 
     if (outcome.outcome === 'unavailable') {
-      // Negative cache for 6 hours without overwriting confirmed platform_inferred unless stale
-      const existingPlatformFresh = existing?.provenance === 'platform_inferred' && existing.nextRefreshAt > now;
-      if (existingPlatformFresh) return;
+      // Never erase confirmed platform_inferred (especially excluded/flagged accounts) on unavailable refresh
+      if (prevMeta?.provenance === 'platform_inferred') {
+        const preserved: GeoMetadata = {
+          ...prevMeta,
+          accountId: resolvedAccId || prevMeta.accountId,
+          handle: outcome.handle,
+          negativeUntil: now + 6 * 3600_000,
+          lastFailureAt: now,
+        };
+        enqueueGeoDbWrite(preserved);
+        await flushGeoDbWrites();
+        await publishGeoUpdates([toL1GeoEntry(preserved)]);
+        await flushL1Persist();
+        return;
+      }
       const geo: GeoMetadata = {
-        accountId: accId,
+        accountId: resolvedAccId,
         handle: outcome.handle,
         code: null,
         label: null,
         macroRegion: null,
         provenance: 'unknown',
         locationAccurate: null,
-        rawProfileLocation: null,
+        rawProfileLocation: prevMeta?.rawProfileLocation ?? null,
         rawPlatformLocation: null,
         updatedAt: now,
         nextRefreshAt: now + 6 * 3600_000,
-        attempts: 1,
+        attempts: (prevMeta?.attempts || 0) + 1,
         negativeUntil: now + 6 * 3600_000,
         lastFailureAt: null,
         consecutiveFailures: 0,
@@ -362,7 +425,7 @@ const scheduler = new GeoLookupScheduler({
       const entry: L1GeoEntry = existing
         ? { ...existing, lastFailureAt: now, consecutiveFailures: failures }
         : {
-            accountId: accId,
+            accountId: resolvedAccId,
             handle: outcome.handle,
             code: null,
             label: null,
@@ -736,11 +799,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (type === 'xalg:get_bootstrap') {
       await ensureL1Hydrated();
       swL1Cache.setProtectedCountry(prefs.country);
+      swL0Blocked.recompute(prefs.country, swL1Cache);
       if (tabId >= 0) scheduler.resetTab(tabId);
       return {
         ok: true,
         prefs,
         tuples: encodeL1Tuples(swL1Cache.values(), 8000, prefs.country),
+        l0Pairs: swL0Blocked.exportPairs(),
         l1Revision,
         rateLimitedUntil,
         schedulerStats: scheduler.stats(),
@@ -878,13 +943,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const geoUpdates: GeoMetadata[] = [];
       if (accounts.length) {
         await upsertAccounts(accounts).catch(() => {});
+        const now = Date.now();
         for (const acc of accounts) {
           const prev = swL1Cache.get(acc.id, acc.handle);
           const prevGeo = prev ? { ...prev, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null;
-          const platformChanged = Boolean(
-            acc.platformLocation &&
-              (prev?.provenance !== 'platform_inferred' || prev.nextRefreshAt <= Date.now()),
-          );
+          let platformChanged = false;
+          if (acc.platformLocation) {
+            const resolved = resolvePlatformLocation(acc.platformLocation);
+            const nextAccurate = typeof acc.locationAccurate === 'boolean' ? acc.locationAccurate : null;
+            platformChanged = Boolean(
+              !prev ||
+                prev.provenance !== 'platform_inferred' ||
+                prev.nextRefreshAt <= now ||
+                prev.code !== resolved.code ||
+                prev.label !== resolved.label ||
+                prev.locationAccurate !== nextAccurate ||
+                prev.handle !== acc.handle.toLowerCase(),
+            );
+          }
           const profileChanged = Boolean(
             acc.selfReportedLocation &&
               (!prev || prev.provenance === 'unknown') &&
@@ -1092,25 +1168,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const profileChanged = prev?.provenance !== 'platform_inferred' && acc.selfReportedLocation &&
             acc.selfReportedLocation !== prev?.rawProfileLocation;
           if (platformChanged || profileChanged) {
-            changedHandles.add(acc.handle);
-            geoUpdates.push(
-              buildGeoMetadata({
-                accountId: acc.id,
-                handle: acc.handle,
-                platformLocation: acc.platformLocation,
-                locationAccurate: acc.locationAccurate,
-                profileLocation: acc.selfReportedLocation,
-                refreshDays: prefs.country.refreshDays,
-                previous: prev,
-              })
-            );
+            const candidate = buildGeoMetadata({
+              accountId: acc.id,
+              handle: acc.handle,
+              platformLocation: acc.platformLocation,
+              locationAccurate: acc.locationAccurate,
+              profileLocation: acc.selfReportedLocation,
+              refreshDays: prefs.country.refreshDays,
+              previous: prev,
+            });
+            const reconciled = reconcileGeoMetadata(candidate, prev);
+            if (
+              !prev ||
+              reconciled.code !== prev.code ||
+              reconciled.provenance !== prev.provenance ||
+              reconciled.locationAccurate !== prev.locationAccurate ||
+              reconciled.macroRegion !== prev.macroRegion ||
+              reconciled.handle !== prev.handle ||
+              reconciled.accountId !== prev.accountId ||
+              reconciled.rawPlatformLocation !== prev.rawPlatformLocation ||
+              reconciled.rawProfileLocation !== prev.rawProfileLocation
+            ) {
+              changedHandles.add(acc.handle);
+              geoUpdates.push(reconciled);
+            }
           }
         }
         if (geoUpdates.length) {
           await upsertGeoMetadata(geoUpdates);
-          for (const g of geoUpdates) swL1Cache.setFromGeoMetadata(g);
-          l1Revision++;
-          scheduleL1Persist();
+          await publishGeoUpdates(geoUpdates.map(toL1GeoEntry));
         }
       }
 
@@ -1138,20 +1224,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           typeof accountBasedIn !== 'string' || !accountBasedIn.trim()) return { ok: false };
       const existingGeo = await getGeoMetadataForAccounts([{ id: String(accountId || ""), handle }]);
       const prev = geoForPost(existingGeo, String(accountId || ''), handle);
+      const swPrev = swL1Cache.get(accountId ? String(accountId) : null, handle);
+      const prevMerged = prev ?? (swPrev ? { ...swPrev, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null);
       const geo = buildGeoMetadata({
-        accountId: accountId || prev?.accountId || 'handle:' + handle,
+        accountId: accountId || prevMerged?.accountId || 'handle:' + handle.toLowerCase(),
         handle,
         platformLocation: accountBasedIn,
         locationAccurate: typeof locationAccurate === 'boolean' ? locationAccurate : null,
-        profileLocation: prev?.rawProfileLocation,
+        profileLocation: prevMerged?.rawProfileLocation,
         refreshDays: prefs.country.refreshDays,
-        previous: prev,
+        previous: prevMerged,
       });
-      enqueueGeoDbWrite(geo);
-      await publishGeoUpdates([toL1GeoEntry(geo)]);
+      const reconciled = reconcileGeoMetadata(geo, prevMerged);
+      enqueueGeoDbWrite(reconciled);
+      await flushGeoDbWrites();
+      await publishGeoUpdates([toL1GeoEntry(reconciled)]);
       await flushL1Persist();
-      return { ok: true, geo, changedHandles: prev?.code === geo.code && prev?.provenance === geo.provenance &&
-        prev?.locationAccurate === geo.locationAccurate ? [] : [geo.handle] };
+      const changed =
+        !prevMerged ||
+        prevMerged.code !== reconciled.code ||
+        prevMerged.provenance !== reconciled.provenance ||
+        prevMerged.locationAccurate !== reconciled.locationAccurate ||
+        prevMerged.handle !== reconciled.handle;
+      const handles = new Set<string>();
+      if (changed) {
+        if (reconciled.handle) handles.add(reconciled.handle);
+        if (prevMerged?.handle) handles.add(prevMerged.handle);
+      }
+      return { ok: true, geo: reconciled, changedHandles: Array.from(handles) };
     }
 
     if (type === 'xalg:ingest_account_profile') {
@@ -1159,18 +1259,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const acc = message.payload as AccountProfile;
       await upsertAccounts([acc]);
       const prev = geoForPost(await getGeoMetadataForAccounts([acc]), acc.id, acc.handle);
-      if (!acc.selfReportedLocation || acc.selfReportedLocation === prev?.rawProfileLocation ||
-          prev?.provenance === 'platform_inferred') return { ok: true };
+      const swPrev = swL1Cache.get(acc.id, acc.handle);
+      const prevMerged = prev ?? (swPrev ? { ...swPrev, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null);
+      const resolvedPlatform = acc.platformLocation ? resolvePlatformLocation(acc.platformLocation) : null;
+      const platformUpdated = Boolean(
+        acc.platformLocation &&
+          (!prevMerged ||
+            prevMerged.provenance !== 'platform_inferred' ||
+            prevMerged.code !== resolvedPlatform?.code ||
+            prevMerged.label !== resolvedPlatform?.label ||
+            prevMerged.locationAccurate !== (acc.locationAccurate ?? null)),
+      );
+      const profileUpdated = Boolean(
+        acc.selfReportedLocation &&
+          acc.selfReportedLocation !== prevMerged?.rawProfileLocation &&
+          prevMerged?.provenance !== 'platform_inferred',
+      );
+      if (!platformUpdated && !profileUpdated) return { ok: true };
       const geo = buildGeoMetadata({
         accountId: acc.id,
         handle: acc.handle,
+        platformLocation: platformUpdated ? acc.platformLocation : undefined,
+        locationAccurate: platformUpdated ? acc.locationAccurate : undefined,
         profileLocation: acc.selfReportedLocation,
         refreshDays: prefs.country.refreshDays,
-        previous: prev,
+        previous: prevMerged,
       });
-      enqueueGeoDbWrite(geo);
-      await publishGeoUpdates([toL1GeoEntry(geo)]);
-      return { ok: true, geo, changedHandles: [acc.handle] };
+      const reconciled = reconcileGeoMetadata(geo, prevMerged);
+      enqueueGeoDbWrite(reconciled);
+      await publishGeoUpdates([toL1GeoEntry(reconciled)]);
+      return { ok: true, geo: reconciled, changedHandles: [reconciled.handle] };
     }
 
     if (type === 'xalg:rate_limit') {
@@ -1414,14 +1532,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const next = message.payload as UserPreferences;
       prefsCache = next;
       swL1Cache.setProtectedCountry(next.country);
+      swL0Blocked.recompute(next.country, swL1Cache);
       if (!next.filterEnabled || !next.country.lookupPlatformMetadata) scheduler.clear();
       scheduleL1Persist();
       await savePreferences(next);
       await broadcastToXTabs('xalg:prefs_updated', next);
+      void recomputeSwL0FromL2(next.country, true);
       return { ok: true };
     }
 
     if (type === 'xalg:apply_preset') {
+      await ensureL1Hydrated();
       const { presetId } = message.payload as { presetId: string };
       const allPresets = await loadAllPresets();
       const target = allPresets.find((p) => p.id === presetId);
@@ -1436,8 +1557,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         themeOverride: prefs.themeOverride,
       };
       prefsCache = next;
+      swL1Cache.setProtectedCountry(next.country);
+      swL0Blocked.recompute(next.country, swL1Cache);
       await savePreferences(next);
       await broadcastToXTabs('xalg:prefs_updated', next);
+      void recomputeSwL0FromL2(next.country, true);
       const posts = await getAllPosts(300);
       await runIncrementalAnalysis(posts, next, true);
       const data = await computeFeedResponse(60, 0);
@@ -1491,23 +1615,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         accountOverrides: prefs.accountOverrides,
         themeOverride: prefs.themeOverride,
       };
+      await ensureL1Hydrated();
       prefsCache = next;
+      swL1Cache.setProtectedCountry(next.country);
+      swL0Blocked.recompute(next.country, swL1Cache);
       await savePreferences(next);
       const posts = await getAllPosts(300);
       await runIncrementalAnalysis(posts, next, true);
       await broadcastToXTabs('xalg:prefs_updated', next);
+      void recomputeSwL0FromL2(next.country, true);
       return { ok: true, preset, prefs: next, presets: await loadAllPresets() };
     }
 
     if (type === 'xalg:explicit_feedback') {
+      await ensureL1Hydrated();
       const action = message.payload as ExplicitFeedbackAction;
       const next = await applyExplicitFeedback(action, prefs);
       prefsCache = next;
+      swL1Cache.setProtectedCountry(next.country);
+      swL0Blocked.recompute(next.country, swL1Cache);
       await savePreferences(next);
       const posts = await getAllPosts(300);
       await runIncrementalAnalysis(posts, next, true);
       const data = await computeFeedResponse(80, 0);
       await broadcastToXTabs('xalg:prefs_updated', next);
+      void recomputeSwL0FromL2(next.country, true);
       return { ok: true, ...data };
     }
 

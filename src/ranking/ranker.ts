@@ -1,4 +1,4 @@
-import { geoForPost, relatedLocationAuthors } from '../geo/countries';
+import { geoForPost, isCountryExcluded, normalizeCountryCode, relatedLocationAuthors } from '../geo/countries';
 import type {
   FilteredPostRecord,
   GeoMetadata,
@@ -45,13 +45,14 @@ function computeCountrySignal(
     return { normalized: 0.5, detail: 'Unknown location (neutral)' };
   }
 
-  const code = geo.code;
+  const code = normalizeCountryCode(geo.code) || geo.code;
   let pref = prefs.country.preferences[code];
   if (typeof pref !== 'number') {
-    const grp = prefs.country.groups.find((g) => g.codes.includes(code));
+    const grp = prefs.country.groups.find((g) => g.codes.some((c) => normalizeCountryCode(c) === code));
     if (grp) pref = grp.preference;
-    else if (prefs.country.prioritizedCodes.includes(code)) pref = 85;
-    else if (prefs.country.reducedCodes.includes(code)) pref = 20;
+    else if (isCountryExcluded(prefs.country, code)) pref = 0;
+    else if (prefs.country.prioritizedCodes.some((c) => normalizeCountryCode(c) === code)) pref = 85;
+    else if (prefs.country.reducedCodes.some((c) => normalizeCountryCode(c) === code)) pref = 20;
     else pref = 50;
   }
 

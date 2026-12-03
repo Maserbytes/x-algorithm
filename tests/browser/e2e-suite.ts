@@ -614,4 +614,83 @@ await runTest('9. Strict mode withheld feed shows honest rate-limit notice on 42
   }
 });
 
+await runTest('10. Region inheritance (South Asia -> Sri Lanka), L0+L2 persistence across SW restart, zero lookups on region toggle, and live native correction', async () => {
+  const tweets: FixtureTweetSpec[] = [
+    { id: '9701', authorId: '9801', handle: 'lk_region_user', text: 'Colombo update from Sri Lanka' },
+    { id: '9702', authorId: '9802', handle: 'in_direct_user', text: 'Delhi update from India' },
+    { id: '9703', authorId: '9803', handle: 'correct_target', text: 'Initially Africa then corrected to India' },
+    { id: '9704', authorId: '9804', handle: 'jp_keep_user', text: 'Tokyo weather update' },
+  ];
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: {
+      HomeTimeline: [{ cursor: null, nextCursor: null, terminated: true, tweets }],
+    },
+    aboutResponses: {
+      lk_region_user: { status: 200, accountId: '9801', accountBasedIn: 'Sri Lanka', delayMs: 25 },
+      in_direct_user: { status: 200, accountId: '9802', accountBasedIn: 'India', delayMs: 25 },
+      correct_target: { status: 200, accountId: '9803', accountBasedIn: 'India', delayMs: 25 },
+      jp_keep_user: { status: 200, accountId: '9804', accountBasedIn: 'Japan', delayMs: 25 },
+    },
+    htmlOptions: { transport: 'fetch', pageDelayMs: 10 },
+  });
+  try {
+    await h.setPreferences({
+      filterEnabled: true,
+      engine: { diagnosticsEnabled: true },
+      country: {
+        excludedCodes: ['IN'],
+        blockedRegions: ['south_asia'],
+        filteringMode: 'smooth',
+        requireConfirmedLocation: true,
+      },
+    });
+    await h.seedGeoCache([
+      { accountId: '9801', handle: 'lk_region_user', accountBasedIn: 'Sri Lanka', locationAccurate: true },
+      { accountId: '9802', handle: 'in_direct_user', accountBasedIn: 'India', locationAccurate: true },
+      { accountId: '9803', handle: 'correct_target', accountBasedIn: 'Africa', locationAccurate: true },
+      { accountId: '9804', handle: 'jp_keep_user', accountBasedIn: 'Japan', locationAccurate: true },
+    ]);
+
+    // Clear storage L1 snapshot and stop SW so restart rehydrates L0 + L1 from persistent L2
+    const extPage = await h.context.newPage();
+    await extPage.goto(`chrome-extension://${h.extensionId}/popup.html`);
+    await extPage.evaluate(async () => {
+      await chrome.storage.local.remove('x_algorithm_l1_geo_v1');
+    });
+    await extPage.close();
+    await h.stopServiceWorkers();
+
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+    await h.page.waitForTimeout(300);
+
+    // Sri Lanka (LK) inherited from South Asia and India (IN) must both be blocked pre-render without AboutAccountQuery calls
+    const renderedInitial: string[] = await h.page.evaluate(() => (window as any).__xMockStats.renderedIds);
+    assert.ok(!renderedInitial.includes('9701'), 'Sri Lanka post must be blocked pre-render via blockedRegions: south_asia even after cold SW/L2 restore');
+    assert.ok(!renderedInitial.includes('9702'), 'India post must be blocked pre-render');
+    assert.ok(renderedInitial.includes('9703'), 'Africa post must pass initially when only South Asia + India are blocked');
+    assert.ok(renderedInitial.includes('9704'), 'Japan post must render');
+    assert.equal(h.aboutCallLog.length, 0, 'Warm L0+L2 restore must not trigger extra AboutAccountQuery lookups');
+
+    // Toggle blockedRegions off while keeping excludedCodes: ['IN'] -> triggers zero AboutAccountQuery calls
+    const callsBeforeToggle = h.aboutCallLog.length;
+    await h.setPreferences({
+      filterEnabled: true,
+      country: { excludedCodes: ['IN'], blockedRegions: [] },
+    });
+    await h.page.waitForTimeout(250);
+    assert.equal(h.aboutCallLog.length, callsBeforeToggle, 'Toggling blockedRegions off must not trigger new network lookups');
+
+    // Native AboutAccountQuery correction within TTL (Africa -> India) must immediately hide mounted DOM tweet
+    const nativeCorrected = await h.page.evaluate(() => (window as any).__xTriggerNativeAbout('correct_target'));
+    assert.deepEqual(nativeCorrected, { ok: true, status: 200, accountBasedIn: 'India', locationAccurate: true });
+    await h.page.waitForFunction(() => {
+      const el = document.querySelector('[data-fixture-handle="correct_target"]');
+      return el && el.getAttribute('data-xa-hidden') === '1';
+    }, null, { timeout: 8000 });
+  } finally {
+    await h.cleanup();
+  }
+});
+
 console.log('ALL BROWSER E2E TESTS PASSED');
