@@ -3,6 +3,8 @@ import { parseAboutAccountPayload } from '../src/collector/graphql-parser';
 import { buildGeoMetadata, geoForPost } from '../src/geo/countries';
 import { disclosedAiReason, photosForAiDetection, textForAiDetection } from '../src/ml/ai-content';
 import type { PostCandidate } from '../src/types/domain';
+import { classifyOrganicPromotion, promotionEnabled, setNativeAds } from '../src/filters/promotion';
+import { createDefaultPreferences } from '../src/presets/defaults';
 
 it('uses platform country metadata even when a numeric author ID holds weaker profile data', () => {
   const parsed = parseAboutAccountPayload({ data: { user_result_by_screen_name: { result: {
@@ -29,6 +31,21 @@ it('treats AI disclosure and text about AI differently, and only scans approved 
   expect(disclosedAiReason(post)).toBeNull();
   expect(disclosedAiReason({ ...post, aiMediaDisclosed: true })).toBe('Made with AI label on X');
   expect(disclosedAiReason({ ...post, text: 'This image was generated with AI.' })).toBeTruthy();
+  expect(disclosedAiReason({ ...post, text: 'This image was generated with AI? Look at the film negative.' })).toBeNull();
+  expect(disclosedAiReason({ ...post, text: 'This photo was edited using ChatGPT to remove dust.' })).toBeNull();
+  expect(disclosedAiReason({ ...post, text: 'We read about the image “Generated with ChatGPT”.' })).toBeNull();
   expect(textForAiDetection(post)).toBeNull();
   expect(photosForAiDetection(post)).toEqual(['https://pbs.twimg.com/media/test?format=jpg&name=small']);
+});
+
+it('keeps native ad controls independent from legacy organic promotion defaults', () => {
+  const legacy = createDefaultPreferences().filters;
+  const changed = setNativeAds(legacy, false);
+  expect(changed.hideAdsPromotions).toBe(false);
+  expect(promotionEnabled(changed, 'sponsorship')).toBe(true);
+  const post = (text: string) => ({ text } as PostCandidate);
+  expect(classifyOrganicPromotion(post('Affiliate links: I used these tools.'))).toBe('affiliate');
+  expect(classifyOrganicPromotion(post('I earn a commission when a house sells.'))).toBeNull();
+  expect(classifyOrganicPromotion(post('We published a new dashboard with better accessibility.'))).toBeNull();
+  expect(classifyOrganicPromotion(post('Buy now, guaranteed returns.'))).toBe('spam');
 });

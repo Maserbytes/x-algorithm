@@ -18,6 +18,8 @@ jobs:
         if: ${{ !cancelled() }}
       - run: npm run test:browser
         if: ${{ !cancelled() && !contains(github.event.head_commit.message, 'Reproduce') }}
+      - run: npm run package
+        if: ${{ !cancelled() }}
       - run: npm run test:stress
         if: ${{ !cancelled() }}
 
@@ -45,3 +47,4 @@ jobs:
       - run: npx playwright install chromium
       - run: npm run build
       - run: npm run test:models
+

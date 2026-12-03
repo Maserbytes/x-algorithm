@@ -44,11 +44,14 @@ function dispatch(): void {
     active = job;
     try {
       if (!worker) {
-        worker = new Worker(new URL('../ml/ml.worker.ts', import.meta.url), { type: 'module' });
-        worker.onmessage = (event) => {
-          if (active?.id === event.data?.id) finish(event.data);
+        const instance = new Worker(new URL('../ml/ml.worker.ts', import.meta.url), { type: 'module' });
+        worker = instance;
+        instance.onmessage = (event) => {
+          if (worker === instance && active?.id === event.data?.id) finish(event.data);
         };
-        worker.onerror = () => finish({ ok: false, status: 'failed', error: 'Local model worker failed' }, true);
+        instance.onerror = () => {
+          if (worker === instance) finish({ ok: false, status: 'failed', error: 'Local model worker failed' }, true);
+        };
       }
       timer = setTimeout(() => {
         if (detector) timeoutBackoff.set(detector, Date.now() + 60_000);

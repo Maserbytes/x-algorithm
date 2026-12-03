@@ -4,6 +4,7 @@ import type {
   GeoMetadata,
   PostCandidate,
   SemanticAnalysis,
+  SpecialContentFlags,
   UserPreferences,
 } from '../types/domain';
 import { RAGEBAIT_CATEGORIES } from '../presets/defaults';
@@ -19,13 +20,23 @@ export interface FilterEvaluation {
 }
 
 export function needsSemanticContentCheck(prefs: UserPreferences): boolean {
+  return needsTopicContentCheck(prefs) || needsRagebaitContentCheck(prefs);
+}
+
+export function needsTopicContentCheck(prefs: UserPreferences): boolean {
   const f = prefs.filters;
   return Boolean(prefs.strictExcludedTopics.length || f.blockedCustomCategoryIds.length ||
     Object.values(prefs.topicPreferences).some((v) => v === 0) ||
-    prefs.customInterests.some((c) => c.strictExclude && c.preference === 0) ||
-    f.hideSpoilers || f.hideGiveaways || f.hideRepetitiveMemes || f.hideSuspectedAiSpam ||
-    (prefs.ragebait.enabled && Object.values(prefs.ragebait.categories).some((c) =>
-      c.sensitivity > 0 && (c.action === 'hide' || c.action === 'collapse'))));
+    prefs.customInterests.some((c) => c.strictExclude && c.preference === 0));
+}
+
+export function needsRagebaitContentCheck(prefs: UserPreferences): boolean {
+  return prefs.ragebait.enabled && Object.values(prefs.ragebait.categories).some((c) =>
+    c.sensitivity > 0 && (c.action === 'hide' || c.action === 'collapse'));
+}
+
+export function needsSpecialContentCheck(filters: UserPreferences['filters']): boolean {
+  return filters.hideSpoilers || filters.hideGiveaways || filters.hideRepetitiveMemes || filters.hideSuspectedAiSpam;
 }
 
 function blocked(category: FilteredPostRecord['category'], reason: string): FilterEvaluation {
@@ -112,9 +123,11 @@ export function evaluateDeterministicContentRules(
 
 export function evaluateContentFilters(params: {
   post: PostCandidate;
-  analysis?: SemanticAnalysis;
+  analysis?: Pick<SemanticAnalysis, 'topics' | 'ragebait'> & Partial<Pick<SemanticAnalysis, 'specialFlags'>>;
+  specialFlags?: SpecialContentFlags;
   prefs: UserPreferences;
   allowRagebait?: boolean;
+  direct?: FilterEvaluation;
 }): FilterEvaluation {
   const { post, analysis, prefs } = params;
   const override: AccountOverride | undefined = prefs.accountOverrides[post.authorHandle.toLowerCase()];
@@ -132,8 +145,8 @@ export function evaluateContentFilters(params: {
   };
 
   // 1 & 4. Deterministic language & structural / verification / relationship filters
-  for (const hit of evaluateDeterministicContentRules(post, prefs)) {
-    mark(hit.category, hit.reason);
+  if (!params.direct) {
+    for (const hit of evaluateDeterministicContentRules(post, prefs)) mark(hit.category, hit.reason);
   }
 
   // 2. Topic & custom category strict exclusions (0 preference or explicit strict list)
@@ -149,18 +162,19 @@ export function evaluateContentFilters(params: {
   }
 
   // 5. Special safety & spam flags
-  if (prefs.filters.hideSpoilers && analysis?.specialFlags.spoiler) {
+  const specialFlags = params.specialFlags ?? analysis?.specialFlags;
+  if (prefs.filters.hideSpoilers && specialFlags?.spoiler) {
     mark('spam_safety', 'Spoiler detected');
   }
-  if (prefs.filters.hideGiveaways && analysis?.specialFlags.giveaway) {
+  if (prefs.filters.hideGiveaways && specialFlags?.giveaway) {
     mark('spam_safety', 'Giveaway / contest prompt');
   }
-  const promotion = organicPromotionReason(post, prefs.filters);
+  const promotion = params.direct ? null : organicPromotionReason(post, prefs.filters);
   if (promotion) mark('spam_safety', promotion);
-  if (prefs.filters.hideRepetitiveMemes && analysis?.specialFlags.repetitiveMeme) {
+  if (prefs.filters.hideRepetitiveMemes && specialFlags?.repetitiveMeme) {
     mark('spam_safety', 'Repetitive meme template');
   }
-  if (prefs.filters.hideSuspectedAiSpam && analysis?.specialFlags.suspectedAiSpam) {
+  if (prefs.filters.hideSuspectedAiSpam && specialFlags?.suspectedAiSpam) {
     mark('spam_safety', 'Suspected AI-generated engagement spam');
   }
 

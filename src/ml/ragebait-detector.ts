@@ -193,6 +193,12 @@ export interface FeedbackPrototypes {
   negativeBenignVecs: number[][];
 }
 
+const contextHint = /\b(?:stay mad|cry harder|keep crying|cope|seethe|fight me|disagree\w*|defend\w*|prove me wrong|comment|reply|replies|repost|retweet|tag|like for|you(?:['’]re| are)|imagine being|delete your account|nobody likes you|shut the f|boycott|airdrop|buy now|shop now|use (?:my |our |promo |discount )?code|limited[- ]time)\b/i;
+
+export function mightContainRagebait(post: PostCandidate): boolean {
+  return contextHint.test(post.text);
+}
+
 export function detectSpecialFlags(
   post: PostCandidate,
   recentHashes: Map<string, number>
@@ -357,8 +363,9 @@ export function assessRagebait(params: {
       raw = 0.60 + raw * 0.30;
       triggers.unshift('Context supports this classification');
       if (cat === 'hostile_discussions' || cat === 'potential_ragebait') {
-        raw += Math.min(0.08, (ratioSignal + quoteDunkSignal + punctuationIntensity) * 0.1) + userRagebaitSim;
+        raw += Math.min(0.08, (ratioSignal + quoteDunkSignal + punctuationIntensity) * 0.1);
       }
+      raw += userRagebaitSim;
       if (cat === 'repetitive_controversy') raw += repetitionSignal * 0.25;
     }
 

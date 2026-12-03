@@ -32,6 +32,9 @@ export async function runContentScenarios(
       assert.equal(ids.includes('99401'), false, 'Paid module ad must never reach the renderer');
       await h.page.waitForFunction(() => document.querySelector('[data-fixture-id="99403"]')?.hasAttribute('data-xa-hidden'),
         null, { timeout: 4500 }).catch(() => assert.fail('Ad-only settings left the disclosed organic sponsor visible'));
+      for (const id of ['99405', '99406']) {
+        await h.page.locator('[data-fixture-id="' + id + '"][data-xa-hidden]').waitFor({ state: 'attached', timeout: 6000 });
+      }
       const state = async (id: string) => h.page.locator('[data-fixture-id="' + id + '"]').getAttribute('data-xa-hidden');
       assert.equal(await state('99402'), null);
       assert.equal(await state('99404'), null);

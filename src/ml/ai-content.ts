@@ -42,7 +42,8 @@ export function photosForAiDetection(post: PostCandidate): string[] {
       url.password = '';
       const format = url.searchParams.get('format');
       url.search = '';
-      if (format && /^(?:jpg|jpeg|png|webp)$/i.test(format)) url.searchParams.set('format', format);
+      url.hash = '';
+      if (format && /^(?:jpg|jpeg|png|webp)$/i.test(format)) url.searchParams.set('format', format.toLowerCase());
       url.searchParams.set('name', 'small');
       urls.add(url.href);
     } catch {
