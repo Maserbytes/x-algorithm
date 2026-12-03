@@ -34,7 +34,7 @@ export interface WorkerCapabilities {
 let activeExtractor: any = null;
 let activeModelId: string | null = null;
 let activeBackend: WorkerCapabilities['activeBackend'] = 'local-js';
-let activeAiRequest: { id: string; cancelled: boolean } | undefined;
+let activeAiRequest: { id: string; controller: AbortController } | undefined;
 
 async function releaseExtractor() {
   const previous = activeExtractor;
@@ -151,7 +151,7 @@ async function embedTexts(
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
   if (req.type === 'cancel') {
-    if (activeAiRequest?.id === req.id) activeAiRequest.cancelled = true;
+    if (activeAiRequest?.id === req.id) activeAiRequest.controller.abort();
     return;
   }
   try {
@@ -162,15 +162,20 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       return;
     }
     if (req.type === 'detect_ai' && req.detector) {
-      const request = { id: req.id, cancelled: false };
+      const request = { id: req.id, controller: new AbortController() };
       activeAiRequest = request;
+      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         await releaseExtractor();
         const deadline = Date.now() + 115_000;
-        const result = await detectAiBatch(req.detector, req.items ?? [], () => request.cancelled || Date.now() >= deadline, req.wasmBaseUrl);
+        deadlineTimer = setTimeout(() => request.controller.abort(), 115_000);
+        const result = await detectAiBatch(
+          req.detector, req.items ?? [], () => Date.now() >= deadline, req.wasmBaseUrl, request.controller.signal,
+        );
         self.postMessage({ id: req.id, ok: true, result });
       } finally {
-        activeAiRequest = undefined;
+        clearTimeout(deadlineTimer);
+        if (activeAiRequest === request) activeAiRequest = undefined;
       }
       return;
     }

@@ -11,7 +11,7 @@ export type { AiDetectionResult, AiDetectorKind, AiInput, AiOutcome } from './ai
 
 type Score = { label: string; score: number };
 type Detector = {
-  classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void): Promise<Score[] | null>;
+  classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal): Promise<Score[] | null>;
   dispose(): Promise<unknown>;
 };
 let active: { kind: AiDetectorKind; detector: Detector } | undefined;
@@ -50,12 +50,24 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
         revision: model.revision, dtype: model.dtype, device: 'wasm',
       });
       detector = {
-        classify: async (value, isObsolete, onImageLoad) => {
+        classify: async (value, isObsolete, onImageLoad, signal) => {
           const started = performance.now();
-          const image = await RawImage.read(value).finally(() => onImageLoad(performance.now() - started));
-          // When a user scrolls away while an image downloads, skip the costly
-          // session run. The pipeline consumes this exact same decoded image.
-          return isObsolete() ? null : await classifier(image, { top_k: 2 }) as Score[];
+          let image: InstanceType<typeof RawImage>;
+          try {
+            // In browsers RawImage.fromURL uses env.fetch, requires status 200,
+            // and decodes response.blob(). Keep that exact input path, but pass
+            // the request's signal so scrolling away can release a stalled fetch.
+            const response = await env.fetch(value, { signal });
+            if (response.status !== 200) throw new Error('Unable to load image for local classification');
+            image = await RawImage.fromBlob(await response.blob());
+          } catch (error) {
+            if (signal?.aborted || isObsolete()) return null;
+            throw error;
+          } finally {
+            onImageLoad(performance.now() - started);
+          }
+          // Decoding or ONNX execution already in progress cannot be interrupted here.
+          return signal?.aborted || isObsolete() ? null : await classifier(image, { top_k: 2 }) as Score[];
         },
         dispose: () => classifier.dispose(),
       };
@@ -69,7 +81,7 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
 }
 
 export async function detectAiBatch(
-  kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string,
+  kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string, signal?: AbortSignal,
 ): Promise<AiDetectionResult> {
   const model = AI_MODELS_META[kind];
   const result: AiDetectionResult = { outcomes: [], cacheHits: 0, inferences: 0, modelLoadMs: 0, inferenceMs: 0, imageLoadMs: 0 };
@@ -88,7 +100,7 @@ export async function detectAiBatch(
       let score = scored.get(key) ?? cached.get(key);
       if (score !== undefined) {
         result.cacheHits++;
-      } else if (isObsolete()) {
+      } else if (signal?.aborted || isObsolete()) {
         incomplete ??= 'deferred';
         continue;
       } else if (failed.has(key) || loadFailed) {
@@ -107,13 +119,13 @@ export async function detectAiBatch(
             result.modelLoadMs += performance.now() - started;
           }
         }
-        if (isObsolete()) {
+        if (signal?.aborted || isObsolete()) {
           incomplete ??= 'deferred';
           continue;
         }
         const started = performance.now();
         try {
-          const scores = await detector.classify(value, isObsolete, (ms) => { result.imageLoadMs += ms; });
+          const scores = await detector.classify(value, isObsolete, (ms) => { result.imageLoadMs += ms; }, signal);
           if (scores === null) {
             incomplete ??= 'deferred';
             continue;

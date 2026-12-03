@@ -2,15 +2,16 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({
   clock: 0,
-  read: vi.fn(),
+  fetch: vi.fn(),
+  decode: vi.fn(),
   classify: Object.assign(vi.fn(), { dispose: vi.fn() }),
   pipeline: vi.fn(),
   write: vi.fn(),
 }));
 vi.mock('@huggingface/transformers', () => ({
-  env: { backends: { onnx: { wasm: {} } } },
+  env: { fetch: f.fetch, backends: { onnx: { wasm: {} } } },
   pipeline: f.pipeline,
-  RawImage: { read: f.read },
+  RawImage: { fromBlob: f.decode },
 }));
 vi.mock('../src/storage/db', () => ({
   readAiScores: async () => new Map<string, number>(),
@@ -33,6 +34,7 @@ async function fixture() {
     return [{ label: 'artificial', score: 0.99 }];
   });
   f.write.mockResolvedValue(undefined);
+  f.fetch.mockImplementation(async () => new Response(new Blob()));
   return import('../src/ml/ai-content-worker');
 }
 
@@ -41,9 +43,10 @@ const url = 'https://pbs.twimg.com/media/pilot?name=small';
 it('reports image fetch and decode separately without changing the scored outcome', async () => {
   const { detectAiBatch } = await fixture();
   const decoded = { fixture: 'decoded image' };
-  f.read.mockImplementation(async () => { f.clock += 11; return decoded; });
+  f.decode.mockImplementation(async () => { f.clock += 11; return decoded; });
   const result = await detectAiBatch('image', [{ id: '1', values: [url] }], () => false);
-  expect(f.read).toHaveBeenCalledExactlyOnceWith(url);
+  expect(f.fetch).toHaveBeenCalledExactlyOnceWith(url, { signal: undefined });
+  expect(f.decode).toHaveBeenCalledExactlyOnceWith(expect.any(Blob));
   expect(f.classify).toHaveBeenCalledExactlyOnceWith(decoded, { top_k: 2 });
   expect(result).toMatchObject({
     modelLoadMs: 23, imageLoadMs: 11, inferenceMs: 42, inferences: 1,
@@ -55,7 +58,7 @@ it('reports image fetch and decode separately without changing the scored outcom
 it('never runs or caches a prediction if an image-only job becomes obsolete while decoding', async () => {
   const { detectAiBatch } = await fixture();
   let obsolete = false;
-  f.read.mockImplementation(async () => { f.clock += 17; obsolete = true; return {}; });
+  f.decode.mockImplementation(async () => { f.clock += 17; obsolete = true; return {}; });
   const result = await detectAiBatch('image', [{ id: '1', values: [url] }], () => obsolete);
   expect(f.classify).not.toHaveBeenCalled();
   expect(result).toMatchObject({
@@ -67,13 +70,84 @@ it('never runs or caches a prediction if an image-only job becomes obsolete whil
 
 it('reports failed image loading without caching it as human content', async () => {
   const { detectAiBatch } = await fixture();
-  f.read.mockImplementation(async () => { f.clock += 8; throw Error('bad image'); });
+  f.decode.mockImplementation(async () => { f.clock += 8; throw Error('bad image'); });
   const result = await detectAiBatch('image', [{ id: '1', values: [url] }], () => false);
   expect(f.classify).not.toHaveBeenCalled();
   expect(result).toMatchObject({
     imageLoadMs: 8, inferences: 0, outcomes: [{ id: '1', outcome: 'failed' }],
   });
   expect(f.write).toHaveBeenCalledExactlyOnceWith(new Map());
+});
+
+it('aborts an in-flight photo download and frees the serial worker for the next image', async () => {
+  const { detectAiBatch } = await fixture();
+  const controller = new AbortController();
+  let begin!: () => void;
+  const downloading = new Promise<void>((resolve) => { begin = resolve; });
+  f.fetch.mockImplementationOnce((_url, { signal }: { signal: AbortSignal }) =>
+    new Promise<Response>((_resolve, reject) => {
+      signal.addEventListener('abort', () => { f.clock += 7; reject(signal.reason); }, { once: true });
+      begin();
+    }),
+  );
+  const pending = detectAiBatch('image', [{ id: '1', values: [url] }], () => false, undefined, controller.signal);
+  await downloading;
+  controller.abort();
+  const cancelled = await pending;
+  expect(cancelled).toMatchObject({ imageLoadMs: 7, inferences: 0, outcomes: [{ id: '1', outcome: 'deferred' }] });
+  expect(f.decode).not.toHaveBeenCalled();
+  expect(f.classify).not.toHaveBeenCalled();
+  expect(f.write).toHaveBeenCalledExactlyOnceWith(new Map());
+
+  const decoded = { fixture: 'decoded image' };
+  f.decode.mockResolvedValue(decoded);
+  const next = await detectAiBatch('image', [{ id: '2', values: [url] }], () => false);
+  expect(next.outcomes).toEqual([{ id: '2', outcome: 'likely' }]);
+  expect(f.classify).toHaveBeenCalledExactlyOnceWith(decoded, { top_k: 2 });
+  expect(f.pipeline).toHaveBeenCalledTimes(1);
+});
+
+it('aborts image-body consumption without caching unscored results', async () => {
+  const { detectAiBatch } = await fixture();
+  const controller = new AbortController();
+  f.fetch.mockImplementationOnce(async () => ({
+    status: 200,
+    blob: async () => { controller.abort(); throw controller.signal.reason; },
+  }));
+  const result = await detectAiBatch('image', [{ id: '1', values: [url] }], () => false, undefined, controller.signal);
+  expect(result.outcomes).toEqual([{ id: '1', outcome: 'deferred' }]);
+  expect(f.decode).not.toHaveBeenCalled();
+  expect(f.write).toHaveBeenCalledExactlyOnceWith(new Map());
+});
+
+it('routes the worker cancel message only to the matching photo request', async () => {
+  await fixture();
+  const runtime = { onmessage: null as null | ((event: { data: object }) => Promise<void>), postMessage: vi.fn() };
+  vi.stubGlobal('self', runtime);
+  try {
+    await import('../src/ml/ml.worker');
+    let signalSeen!: (signal: AbortSignal) => void;
+    const signalReady = new Promise<AbortSignal>((resolve) => { signalSeen = resolve; });
+    f.fetch.mockImplementationOnce((_value, { signal }: { signal: AbortSignal }) =>
+      new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        signalSeen(signal);
+      }));
+    const result = runtime.onmessage!({ data: {
+      type: 'detect_ai', id: 'photo-1', detector: 'image', items: [{ id: 'post-1', values: [url] }],
+    } });
+    const signal = await signalReady;
+    await runtime.onmessage!({ data: { type: 'cancel', id: 'other-photo' } });
+    expect(signal.aborted).toBe(false);
+    await runtime.onmessage!({ data: { type: 'cancel', id: 'photo-1' } });
+    await result;
+    expect(signal.aborted).toBe(true);
+    expect(runtime.postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      id: 'photo-1', ok: true, result: expect.objectContaining({ outcomes: [{ id: 'post-1', outcome: 'deferred' }] }),
+    }));
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 it('keeps the last measured batch visible when a later request is entirely cache hits', async () => {
