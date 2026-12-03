@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { encodeL1Tuples, toL1GeoEntry } from '../src/geo/country-cache';
-import { buildGeoMetadata } from '../src/geo/countries';
+import { buildGeoMetadata, countryRuleSignature } from '../src/geo/countries';
 import { createDefaultPreferences } from '../src/presets/defaults';
 
 it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blocks ads/AI, and restores on disable', async () => {
@@ -17,6 +17,7 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
   const seenContentIds = new Set<string>();
   const scoredImages = new Set<string>();
   const enqueuedHandles = new Set<string>();
+  const enqueuedStaleItems = new Map<string, string | undefined>();
 
   const stylesheet = document.createElement('style');
   stylesheet.textContent = readFileSync('src/content/timeline.css', 'utf8');
@@ -34,9 +35,27 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
       onMessage: { addListener: (listener: (message: unknown) => void) => messages.push(listener) },
       sendMessage: ({ type, payload }: any, callback: (result: unknown) => void) => {
         if (type === 'xalg:get_bootstrap') {
-          callback({ ok: true, prefs, tuples: initialTuples, l1Revision: 1, rateLimitedUntil: 0 });
+          callback({
+            ok: true,
+            prefs,
+            tuples: initialTuples,
+            l0Pairs: [
+              ['9101', 'IN'],
+              ['9102', 'IN'],
+              ['9103', 'IN'],
+            ],
+            swEpoch: 'epoch-1',
+            l0Revision: 5,
+            prefsRevision: 1,
+            ruleSig: countryRuleSignature(prefs.country),
+            l1Revision: 1,
+            rateLimitedUntil: 0,
+          });
         } else if (type === 'xalg:enqueue_geo_lookups') {
-          for (const item of payload.items || []) enqueuedHandles.add(item.handle);
+          for (const item of payload.items || []) {
+            if (item.priority === 'stale') enqueuedStaleItems.set(item.handle, item.accountId);
+            else enqueuedHandles.add(item.handle);
+          }
           callback({ ok: true, queued: payload.items?.length ?? 0 });
         } else if (type === 'xalg:evaluate_content_batch') {
           for (const post of payload.posts) seenContentIds.add(post.id);
@@ -119,6 +138,153 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
     '<div data-testid="User-Name"><a href="/account">Account</a>' +
     '<a href="/account/status/202"><time datetime="2026-11-01"></time></a></div>';
   await vi.waitFor(() => expect(newPost.hasAttribute('data-xa-hidden')).toBe(false), { timeout: 5000 });
+
+  // DOM fallback matches L1-evicted blocked accounts (primary, quoted, and reposted) via L0 numeric IDs with 0 network lookups
+  const nowTs = Date.now();
+  const capturedPayload = (accounts: any[], posts: any[], observedAt = nowTs) => {
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        origin: location.origin,
+        data: {
+          channel: 'x-algorithm-bridge',
+          from: 'page',
+          type: 'timeline_captured',
+          payload: {
+            source: 'for_you',
+            opName: 'HomeTimeline',
+            posts,
+            accounts,
+            bottomCursor: null,
+            topCursor: null,
+            preBlocked: [],
+            unknownAuthors: [],
+            staleAuthors: [],
+            observedAt,
+            fallbackNeeded: true,
+            pausedForStrictBuffer: false,
+            withheldCount: 0,
+          },
+        },
+      }),
+    );
+  };
+  const makePostStub = (id: string, authorId: string, authorHandle: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    canonicalId: id,
+    authorId,
+    authorHandle,
+    authorName: authorHandle,
+    authorAvatar: '',
+    authorVerified: false,
+    authorBlueVerified: false,
+    isFollowing: false,
+    isFollowedBy: false,
+    isMutual: false,
+    createdAt: nowTs,
+    collectedAt: nowTs,
+    lastSeenAt: nowTs,
+    sources: ['for_you'],
+    kind: 'post',
+    isThread: false,
+    inReplyToId: null,
+    inReplyToHandle: null,
+    repostedByHandle: null,
+    repostedById: null,
+    repostedByName: null,
+    text: 'Fallback body',
+    isLongForm: false,
+    language: 'en',
+    formats: ['text'],
+    media: [],
+    poll: null,
+    card: null,
+    quotedPost: null,
+    urls: [],
+    hashtags: [],
+    mentions: [],
+    metrics: { views: 10, likes: 1, reposts: 0, replies: 0, bookmarks: 0, quotes: 0 },
+    viewerState: { liked: false, reposted: false, bookmarked: false },
+    textHash: `h_${id}`,
+    ...extra,
+  });
+
+  capturedPayload(
+    [
+      { id: '9101', handle: 'evicted_pri', name: 'P', avatarUrl: '', bio: '', isVerified: false, isBlueVerified: false, followersCount: 1, followingCount: 1, isFollowing: false, isFollowedBy: false, isMutual: false, selfReportedLocation: null, protected: false, updatedAt: nowTs },
+      { id: '9201', handle: 'quote_host', name: 'QH', avatarUrl: '', bio: '', isVerified: false, isBlueVerified: false, followersCount: 1, followingCount: 1, isFollowing: false, isFollowedBy: false, isMutual: false, selfReportedLocation: null, protected: false, updatedAt: nowTs },
+      { id: '9102', handle: 'evicted_quo', name: 'Q', avatarUrl: '', bio: '', isVerified: false, isBlueVerified: false, followersCount: 1, followingCount: 1, isFollowing: false, isFollowedBy: false, isMutual: false, selfReportedLocation: null, protected: false, updatedAt: nowTs },
+      { id: '9202', handle: 'repost_tgt', name: 'RT', avatarUrl: '', bio: '', isVerified: false, isBlueVerified: false, followersCount: 1, followingCount: 1, isFollowing: false, isFollowedBy: false, isMutual: false, selfReportedLocation: null, protected: false, updatedAt: nowTs },
+      { id: '9103', handle: 'evicted_rep', name: 'RP', avatarUrl: '', bio: '', isVerified: false, isBlueVerified: false, followersCount: 1, followingCount: 1, isFollowing: false, isFollowedBy: false, isMutual: false, selfReportedLocation: null, protected: false, updatedAt: nowTs },
+      { id: '9209', handle: 'shared_alias', name: 'New', avatarUrl: '', bio: '', isVerified: false, isBlueVerified: false, followersCount: 1, followingCount: 1, isFollowing: false, isFollowedBy: false, isMutual: false, selfReportedLocation: null, protected: false, updatedAt: nowTs },
+    ],
+    [
+      makePostStub('7101', '9101', 'evicted_pri'),
+      makePostStub('7102', '9201', 'quote_host', { quotedPost: { id: '71020', authorId: '9102', authorHandle: 'evicted_quo', authorName: 'Q', createdAt: nowTs, text: 'q', media: [] } }),
+      makePostStub('7103', '9202', 'repost_tgt', { kind: 'repost', repostedByHandle: 'evicted_rep', repostedById: '9103' }),
+      makePostStub('7104', '9209', 'shared_alias'),
+    ],
+  );
+
+  // Older stale claim that @shared_alias belonged to blocked 9101 must NOT hijack @shared_alias from 9209
+  capturedPayload(
+    [{ id: '9101', handle: 'shared_alias', name: 'Old', avatarUrl: '', bio: '', isVerified: false, isBlueVerified: false, followersCount: 1, followingCount: 1, isFollowing: false, isFollowedBy: false, isMutual: false, selfReportedLocation: null, protected: false, updatedAt: nowTs - 60_000 }],
+    [],
+    nowTs - 60_000,
+  );
+
+  // Out-of-order L0 sync snapshots (lower rev or stale ruleSig) must be ignored
+  messages.forEach((listener) => {
+    listener({ type: 'xalg:l0_sync', payload: { pairs: [], swEpoch: 'epoch-1', l0Revision: 3, prefsRevision: 1, ruleSig: countryRuleSignature(prefs.country) } });
+    listener({ type: 'xalg:l0_sync', payload: { pairs: [], swEpoch: 'epoch-1', l0Revision: 9, prefsRevision: 1, ruleSig: 'mismatch-rule' } });
+  });
+
+  // Stale delta attempting to mark preblocked as allowed with older timestamp must not override L1/L0
+  const staleJpDelta = encodeL1Tuples([
+    { ...toL1GeoEntry(buildGeoMetadata({ accountId: '11', handle: 'preblocked', platformLocation: 'Japan', locationAccurate: true })), updatedAt: 1000, nextRefreshAt: 2000 },
+  ]);
+  messages.forEach((listener) => listener({ type: 'xalg:l1_delta', payload: { tuples: staleJpDelta, revision: 9 } }));
+
+  const col = document.querySelector('[data-testid="primaryColumn"]')!;
+  const makeArticle = (domId: string, tweetId: string, handle: string, extraHtml = '') => {
+    const a = document.createElement('article');
+    a.id = domId;
+    a.dataset.testid = 'tweet';
+    a.innerHTML =
+      extraHtml +
+      `<div data-testid="User-Name"><a href="/${handle}">${handle}</a><a href="/${handle}/status/${tweetId}"><time datetime="2026-11-01"></time></a></div>` +
+      '<div data-testid="tweetText" lang="en">Text</div>';
+    col.append(a);
+    return a;
+  };
+
+  const domEvictedPri = makeArticle('evicted-pri', '7101', 'evicted_pri');
+  const domEvictedQuo = makeArticle(
+    'evicted-quo',
+    '7102',
+    'quote_host',
+    '<div data-testid="quote"><a href="/evicted_quo/status/71020"><time datetime="2026-11-01"></time></a></div>',
+  );
+  const domEvictedRep = makeArticle(
+    'evicted-rep',
+    '7103',
+    'repost_tgt',
+    '<div data-testid="socialContext"><a href="/evicted_rep">evicted_rep</a> reposted</div>',
+  );
+  const domReassignedSafe = makeArticle('reassigned-safe', '7104', 'shared_alias');
+
+  await vi.waitFor(() => {
+    expect(domEvictedPri.getAttribute('data-xa-hidden')).toBe('1');
+    expect(domEvictedQuo.getAttribute('data-xa-hidden')).toBe('1');
+    expect(domEvictedRep.getAttribute('data-xa-hidden')).toBe('1');
+  }, { timeout: 5000 });
+  expect(domReassignedSafe.hasAttribute('data-xa-hidden')).toBe(false);
+  expect(preblocked.getAttribute('data-xa-hidden')).toBe('1');
+  expect(enqueuedHandles.has('evicted_pri')).toBe(false);
+  expect(enqueuedHandles.has('evicted_quo')).toBe(false);
+  expect(enqueuedHandles.has('evicted_rep')).toBe(false);
+  expect(enqueuedStaleItems.get('evicted_pri')).toBe('9101');
+  expect(enqueuedStaleItems.has('preblocked')).toBe(false);
 
   // Native ads in other surfaces stay hidden while organic video with placementTracking stays visible
   const otherSurface = document.createElement('aside');

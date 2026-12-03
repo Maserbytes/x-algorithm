@@ -1,4 +1,4 @@
-export type LookupPriority = 'viewport' | 'batch';
+export type LookupPriority = 'viewport' | 'batch' | 'stale';
 
 export interface LookupRequestItem {
   handle: string;
@@ -35,6 +35,7 @@ export interface LookupOutcome {
   about?: LookupExecuteResult['about'];
   retryAt?: number;
   latencyMs: number;
+  observedAt?: number;
   consecutiveFailures?: number;
 }
 
@@ -385,7 +386,7 @@ export class GeoLookupScheduler {
       if (raw.generation > prevTabGen) {
         this.tabGenerations.set(raw.tabId, raw.generation);
       }
-      const prio = raw.priority === 'viewport' ? 2 : 1;
+      const prio = raw.priority === 'viewport' ? 2 : raw.priority === 'stale' ? 0 : 1;
       const tabEpoch = raw.sessionEpoch ?? this.tabSessions.get(raw.tabId);
 
       const active = this.inFlight.get(handle);
@@ -465,7 +466,42 @@ export class GeoLookupScheduler {
     this.tabSessions.clear();
   }
 
+  private staleHeadroomAt(t: number): number {
+    if (this.degradeLevel > 0) return Infinity;
+    this.pruneHistory(t);
+    const shortCap = Math.max(1, Math.floor(this.effectiveShortLimit() * 0.5));
+    const longCap = Math.max(1, Math.floor(this.effectiveLongLimit() * 0.7));
+    let waitUntil = 0;
+
+    if (Number.isFinite(longCap) && this.dispatchHistory.length >= longCap) {
+      const idx = this.dispatchHistory.length - longCap;
+      const oldest = this.dispatchHistory[idx];
+      if (oldest) waitUntil = Math.max(waitUntil, oldest + this.rollingLongWindowMs + 1);
+    }
+
+    if (Number.isFinite(shortCap)) {
+      const shortCutoff = t - this.rollingShortWindowMs;
+      let shortCount = 0;
+      let oldestBlocking = 0;
+      for (let i = this.dispatchHistory.length - 1; i >= 0; i--) {
+        const ts = this.dispatchHistory[i]!;
+        if (ts <= shortCutoff) break;
+        shortCount++;
+        oldestBlocking = ts;
+        if (shortCount >= shortCap) {
+          waitUntil = Math.max(waitUntil, oldestBlocking + this.rollingShortWindowMs + 1);
+          break;
+        }
+      }
+    }
+    return waitUntil;
+  }
+
   private effectiveScore(entry: QueueEntry, now: number): number {
+    if (entry.priority === 0) {
+      // Stale blocked revalidation stays strictly lower priority than fresh viewport/batch unknowns
+      return -100 + Math.min(20, Math.max(0, entry.hits - 1) * 5);
+    }
     const base = entry.priority >= 2 ? 100 : 0;
     const freqBoost = Math.min(45, Math.max(0, entry.hits - 1) * 15);
     const waitMs = Math.max(0, now - entry.enqueuedAt);
@@ -490,7 +526,7 @@ export class GeoLookupScheduler {
           victimPrio = entry.priority;
           victimHits = entry.hits;
           victimAge = entry.enqueuedAt;
-          if (victimPrio === 1 && victimHits <= 1) break;
+          if (victimPrio === 0 && victimHits <= 1) break;
         }
       }
       if (!victimKey) break;
@@ -503,10 +539,9 @@ export class GeoLookupScheduler {
     let bestScore = -Infinity;
     let earliestReadyAt = Infinity;
     const staleThreshold = Math.max(STALE_QUEUE_ENTRY_MS, this.rollingLongWindowMs);
+    const staleReadyAt = this.staleHeadroomAt(now);
 
     for (const entry of this.queue.values()) {
-      const activeSession = entry.tabs.size === 1 ? undefined : null;
-      void activeSession;
       // Remove stale tab references whose generation was superseded or session changed
       for (const [tabId, meta] of entry.tabs) {
         const latestGen = this.tabGenerations.get(tabId);
@@ -529,8 +564,9 @@ export class GeoLookupScheduler {
         continue;
       }
 
-      if (entry.readyAt < earliestReadyAt) earliestReadyAt = entry.readyAt;
-      if (entry.readyAt > now) continue;
+      const effectiveReadyAt = entry.priority === 0 ? Math.max(entry.readyAt, staleReadyAt) : entry.readyAt;
+      if (effectiveReadyAt < earliestReadyAt) earliestReadyAt = effectiveReadyAt;
+      if (effectiveReadyAt > now) continue;
 
       const score = this.effectiveScore(entry, now);
       if (
@@ -644,6 +680,7 @@ export class GeoLookupScheduler {
           outcome: 'resolved',
           about: res.about,
           latencyMs,
+          observedAt: this.now(),
         });
         return;
       }
@@ -668,6 +705,7 @@ export class GeoLookupScheduler {
           outcome: 'unavailable',
           about: res.about ?? null,
           latencyMs,
+          observedAt: this.now(),
         });
         return;
       }
@@ -694,6 +732,7 @@ export class GeoLookupScheduler {
           outcome: 'rate_limited',
           retryAt: this.globalBackoffUntil,
           latencyMs,
+          observedAt: this.now(),
           consecutiveFailures: (entry.transientAttempts || 0) + 1,
         });
         return;
@@ -732,6 +771,7 @@ export class GeoLookupScheduler {
       accountId: entry.accountId,
       outcome: 'temp_failure',
       latencyMs,
+      observedAt: this.now(),
       consecutiveFailures: entry.transientAttempts,
     });
   }

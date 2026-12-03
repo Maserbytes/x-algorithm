@@ -41,6 +41,7 @@ export interface TransformTimelineResult {
   blocked: TransformerBlockedRecord[];
   withheld: BufferedStrictEntry[];
   unknownAuthors: Array<{ id: string; handle: string }>;
+  staleAuthors: Array<{ id: string; handle: string }>;
   inlineGeoEntries: L1GeoEntry[];
   bottomCursor: string | null;
   topCursor: string | null;
@@ -154,8 +155,12 @@ function seedInlineAboutGeo(
   const accurateRaw = about.location_accurate ?? about.locationAccurate;
   const nextAccurate = typeof accurateRaw === 'boolean' ? accurateRaw : null;
 
-  const existing = cache.get(id || null, handle || null);
-  if (existing && existing.updatedAt > now) return;
+  const existing = cache.peek(id || null, handle || null);
+  if (existing && existing.updatedAt > now) {
+    // Preserve authoritative existing metadata across L0 and L1
+    if (l0 && country) l0.updateFromEntry(existing, country);
+    return;
+  }
   if (
     existing?.provenance === 'platform_inferred' &&
     existing.nextRefreshAt > now &&
@@ -183,9 +188,16 @@ function seedInlineAboutGeo(
     lastFailureAt: null,
     consecutiveFailures: 0,
   };
-  cache.set(entry);
-  if (l0 && country) l0.updateFromEntry(entry, country);
-  collected?.set(entry.handle || entry.accountId, entry);
+  const accepted = cache.set(entry);
+  if (l0 && country) l0.updateFromEntry(accepted, country);
+  if (
+    accepted.accountId === entry.accountId &&
+    accepted.code === entry.code &&
+    accepted.updatedAt === entry.updatedAt &&
+    accepted.locationAccurate === entry.locationAccurate
+  ) {
+    collected?.set(accepted.handle || accepted.accountId, accepted);
+  }
 }
 
 interface ExtractedTweetMeta extends BatchPostAuthors {
@@ -387,6 +399,7 @@ export function transformTimelinePayload(params: {
     blocked: [],
     withheld: [],
     unknownAuthors: [],
+    staleAuthors: [],
     inlineGeoEntries: [],
     bottomCursor: null,
     topCursor: null,
@@ -412,6 +425,7 @@ export function transformTimelinePayload(params: {
   const blocked: TransformerBlockedRecord[] = [];
   const withheld: BufferedStrictEntry[] = [];
   const unknownMap = new Map<string, { id: string; handle: string }>();
+  const staleMap = new Map<string, { id: string; handle: string }>();
   const inlineGeoMap = new Map<string, L1GeoEntry>();
   let emittedTweetCount = 0;
   let allowedCount = 0;
@@ -476,6 +490,14 @@ export function transformTimelinePayload(params: {
 
     for (const u of res.unknownAuthors) {
       if (!unknownMap.has(u.handle)) unknownMap.set(u.handle, u);
+    }
+    if (staleMap.size < 8) {
+      for (const s of res.staleAuthors) {
+        if (!staleMap.has(s.handle)) {
+          staleMap.set(s.handle, s);
+          if (staleMap.size >= 8) break;
+        }
+      }
     }
 
     if (res.verdict === 'block_ad' || res.verdict === 'block_account' || res.verdict === 'block_country') {
@@ -778,6 +800,7 @@ export function transformTimelinePayload(params: {
     blocked,
     withheld,
     unknownAuthors: Array.from(unknownMap.values()),
+    staleAuthors: Array.from(staleMap.values()),
     inlineGeoEntries: Array.from(inlineGeoMap.values()),
     bottomCursor,
     topCursor,

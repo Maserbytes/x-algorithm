@@ -188,6 +188,7 @@ export interface PostCandidate {
   inReplyToId: string | null;
   inReplyToHandle: string | null;
   repostedByHandle: string | null;
+  repostedById?: string | null;
   repostedByName: string | null;
   text: string;
   isLongForm: boolean;

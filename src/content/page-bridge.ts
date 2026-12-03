@@ -50,21 +50,34 @@ export function callPageBridge<T = any>(type: string, payload?: unknown, timeout
   });
 }
 
+export interface L0SyncMeta {
+  swEpoch?: string;
+  l0Revision?: number;
+  prefsRevision?: number;
+  ruleSig?: string;
+}
+
 export function sendL1Hydrate(
   tuples: CompactL1Tuple[],
   config: PreRenderFilterConfig,
   diagnosticsEnabled: boolean,
   l0Pairs?: Array<[string, string]>,
+  meta?: L0SyncMeta,
 ): void {
   window.postMessage(
-    { channel: CHANNEL, from: 'extension', type: 'l1_hydrate', payload: { tuples, config, diagnosticsEnabled, l0Pairs } },
+    {
+      channel: CHANNEL,
+      from: 'extension',
+      type: 'l1_hydrate',
+      payload: { tuples, config, diagnosticsEnabled, l0Pairs, ...meta },
+    },
     ORIGIN,
   );
 }
 
-export function sendL0SyncToPage(l0Pairs: Array<[string, string]>): void {
+export function sendL0SyncToPage(l0Pairs: Array<[string, string]>, meta?: L0SyncMeta): void {
   window.postMessage(
-    { channel: CHANNEL, from: 'extension', type: 'l0_sync', payload: { l0Pairs } },
+    { channel: CHANNEL, from: 'extension', type: 'l0_sync', payload: { l0Pairs, ...meta } },
     ORIGIN,
   );
 }
@@ -104,6 +117,8 @@ export interface TimelineCapturedPayload {
     matchedProvenance?: GeoProvenance;
   }>;
   unknownAuthors: Array<{ id: string; handle: string }>;
+  staleAuthors?: Array<{ id: string; handle: string }>;
+  observedAt?: number;
   fallbackNeeded: boolean;
   pausedForStrictBuffer: boolean;
   withheldCount: number;
@@ -120,7 +135,7 @@ let onTimelineCaptured: ((payload: TimelineCapturedPayload) => void) | null = nu
 let onTimelineFallback: ((info: { source: FeedSource; opName: string }) => void) | null = null;
 let onStrictBufferStatus: ((status: StrictBufferStatus) => void) | null = null;
 let onL1Delta: ((tuples: CompactL1Tuple[], revision: number) => void) | null = null;
-let onL0Sync: ((l0Pairs: Array<[string, string]>) => void) | null = null;
+let onL0Sync: ((l0Pairs: Array<[string, string]>, meta?: L0SyncMeta) => void) | null = null;
 let onPrefsUpdated: ((prefs: UserPreferences) => void) | null = null;
 let onRateLimitUpdated: ((until: number, stats?: any) => void) | null = null;
 
@@ -130,7 +145,7 @@ export function registerBridgeCallbacks(callbacks: {
   onTimelineFallback?: (info: { source: FeedSource; opName: string }) => void;
   onStrictBufferStatus?: (status: StrictBufferStatus) => void;
   onL1Delta?: (tuples: CompactL1Tuple[], revision: number) => void;
-  onL0Sync?: (l0Pairs: Array<[string, string]>) => void;
+  onL0Sync?: (l0Pairs: Array<[string, string]>, meta?: L0SyncMeta) => void;
   onPrefsUpdated?: (prefs: UserPreferences) => void;
   onRateLimitUpdated?: (until: number, stats?: any) => void;
 }): void {
@@ -227,8 +242,14 @@ export function setupPageBridgeListeners(): void {
     }
     if (message?.type === 'xalg:l0_sync' && Array.isArray(message.payload?.pairs)) {
       const l0Pairs = message.payload.pairs as Array<[string, string]>;
-      sendL0SyncToPage(l0Pairs);
-      onL0Sync?.(l0Pairs);
+      const meta: L0SyncMeta = {
+        swEpoch: typeof message.payload.swEpoch === 'string' ? message.payload.swEpoch : undefined,
+        l0Revision: typeof message.payload.l0Revision === 'number' ? message.payload.l0Revision : undefined,
+        prefsRevision: typeof message.payload.prefsRevision === 'number' ? message.payload.prefsRevision : undefined,
+        ruleSig: typeof message.payload.ruleSig === 'string' ? message.payload.ruleSig : undefined,
+      };
+      sendL0SyncToPage(l0Pairs, meta);
+      onL0Sync?.(l0Pairs, meta);
       return;
     }
     if (message?.type === 'xalg:rate_limit_updated') {

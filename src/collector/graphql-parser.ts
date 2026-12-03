@@ -422,6 +422,7 @@ export function parseTimelinePayload(payload: any, source: FeedSource): ParsedTi
         ? normalizeHandle(targetLegacy.in_reply_to_screen_name)
         : null,
       repostedByHandle: isRepost ? primaryAuthor.handle : null,
+      repostedById: isRepost ? primaryAuthor.id : null,
       repostedByName: isRepost ? primaryAuthor.name : null,
       text,
       isLongForm,
@@ -451,6 +452,16 @@ export function parseTimelinePayload(payload: any, source: FeedSource): ParsedTi
       isPromoted: isPromotedHint,
     };
 
+    if (quotedPost) {
+      const quotedAcc = extractUserObject(
+        targetTweet.quoted_status_result?.result?.tweet?.core?.user_results ||
+          targetTweet.quoted_status_result?.result?.core?.user_results ||
+          targetTweet.quoted_status_result?.core?.user_results,
+      );
+      if (quotedAcc && !quotedAcc.protected && !accountsMap.has(quotedAcc.id)) {
+        accountsMap.set(quotedAcc.id, quotedAcc);
+      }
+    }
     postsMap.set(id, candidate);
   }
 

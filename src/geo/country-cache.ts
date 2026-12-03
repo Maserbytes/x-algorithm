@@ -426,7 +426,7 @@ export class L1CountryCache {
     for (const entry of entries) this.set(entry);
   }
 
-  set(raw: L1GeoEntry): void {
+  set(raw: L1GeoEntry): L1GeoEntry {
     const handle = String(raw.handle || '').toLowerCase();
     const normCode = normalizeCountryCode(raw.code);
     const authRegion = getAuthoritativeRegionForCode(normCode);
@@ -464,38 +464,55 @@ export class L1CountryCache {
       this.byId.delete(entry.accountId);
       this.byId.set(entry.accountId, chosen);
       if (chosen.handle) {
-        this.handleById.set(chosen.accountId, chosen.handle);
         const existingAlias = this.byHandle.get(chosen.handle);
-        // If handle moved to a new numeric account, overwrite; otherwise keep better
-        if (
-          !existingAlias ||
-          (NUMERIC_ID_RE.test(chosen.accountId) &&
-            NUMERIC_ID_RE.test(existingAlias.accountId) &&
-            existingAlias.accountId !== chosen.accountId)
-        ) {
-          this.byHandle.delete(chosen.handle);
+        if (!existingAlias) {
+          this.handleById.set(chosen.accountId, chosen.handle);
           this.byHandle.set(chosen.handle, chosen);
+        } else if (
+          NUMERIC_ID_RE.test(chosen.accountId) &&
+          NUMERIC_ID_RE.test(existingAlias.accountId) &&
+          existingAlias.accountId !== chosen.accountId
+        ) {
+          // Only reassign @handle to a different numeric account if incoming observation is at least as fresh
+          if (chosen.updatedAt >= existingAlias.updatedAt) {
+            if (this.handleById.get(existingAlias.accountId) === chosen.handle) {
+              this.handleById.delete(existingAlias.accountId);
+            }
+            this.handleById.set(chosen.accountId, chosen.handle);
+            this.byHandle.delete(chosen.handle);
+            this.byHandle.set(chosen.handle, chosen);
+          }
         } else {
+          const mergedAlias = pickBetterL1(existingAlias, chosen);
           this.byHandle.delete(chosen.handle);
-          this.byHandle.set(chosen.handle, pickBetterL1(existingAlias, chosen));
+          this.byHandle.set(chosen.handle, mergedAlias);
+          this.handleById.set(chosen.accountId, chosen.handle);
         }
         if (NUMERIC_ID_RE.test(chosen.accountId)) {
           this.byId.delete(`handle:${chosen.handle}`);
         }
       }
-    } else if (handle) {
+      if (handle) this.pendingHandles.delete(handle);
+      this.enforceLimit();
+      return chosen;
+    }
+
+    if (handle) {
       const existingAlias = this.byHandle.get(handle);
       const chosen = pickBetterL1(existingAlias, entry);
       this.byHandle.delete(handle);
       this.byHandle.set(handle, chosen);
+      this.pendingHandles.delete(handle);
+      this.enforceLimit();
+      return chosen;
     }
 
-    if (handle) this.pendingHandles.delete(handle);
     this.enforceLimit();
+    return entry;
   }
 
-  setFromGeoMetadata(geo: GeoMetadata): void {
-    this.set(toL1GeoEntry(geo));
+  setFromGeoMetadata(geo: GeoMetadata): L1GeoEntry {
+    return this.set(toL1GeoEntry(geo));
   }
 
   markPending(handle: string, now = Date.now()): void {
@@ -513,6 +530,7 @@ export class L1CountryCache {
   }
 
   isPending(handle: string, now = Date.now()): boolean {
+    if (this.pendingHandles.size === 0) return false;
     const norm = handle.toLowerCase();
     const ts = this.pendingHandles.get(norm);
     if (!ts) return false;
@@ -521,6 +539,24 @@ export class L1CountryCache {
       return false;
     }
     return true;
+  }
+
+  /** Fast O(1) read without mutating LRU order. */
+  peek(accountId?: string | null, handle?: string | null): L1GeoEntry | null {
+    const id = accountId ? String(accountId) : '';
+    const normHandle = handle ? handle.toLowerCase() : '';
+    const byPrimary = id ? this.byId.get(id) : undefined;
+    const bySecondary = normHandle ? this.byHandle.get(normHandle) : undefined;
+    if (
+      bySecondary &&
+      NUMERIC_ID_RE.test(bySecondary.accountId) &&
+      NUMERIC_ID_RE.test(id) &&
+      bySecondary.accountId !== id
+    ) {
+      return byPrimary ?? null;
+    }
+    if (byPrimary && bySecondary) return pickBetterL1(byPrimary, bySecondary);
+    return byPrimary ?? bySecondary ?? null;
   }
 
   get(accountId?: string | null, handle?: string | null): L1GeoEntry | null {
@@ -625,13 +661,13 @@ export class L1CountryCache {
           needsLookup: canLookup && !isFreshPlatform && !isNegativelyCached && !isTempFailed && !this.isPending(normHandle, now),
         };
       }
-      if (entry.provenance === 'platform_inferred' && !isNegativelyCached && (code || umbrellaCheck)) {
+      if (entry.provenance === 'platform_inferred' && (code || umbrellaCheck)) {
         // Keep previously flagged platform records excluded across cache refresh without exposing them in Smooth mode
         return {
           status: 'excluded',
           entry,
           reason: ruleReason,
-          needsLookup: canLookup && !isFreshPlatform && !isTempFailed && !this.isPending(normHandle, now),
+          needsLookup: canLookup && !isFreshPlatform && !isNegativelyCached && !isTempFailed && !this.isPending(normHandle, now),
         };
       }
       if (isFreshPlatform && normCode?.startsWith('RAW:')) {
@@ -768,11 +804,12 @@ export function isL0CodeExcluded(code: string | null | undefined, country: Count
 }
 
 export function isL0EligibleBlockedEntry(
-  entry: Pick<L1GeoEntry, 'accountId' | 'code' | 'provenance' | 'negativeUntil'>,
+  entry: Pick<L1GeoEntry, 'accountId' | 'code' | 'provenance'>,
   country: CountrySettings,
 ): string | null {
   if (!NUMERIC_ID_RE.test(entry.accountId)) return null;
-  if (entry.provenance !== 'platform_inferred' || entry.negativeUntil) return null;
+  // Lookup cooldown fields (negativeUntil/lastFailureAt) never invalidate confirmed platform_inferred verification
+  if (entry.provenance !== 'platform_inferred') return null;
   return isL0CodeWithRules(entry.code, compileCountryRules(country));
 }
 
@@ -938,34 +975,44 @@ export function evaluatePostPreRender(
   reason: string | null;
   matchedAuthor?: MatchedBlockedAuthor;
   unknownAuthors: Array<{ id: string; handle: string }>;
+  staleAuthors: Array<{ id: string; handle: string }>;
   cacheHits: number;
   cacheMisses: number;
 } {
   if (!config.filterEnabled) {
-    return { verdict: 'allow', reason: null, unknownAuthors: [], cacheHits: 0, cacheMisses: 0 };
+    return { verdict: 'allow', reason: null, unknownAuthors: [], staleAuthors: [], cacheHits: 0, cacheMisses: 0 };
   }
   if (config.hideAdsPromotions && post.isPromoted) {
-    return { verdict: 'block_ad', reason: 'Paid ad on X', unknownAuthors: [], cacheHits: 0, cacheMisses: 0 };
+    return { verdict: 'block_ad', reason: 'Paid ad on X', unknownAuthors: [], staleAuthors: [], cacheHits: 0, cacheMisses: 0 };
   }
   const primaryHandle = (post.authors[0]?.handle || '').toLowerCase();
   if (
     primaryHandle &&
     (config.blockedHandles.includes(primaryHandle) || config.blockedOverrideHandles.includes(primaryHandle))
   ) {
-    return { verdict: 'block_account', reason: 'Blocked account @' + primaryHandle, unknownAuthors: [], cacheHits: 0, cacheMisses: 0 };
+    return { verdict: 'block_account', reason: 'Blocked account @' + primaryHandle, unknownAuthors: [], staleAuthors: [], cacheHits: 0, cacheMisses: 0 };
   }
 
   const rules = compileCountryRules(config.country);
   if (!rules.rulesActive) {
-    return { verdict: 'allow', reason: null, unknownAuthors: [], cacheHits: 0, cacheMisses: 0 };
+    return { verdict: 'allow', reason: null, unknownAuthors: [], staleAuthors: [], cacheHits: 0, cacheMisses: 0 };
   }
 
   const mode: CountryFilteringMode = config.country.filteringMode ?? 'smooth';
   const unknownAuthors: Array<{ id: string; handle: string }> = [];
+  const staleAuthors: Array<{ id: string; handle: string }> = [];
   let hasUnresolved = false;
   let unresolvedReason: string | null = null;
   let cacheHits = 0;
   let cacheMisses = 0;
+
+  const isInCooldown = (entry: L1GeoEntry | null | undefined): boolean => {
+    if (!entry) return false;
+    if (entry.negativeUntil && entry.negativeUntil > now) return true;
+    if (!entry.lastFailureAt || entry.consecutiveFailures <= 0) return false;
+    const cooldownMs = Math.min(15 * 60_000, 15_000 * 2 ** Math.min(entry.consecutiveFailures - 1, 6));
+    return entry.lastFailureAt + cooldownMs > now;
+  };
 
   for (const author of post.authors) {
     const authorHandle = (author.handle || '').toLowerCase();
@@ -976,18 +1023,33 @@ export function evaluatePostPreRender(
       if (l0Code) {
         const desc = getL0BlockWithRules(l0Code, rules, config.country);
         if (desc) {
+          const l1Entry = cache.peek(author.id, authorHandle || null);
+          const staleHandle = authorHandle || l1Entry?.handle || '';
+          const isStaleOrEvicted = !l1Entry || l1Entry.nextRefreshAt <= now;
+          if (
+            isStaleOrEvicted &&
+            rules.lookupPlatform &&
+            staleHandle &&
+            VALID_HANDLE_RE.test(staleHandle) &&
+            staleHandle !== 'unknown' &&
+            !isInCooldown(l1Entry) &&
+            !cache.isPending(staleHandle, now)
+          ) {
+            staleAuthors.push({ id: author.id, handle: staleHandle });
+          }
           const suffix = authorHandle && primaryHandle && authorHandle !== primaryHandle ? ` (@${authorHandle})` : '';
           cacheHits++;
           return {
             verdict: 'block_country',
             reason: desc.reason + suffix,
             matchedAuthor: {
-              handle: authorHandle || cache.get(author.id, null)?.handle || author.id,
+              handle: staleHandle || author.id,
               code: desc.code,
               label: desc.label,
               provenance: 'platform_inferred',
             },
             unknownAuthors: [],
+            staleAuthors,
             cacheHits,
             cacheMisses,
           };
@@ -999,17 +1061,22 @@ export function evaluatePostPreRender(
     if (cls.status === 'allowed' || cls.status === 'excluded' || cls.status === 'unavailable') cacheHits++;
     else cacheMisses++;
     if (cls.status === 'excluded') {
+      const resolvedHandle = authorHandle || cls.entry?.handle || '';
+      if (cls.needsLookup && VALID_HANDLE_RE.test(resolvedHandle)) {
+        staleAuthors.push({ id: cls.entry?.accountId || author.id, handle: resolvedHandle });
+      }
       const suffix = authorHandle && primaryHandle && authorHandle !== primaryHandle ? ` (@${authorHandle})` : '';
       return {
         verdict: 'block_country',
         reason: (cls.reason || 'Excluded country/region') + suffix,
         matchedAuthor: {
-          handle: authorHandle || cls.entry?.handle || author.id,
+          handle: resolvedHandle || author.id,
           code: cls.entry?.code ?? null,
           label: cls.entry?.label ?? null,
           provenance: cls.entry?.provenance ?? 'unknown',
         },
         unknownAuthors: [],
+        staleAuthors,
         cacheHits,
         cacheMisses,
       };
@@ -1032,6 +1099,7 @@ export function evaluatePostPreRender(
               provenance: cls.entry?.provenance ?? 'unknown',
             },
             unknownAuthors: [],
+            staleAuthors,
             cacheHits,
             cacheMisses,
           };
@@ -1056,6 +1124,7 @@ export function evaluatePostPreRender(
               provenance: cls.entry?.provenance ?? 'unknown',
             },
             unknownAuthors: [],
+            staleAuthors,
             cacheHits,
             cacheMisses,
           };
@@ -1069,10 +1138,11 @@ export function evaluatePostPreRender(
       verdict: 'withhold_strict',
       reason: unresolvedReason || 'Awaiting country verification',
       unknownAuthors,
+      staleAuthors,
       cacheHits,
       cacheMisses,
     };
   }
 
-  return { verdict: 'allow', reason: null, unknownAuthors, cacheHits, cacheMisses };
+  return { verdict: 'allow', reason: null, unknownAuthors, staleAuthors, cacheHits, cacheMisses };
 }

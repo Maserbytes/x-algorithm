@@ -4,7 +4,7 @@ import {
   parseUserProfilePayload,
 } from '../collector/graphql-parser';
 import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
-import { resolvePlatformLocation } from '../geo/countries';
+import { countryRuleSignature, resolvePlatformLocation } from '../geo/countries';
 import {
   L0BlockedAccounts,
   L1CountryCache,
@@ -121,6 +121,9 @@ import type { FeedSource } from '../types/domain';
   let pausedStrictCursor: { opName: string; cursor: string; source: FeedSource } | null = null;
   const diagnostics = new PerfDiagnostics();
   let networkFilteredTotal = 0;
+  let activeSwEpoch = '';
+  let lastL0Revision = -1;
+  let lastRuleSig = '';
 
   function updateDiagnosticExposure(): void {
     if (diagnostics.enabled) {
@@ -345,6 +348,7 @@ import type { FeedSource } from '../types/domain';
     rawText: string | null,
     transformResult: ReturnType<typeof transformTimelinePayload> | null,
     fallbackNeeded: boolean,
+    observedAt = Date.now(),
   ): void {
     setTimeout(() => {
       try {
@@ -353,12 +357,14 @@ import type { FeedSource } from '../types/domain';
         const parsed = parseTimelinePayload(obj, source);
         const preBlocked = transformResult?.blocked ?? [];
         const unknownAuthors = transformResult?.unknownAuthors ?? [];
+        const staleAuthors = transformResult?.staleAuthors ?? [];
         if (
           parsed.posts.length ||
           parsed.accounts.length ||
           parsed.bottomCursor ||
           preBlocked.length ||
           unknownAuthors.length ||
+          staleAuthors.length ||
           transformResult?.pausedForStrictBuffer
         ) {
           emit('timeline_captured', {
@@ -370,6 +376,8 @@ import type { FeedSource } from '../types/domain';
             topCursor: parsed.topCursor || transformResult?.topCursor || null,
             preBlocked,
             unknownAuthors,
+            staleAuthors,
+            observedAt,
             fallbackNeeded,
             pausedForStrictBuffer: Boolean(transformResult?.pausedForStrictBuffer),
             withheldCount: transformResult?.withheld.length ?? 0,
@@ -534,12 +542,13 @@ import type { FeedSource } from '../types/domain';
     handle?: string;
     platformLocation?: string | null;
     locationAccurate?: boolean | null;
+    observedAt?: number;
   }): void {
     const handle = String(params.handle || '').toLowerCase();
     const id = String(params.accountId || '');
     const rawLoc = params.platformLocation ? String(params.platformLocation).trim() : '';
     if (!rawLoc || (!handle && !/^\d+$/.test(id))) return;
-    const now = Date.now();
+    const now = typeof params.observedAt === 'number' && params.observedAt > 0 ? params.observedAt : Date.now();
     const resolved = resolvePlatformLocation(rawLoc);
     const refreshDays = Math.max(1, filterConfig?.country?.refreshDays ?? 7);
     const entry: L1GeoEntry = {
@@ -556,9 +565,9 @@ import type { FeedSource } from '../types/domain';
       lastFailureAt: null,
       consecutiveFailures: 0,
     };
-    l1Cache.set(entry);
+    const accepted = l1Cache.set(entry);
     if (filterConfig?.country) {
-      l0Cache.updateFromEntry(entry, filterConfig.country);
+      l0Cache.updateFromEntry(accepted, filterConfig.country);
     }
     updateDiagnosticExposure();
     emitStrictBufferStatus();
@@ -591,6 +600,7 @@ import type { FeedSource } from '../types/domain';
       }
 
       if (info.opName === 'AboutAccountQuery') {
+        const observedAt = Date.now();
         let fallbackHandle = '';
         try {
           const vars = JSON.parse(info.url.searchParams.get('variables') || '{}');
@@ -605,13 +615,15 @@ import type { FeedSource } from '../types/domain';
             handle: about.handle,
             platformLocation: about.accountBasedIn,
             locationAccurate: about.locationAccurate,
+            observedAt,
           });
-          emit('about_account', { ...about, fromNative: true });
+          emit('about_account', { ...about, observedAt, fromNative: true });
         }
         return;
       }
 
       if (info.opName === 'UserByScreenName' || info.opName === 'UserByRestId') {
+        const observedAt = Date.now();
         const acc = parseUserProfilePayload(payload);
         if (acc) {
           if (acc.platformLocation) {
@@ -620,9 +632,10 @@ import type { FeedSource } from '../types/domain';
               handle: acc.handle,
               platformLocation: acc.platformLocation,
               locationAccurate: acc.locationAccurate,
+              observedAt,
             });
           }
-          emit('account_profile', acc);
+          emit('account_profile', { ...acc, updatedAt: observedAt });
         }
       }
     } catch {
@@ -681,9 +694,10 @@ import type { FeedSource } from '../types/domain';
         }
 
         try {
+          const observedAt = Date.now();
           const rawText = await res.text();
           const outcome = runPreRenderTransform(null, rawText, info.source!, info.opName, nativeMs);
-          scheduleAsyncTimelineIngest(info.source!, info.opName, outcome.payload, null, outcome.result, outcome.fallbackNeeded);
+          scheduleAsyncTimelineIngest(info.source!, info.opName, outcome.payload, null, outcome.result, outcome.fallbackNeeded, observedAt);
 
           if (!outcome.modified && outcome.text === rawText) {
             return new Response(rawText, {
@@ -802,11 +816,12 @@ import type { FeedSource } from '../types/domain';
     }
 
     if (rType === 'json') {
+      const observedAt = Date.now();
       const rawJson = descResponse?.get?.call(xhr);
       try {
         // Clone top-level structure safely inside transformTimelinePayload when modifying
         const outcome = runPreRenderTransform(rawJson, null, meta.info.source, meta.info.opName, nativeMs);
-        scheduleAsyncTimelineIngest(meta.info.source, meta.info.opName, outcome.payload, null, outcome.result, outcome.fallbackNeeded);
+        scheduleAsyncTimelineIngest(meta.info.source, meta.info.opName, outcome.payload, null, outcome.result, outcome.fallbackNeeded, observedAt);
         meta.transformed = { text: null, json: outcome.payload, finalized: true };
         return meta.transformed;
       } catch {
@@ -816,6 +831,7 @@ import type { FeedSource } from '../types/domain';
     }
 
     if (rType === '' || rType === 'text') {
+      const observedAt = Date.now();
       const rawText = descResponseText?.get?.call(xhr) ?? '';
       try {
         const outcome = runPreRenderTransform(null, rawText, meta.info.source, meta.info.opName, nativeMs);
@@ -826,6 +842,7 @@ import type { FeedSource } from '../types/domain';
           outcome.payload ? null : rawText,
           outcome.result,
           outcome.fallbackNeeded,
+          observedAt,
         );
         const finalText = outcome.text ?? rawText;
         meta.transformed = { text: finalText, json: finalText, finalized: true };
@@ -1047,19 +1064,29 @@ import type { FeedSource } from '../types/domain';
     if (!msg || msg.channel !== CHANNEL || msg.from !== 'extension') return;
 
     if (msg.type === 'l1_hydrate') {
-      const { tuples, config, diagnosticsEnabled, l0Pairs } = msg.payload as {
+      const { tuples, config, diagnosticsEnabled, l0Pairs, swEpoch, l0Revision, ruleSig } = msg.payload as {
         tuples?: CompactL1Tuple[];
         config?: PreRenderFilterConfig;
         diagnosticsEnabled?: boolean;
         l0Pairs?: Array<[string, string]>;
+        swEpoch?: string;
+        l0Revision?: number;
+        ruleSig?: string;
       };
       if (Array.isArray(tuples)) l1Cache.hydrate(decodeL1Tuples(tuples));
       if (config) {
+        const nextSig = countryRuleSignature(config.country);
         filterConfig = config;
+        lastRuleSig = nextSig;
         l1Cache.setProtectedCountry(config.country);
         warmCountryRules(config.country);
-        if (Array.isArray(l0Pairs)) {
+        const sameEpoch = Boolean(swEpoch && activeSwEpoch && swEpoch === activeSwEpoch);
+        const staleRev = sameEpoch && typeof l0Revision === 'number' && l0Revision < lastL0Revision;
+        const ruleMismatch = Boolean(ruleSig && ruleSig !== nextSig);
+        if (Array.isArray(l0Pairs) && !staleRev && !ruleMismatch) {
           l0Cache.hydratePairs(l0Pairs, config.country, true);
+          if (swEpoch) activeSwEpoch = swEpoch;
+          if (typeof l0Revision === 'number') lastL0Revision = Math.max(sameEpoch ? lastL0Revision : -1, l0Revision);
         }
         l0Cache.recompute(config.country, l1Cache);
       }
@@ -1075,10 +1102,10 @@ import type { FeedSource } from '../types/domain';
       const { tuples } = msg.payload as { tuples?: CompactL1Tuple[] };
       if (Array.isArray(tuples) && tuples.length) {
         const decoded = decodeL1Tuples(tuples);
-        l1Cache.hydrate(decoded);
-        if (filterConfig?.country) {
-          for (const entry of decoded) {
-            l0Cache.updateFromEntry(entry, filterConfig.country);
+        for (const entry of decoded) {
+          const accepted = l1Cache.set(entry);
+          if (filterConfig?.country) {
+            l0Cache.updateFromEntry(accepted, filterConfig.country);
           }
         }
         updateDiagnosticExposure();
@@ -1088,8 +1115,22 @@ import type { FeedSource } from '../types/domain';
     }
 
     if (msg.type === 'l0_sync') {
-      const { l0Pairs } = (msg.payload || {}) as { l0Pairs?: Array<[string, string]> };
+      const { l0Pairs, swEpoch, l0Revision, ruleSig } = (msg.payload || {}) as {
+        l0Pairs?: Array<[string, string]>;
+        swEpoch?: string;
+        l0Revision?: number;
+        ruleSig?: string;
+      };
       if (Array.isArray(l0Pairs) && filterConfig?.country) {
+        const currentSig = lastRuleSig || countryRuleSignature(filterConfig.country);
+        if (ruleSig && ruleSig !== currentSig) return;
+        const sameEpoch = Boolean(swEpoch && activeSwEpoch && swEpoch === activeSwEpoch);
+        if (sameEpoch && typeof l0Revision === 'number' && l0Revision <= lastL0Revision) return;
+        if (swEpoch && swEpoch !== activeSwEpoch) {
+          activeSwEpoch = swEpoch;
+          lastL0Revision = -1;
+        }
+        if (typeof l0Revision === 'number') lastL0Revision = l0Revision;
         l0Cache.hydratePairs(l0Pairs, filterConfig.country, true);
         l0Cache.recompute(filterConfig.country, l1Cache);
         emitStrictBufferStatus();
@@ -1103,6 +1144,7 @@ import type { FeedSource } from '../types/domain';
         diagnosticsEnabled?: boolean;
       };
       filterConfig = config;
+      lastRuleSig = countryRuleSignature(config.country);
       l1Cache.setProtectedCountry(config.country);
       warmCountryRules(config.country);
       l0Cache.recompute(config.country, l1Cache);
@@ -1204,6 +1246,7 @@ import type { FeedSource } from '../types/domain';
           { screen_name: screenName, withSafetyModeUserFields: true },
           { withAuxiliaryUserLabels: false },
         );
+        const observedAt = Date.now();
         const acc = res.ok && res.data ? parseUserProfilePayload(res.data) : null;
         if (acc?.platformLocation) {
           applyInlinePlatformUpdate({
@@ -1211,9 +1254,10 @@ import type { FeedSource } from '../types/domain';
             handle: acc.handle,
             platformLocation: acc.platformLocation,
             locationAccurate: acc.locationAccurate,
+            observedAt,
           });
         }
-        reply({ ok: Boolean(acc), status: res.status, account: acc });
+        reply({ ok: Boolean(acc), status: res.status, account: acc ? { ...acc, updatedAt: observedAt } : null });
         return;
       }
 
@@ -1235,6 +1279,7 @@ import type { FeedSource } from '../types/domain';
           res.ok &&
             (!rawUser || rawUser.__typename === 'UserUnavailable' || rawUser.__typename === 'UserTombstone'),
         );
+        const observedAt = Date.now();
         const about = res.ok && res.data ? parseAboutAccountPayload(res.data, screenName) : null;
         if (about?.accountBasedIn) {
           applyInlinePlatformUpdate({
@@ -1242,9 +1287,10 @@ import type { FeedSource } from '../types/domain';
             handle: about.handle,
             platformLocation: about.accountBasedIn,
             locationAccurate: about.locationAccurate,
+            observedAt,
           });
         }
-        reply({ ok: Boolean(about), status: res.status, retryAt: res.retryAt, about, unavailable });
+        reply({ ok: Boolean(about), status: res.status, retryAt: res.retryAt, about, unavailable, observedAt });
         return;
       }
     } catch (err: any) {

@@ -516,6 +516,18 @@ export function hasLocationExclusions(country: CountrySettings): boolean {
   return sets.blockedRegions.size > 0 || sets.directExcludedCodes.size > 0;
 }
 
+export function countryRuleSignature(country: CountrySettings): string {
+  const sets = getEffectiveCountrySets(country);
+  return JSON.stringify([
+    Array.from(sets.directExcludedCodes).sort(),
+    Array.from(sets.blockedRegions).sort(),
+    country.unknownPolicy || 'neutral',
+    country.filteringMode ?? 'smooth',
+    Boolean(country.requireConfirmedLocation),
+    Boolean(country.lookupPlatformMetadata),
+  ]);
+}
+
 export function isCountryDirectlyExcluded(country: CountrySettings, code: string): boolean {
   const norm = normalizeCountryCode(code);
   if (!norm) return false;
@@ -661,8 +673,13 @@ export function buildGeoMetadata(params: {
   profileLocation?: string | null;
   refreshDays?: number;
   previous?: GeoMetadata | null;
+  observedAt?: number;
 }): GeoMetadata {
   const now = Date.now();
+  const obsTs =
+    typeof params.observedAt === 'number' && Number.isFinite(params.observedAt) && params.observedAt > 0
+      ? params.observedAt
+      : now;
   const ttlMs = Math.max(1, params.refreshDays ?? 7) * 86400_000;
   const rawPlatform = params.platformLocation ? String(params.platformLocation).trim() : null;
   const rawProfile = params.profileLocation ? String(params.profileLocation).trim() : null;
@@ -679,9 +696,12 @@ export function buildGeoMetadata(params: {
       locationAccurate: params.locationAccurate ?? null,
       rawProfileLocation: rawProfile ?? params.previous?.rawProfileLocation ?? null,
       rawPlatformLocation: rawPlatform,
-      updatedAt: now,
-      nextRefreshAt: now + ttlMs,
+      updatedAt: obsTs,
+      nextRefreshAt: obsTs + ttlMs,
       attempts: (params.previous?.attempts || 0) + 1,
+      negativeUntil: null,
+      lastFailureAt: null,
+      consecutiveFailures: 0,
     };
   }
 
@@ -711,8 +731,8 @@ export function buildGeoMetadata(params: {
         locationAccurate: null,
         rawProfileLocation: rawProfile,
         rawPlatformLocation: null,
-        updatedAt: now,
-        nextRefreshAt: now + Math.min(ttlMs, 2 * 86400_000),
+        updatedAt: obsTs,
+        nextRefreshAt: obsTs + Math.min(ttlMs, 2 * 86400_000),
         attempts: (params.previous?.attempts || 0) + 1,
       };
     }
@@ -728,8 +748,8 @@ export function buildGeoMetadata(params: {
     locationAccurate: null,
     rawProfileLocation: rawProfile,
     rawPlatformLocation: null,
-    updatedAt: now,
-    nextRefreshAt: now + 86400_000,
+    updatedAt: obsTs,
+    nextRefreshAt: obsTs + 86400_000,
     attempts: (params.previous?.attempts || 0) + 1,
   };
 }
@@ -798,7 +818,7 @@ export function relatedLocationAuthors(post: PostCandidate): { id: string; handl
   }
   if (post.repostedByHandle) {
     const handle = post.repostedByHandle.toLowerCase();
-    authors.push({ id: 'handle:' + handle, handle });
+    authors.push({ id: post.repostedById || ('handle:' + handle), handle });
   }
   return authors.filter(({ handle }) => handle !== post.authorHandle && /^[a-z0-9_]{1,15}$/.test(handle));
 }

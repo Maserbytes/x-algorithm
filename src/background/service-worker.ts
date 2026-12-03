@@ -50,14 +50,13 @@ import {
 } from '../filters/filter-engine';
 import {
   buildGeoMetadata,
+  countryRuleSignature,
   geoForPost,
-  getCountryCodesInRegion,
   getEffectiveExcludedCodes,
   hasLocationExclusions,
   reconcileGeoMetadata,
   relatedLocationAuthors,
   resolvePlatformLocation,
-  type MacroRegionId,
 } from '../geo/countries';
 import {
   L0BlockedAccounts,
@@ -101,9 +100,30 @@ let l2CacheHits = 0;
 let aboutRateLimitEvents = 0;
 let otherRateLimitEvents = 0;
 let nativeAboutEvents = 0;
+const SW_INSTANCE_EPOCH = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+let swPrefsRevision = 1;
+let swL0Revision = 0;
+let l0RecomputeToken = 0;
+const STALE_REVALIDATE_COOLDOWN_MS = 60 * 60_000;
+const staleRevalidateCooldown = new Map<string, number>();
+
 const ingestedPostSignatures = new Map<string, string>();
 const pendingGeoDbWrites = new Map<string, GeoMetadata>();
 let geoDbFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function canAttemptStaleRevalidate(key: string, now: number): boolean {
+  const prev = staleRevalidateCooldown.get(key);
+  if (prev && now - prev < STALE_REVALIDATE_COOLDOWN_MS) return false;
+  return true;
+}
+
+function noteStaleRevalidate(key: string, now: number): void {
+  staleRevalidateCooldown.delete(key);
+  staleRevalidateCooldown.set(key, now);
+  while (staleRevalidateCooldown.size > 2000) {
+    staleRevalidateCooldown.delete(staleRevalidateCooldown.keys().next().value!);
+  }
+}
 
 async function flushGeoDbWrites(): Promise<void> {
   if (geoDbFlushTimer) {
@@ -138,13 +158,28 @@ async function recomputeSwL0FromL2(
   country: UserPreferences['country'],
   broadcast = true,
 ): Promise<void> {
-  swL0Blocked.recompute(country, swL1Cache);
-  if (hasLocationExclusions(country)) {
-    const l2Pairs = await getExcludedIdsFromL2(country, 50_000).catch(() => [] as Array<[string, string]>);
-    swL0Blocked.recompute(country, swL1Cache, l2Pairs);
+  const token = ++l0RecomputeToken;
+  const targetPrefsRev = swPrefsRevision;
+  const snapshotCountry = structuredClone(country);
+  const ruleSig = countryRuleSignature(snapshotCountry);
+
+  swL0Blocked.recompute(snapshotCountry, swL1Cache);
+  if (hasLocationExclusions(snapshotCountry)) {
+    await flushGeoDbWrites().catch(() => {});
+    const l2Pairs = await getExcludedIdsFromL2(snapshotCountry, 50_000).catch(() => [] as Array<[string, string]>);
+    // Abort stale L2 recomputations superseded by newer preference changes or recompute requests
+    if (token !== l0RecomputeToken || targetPrefsRev !== swPrefsRevision) return;
+    swL0Blocked.recompute(snapshotCountry, swL1Cache, l2Pairs);
   }
+  if (token !== l0RecomputeToken || targetPrefsRev !== swPrefsRevision) return;
   if (broadcast) {
-    void broadcastToXTabs('xalg:l0_sync', { pairs: swL0Blocked.exportPairs() });
+    void broadcastToXTabs('xalg:l0_sync', {
+      pairs: swL0Blocked.exportPairs(),
+      swEpoch: SW_INSTANCE_EPOCH,
+      l0Revision: ++swL0Revision,
+      prefsRevision: targetPrefsRev,
+      ruleSig,
+    });
   }
 }
 
@@ -230,6 +265,7 @@ async function rehydrateMissingFromL2(
   candidates: Array<{ id?: string; handle: string }>,
   country: UserPreferences['country'],
   now = Date.now(),
+  includeEvictedPlatform = false,
 ): Promise<void> {
   if (typeof indexedDB === 'undefined' || !candidates.length) return;
   const missing: Array<{ id: string; handle: string }> = [];
@@ -240,8 +276,12 @@ async function rehydrateMissingFromL2(
     const key = `${item.id || ''}:${handle}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const entry = swL1Cache.get(item.id, handle);
-    if (!entry || (entry.provenance !== 'platform_inferred' && swL1Cache.classify(item.id, handle, country, now).needsLookup)) {
+    const entry = swL1Cache.peek(item.id, handle);
+    if (
+      !entry ||
+      includeEvictedPlatform ||
+      (entry.provenance !== 'platform_inferred' && swL1Cache.classify(item.id, handle, country, now).needsLookup)
+    ) {
       missing.push({ id: item.id || `handle:${handle}`, handle });
     }
   }
@@ -285,13 +325,15 @@ async function rehydrateMissingFromL2(
 async function publishGeoUpdates(entries: L1GeoEntry[]): Promise<void> {
   if (!entries.length) return;
   const prefs = await getPrefs().catch(() => null);
+  const acceptedEntries: L1GeoEntry[] = [];
   for (const e of entries) {
-    swL1Cache.set(e);
-    if (prefs) swL0Blocked.updateFromEntry(e, prefs.country);
+    const accepted = swL1Cache.set(e);
+    if (prefs) swL0Blocked.updateFromEntry(accepted, prefs.country);
+    acceptedEntries.push(accepted);
   }
   l1Revision++;
   scheduleL1Persist();
-  const tuples: CompactL1Tuple[] = encodeL1Tuples(entries, entries.length);
+  const tuples: CompactL1Tuple[] = encodeL1Tuples(acceptedEntries, acceptedEntries.length);
   await broadcastToXTabs('xalg:l1_delta', { tuples, revision: l1Revision });
 }
 
@@ -354,6 +396,8 @@ const scheduler = new GeoLookupScheduler({
     await ensureL1Hydrated();
     const prefs = await getPrefs();
     const now = Date.now();
+    const obsTs =
+      typeof outcome.observedAt === 'number' && outcome.observedAt > 0 ? outcome.observedAt : now;
     const resolvedAccId = outcome.about?.accountId || outcome.accountId || `handle:${outcome.handle}`;
     const existing = swL1Cache.get(resolvedAccId, outcome.handle) || swL1Cache.get(outcome.accountId, outcome.handle);
     const existingPrevs = await getGeoMetadataForAccounts([{ id: resolvedAccId, handle: outcome.handle }]).catch(
@@ -363,6 +407,8 @@ const scheduler = new GeoLookupScheduler({
     const prevMeta = dbPrev ?? (existing ? { ...existing, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null);
 
     if (outcome.outcome === 'resolved' && outcome.about?.accountBasedIn) {
+      staleRevalidateCooldown.delete(resolvedAccId);
+      staleRevalidateCooldown.delete(outcome.handle.toLowerCase());
       const built = buildGeoMetadata({
         accountId: resolvedAccId,
         handle: outcome.handle,
@@ -371,6 +417,7 @@ const scheduler = new GeoLookupScheduler({
         profileLocation: prevMeta?.rawProfileLocation,
         refreshDays: prefs.country.refreshDays,
         previous: prevMeta,
+        observedAt: obsTs,
       });
       const geo = reconcileGeoMetadata(built, prevMeta);
       enqueueGeoDbWrite(geo);
@@ -389,6 +436,7 @@ const scheduler = new GeoLookupScheduler({
           handle: outcome.handle,
           negativeUntil: now + 6 * 3600_000,
           lastFailureAt: now,
+          consecutiveFailures: (prevMeta.consecutiveFailures || 0) + 1,
         };
         enqueueGeoDbWrite(preserved);
         await flushGeoDbWrites();
@@ -406,7 +454,7 @@ const scheduler = new GeoLookupScheduler({
         locationAccurate: null,
         rawProfileLocation: prevMeta?.rawProfileLocation ?? null,
         rawPlatformLocation: null,
-        updatedAt: now,
+        updatedAt: obsTs,
         nextRefreshAt: now + 6 * 3600_000,
         attempts: (prevMeta?.attempts || 0) + 1,
         negativeUntil: now + 6 * 3600_000,
@@ -421,7 +469,20 @@ const scheduler = new GeoLookupScheduler({
     }
 
     if (outcome.outcome === 'temp_failure' || outcome.outcome === 'rate_limited') {
-      const failures = (existing?.consecutiveFailures || 0) + (outcome.consecutiveFailures || 1);
+      const failures = ((prevMeta?.consecutiveFailures ?? existing?.consecutiveFailures) || 0) + (outcome.consecutiveFailures || 1);
+      if (prevMeta?.provenance === 'platform_inferred') {
+        const preserved: GeoMetadata = {
+          ...prevMeta,
+          accountId: resolvedAccId || prevMeta.accountId,
+          handle: outcome.handle,
+          lastFailureAt: now,
+          consecutiveFailures: failures,
+        };
+        enqueueGeoDbWrite(preserved);
+        await flushGeoDbWrites();
+        await publishGeoUpdates([toL1GeoEntry(preserved)]);
+        return;
+      }
       const entry: L1GeoEntry = existing
         ? { ...existing, lastFailureAt: now, consecutiveFailures: failures }
         : {
@@ -432,7 +493,7 @@ const scheduler = new GeoLookupScheduler({
             macroRegion: null,
             provenance: 'unknown',
             locationAccurate: null,
-            updatedAt: now,
+            updatedAt: obsTs,
             nextRefreshAt: 0,
             negativeUntil: null,
             lastFailureAt: now,
@@ -806,6 +867,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         prefs,
         tuples: encodeL1Tuples(swL1Cache.values(), 8000, prefs.country),
         l0Pairs: swL0Blocked.exportPairs(),
+        swEpoch: SW_INSTANCE_EPOCH,
+        l0Revision: ++swL0Revision,
+        prefsRevision: swPrefsRevision,
+        ruleSig: countryRuleSignature(prefs.country),
         l1Revision,
         rateLimitedUntil,
         schedulerStats: scheduler.stats(),
@@ -838,17 +903,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const generation = Number(message.payload?.generation) || 1;
       const sessionEpoch = typeof message.payload?.sessionEpoch === 'string' ? message.payload.sessionEpoch : undefined;
       const now = Date.now();
-      await rehydrateMissingFromL2(items.map((i) => ({ id: i.accountId, handle: i.handle })), prefs.country, now);
+      await rehydrateMissingFromL2(
+        items.map((i) => ({ id: i.accountId, handle: i.handle })),
+        prefs.country,
+        now,
+        items.some((i) => i.priority === 'stale'),
+      );
       const filtered: Array<{ handle: string; accountId?: string; priority: LookupPriority; hits?: number; tabId: number; generation: number; sessionEpoch?: string }> = [];
       for (const item of items) {
         const handle = String(item.handle || '').toLowerCase();
         if (!handle) continue;
+        const prio: LookupPriority =
+          item.priority === 'viewport' ? 'viewport' : item.priority === 'stale' ? 'stale' : 'batch';
+        if (prio === 'stale') {
+          const cdKey = item.accountId && /^\d+$/.test(item.accountId) ? item.accountId : handle;
+          if (!canAttemptStaleRevalidate(cdKey, now)) continue;
+        }
         const cls = swL1Cache.classify(item.accountId, handle, prefs.country, now);
         if (cls.needsLookup) {
+          if (prio === 'stale') {
+            const cdKey = item.accountId && /^\d+$/.test(item.accountId) ? item.accountId : handle;
+            noteStaleRevalidate(cdKey, now);
+          }
           filtered.push({
             handle,
             accountId: item.accountId,
-            priority: item.priority === 'viewport' ? 'viewport' : 'batch',
+            priority: prio,
             hits: item.hits,
             tabId,
             generation,
@@ -906,6 +986,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         accounts = [],
         preBlocked = [],
         unknownAuthors = [],
+        staleAuthors = [],
+        observedAt,
         source = 'for_you',
         generation = 1,
       } = (message.payload || {}) as {
@@ -924,9 +1006,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           matchedProvenance?: GeoMetadata['provenance'];
         }>;
         unknownAuthors: Array<{ id: string; handle: string }>;
+        staleAuthors?: Array<{ id: string; handle: string }>;
+        observedAt?: number;
         source?: FeedSource;
         generation?: number;
       };
+      const obsTs = typeof observedAt === 'number' && observedAt > 0 ? observedAt : Date.now();
 
       // Deduplicate post DB writes by postId + content/engagement signature
       const toUpsert: PostCandidate[] = [];
@@ -944,40 +1029,61 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (accounts.length) {
         await upsertAccounts(accounts).catch(() => {});
         const now = Date.now();
+        const missingFromSwL1 = accounts.filter((acc) => !swL1Cache.peek(acc.id, acc.handle) && (acc.platformLocation || acc.selfReportedLocation));
+        const dbExisting = missingFromSwL1.length
+          ? await getGeoMetadataForAccounts(missingFromSwL1).catch(() => new Map<string, GeoMetadata>())
+          : new Map<string, GeoMetadata>();
         for (const acc of accounts) {
-          const prev = swL1Cache.get(acc.id, acc.handle);
-          const prevGeo = prev ? { ...prev, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null;
+          const prevSw = swL1Cache.peek(acc.id, acc.handle);
+          const dbPrev = prevSw ? null : geoForPost(dbExisting, acc.id, acc.handle);
+          const prevGeo = dbPrev ?? (prevSw ? { ...prevSw, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null);
+          const accObsTs =
+            typeof acc.updatedAt === 'number' && acc.updatedAt > 0 && Math.abs(obsTs - acc.updatedAt) < 10_000
+              ? acc.updatedAt
+              : obsTs;
           let platformChanged = false;
           if (acc.platformLocation) {
             const resolved = resolvePlatformLocation(acc.platformLocation);
             const nextAccurate = typeof acc.locationAccurate === 'boolean' ? acc.locationAccurate : null;
             platformChanged = Boolean(
-              !prev ||
-                prev.provenance !== 'platform_inferred' ||
-                prev.nextRefreshAt <= now ||
-                prev.code !== resolved.code ||
-                prev.label !== resolved.label ||
-                prev.locationAccurate !== nextAccurate ||
-                prev.handle !== acc.handle.toLowerCase(),
+              !prevGeo ||
+                prevGeo.provenance !== 'platform_inferred' ||
+                prevGeo.nextRefreshAt <= now ||
+                prevGeo.code !== resolved.code ||
+                prevGeo.label !== resolved.label ||
+                prevGeo.locationAccurate !== nextAccurate ||
+                prevGeo.handle !== acc.handle.toLowerCase(),
             );
           }
           const profileChanged = Boolean(
             acc.selfReportedLocation &&
-              (!prev || prev.provenance === 'unknown') &&
-              !prev?.negativeUntil,
+              (!prevGeo || prevGeo.provenance === 'unknown') &&
+              !prevGeo?.negativeUntil,
           );
           if (platformChanged || profileChanged) {
-            geoUpdates.push(
-              buildGeoMetadata({
-                accountId: acc.id,
-                handle: acc.handle,
-                platformLocation: acc.platformLocation,
-                locationAccurate: acc.locationAccurate,
-                profileLocation: acc.selfReportedLocation,
-                refreshDays: prefs.country.refreshDays,
-                previous: prevGeo,
-              }),
-            );
+            const candidate = buildGeoMetadata({
+              accountId: acc.id,
+              handle: acc.handle,
+              platformLocation: acc.platformLocation,
+              locationAccurate: acc.locationAccurate,
+              profileLocation: acc.selfReportedLocation,
+              refreshDays: prefs.country.refreshDays,
+              previous: prevGeo,
+              observedAt: accObsTs,
+            });
+            const reconciled = reconcileGeoMetadata(candidate, prevGeo);
+            if (
+              !prevGeo ||
+              reconciled.code !== prevGeo.code ||
+              reconciled.provenance !== prevGeo.provenance ||
+              reconciled.locationAccurate !== prevGeo.locationAccurate ||
+              reconciled.macroRegion !== prevGeo.macroRegion ||
+              reconciled.handle !== prevGeo.handle ||
+              reconciled.accountId !== prevGeo.accountId ||
+              reconciled.updatedAt > prevGeo.updatedAt
+            ) {
+              geoUpdates.push(reconciled);
+            }
           }
         }
       }
@@ -1009,55 +1115,84 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ).catch(() => {});
       }
 
-      if (prefs.filterEnabled && prefs.country.lookupPlatformMetadata && unknownAuthors.length) {
+      const sessionEpoch = typeof (message.payload as any)?.sessionEpoch === 'string'
+        ? String((message.payload as any).sessionEpoch)
+        : undefined;
+
+      if (prefs.filterEnabled && prefs.country.lookupPlatformMetadata && (unknownAuthors.length || staleAuthors.length)) {
         const now = Date.now();
-        // Skip country lookups for posts already excluded by deterministic content filters,
-        // and weight repeating authors across eligible posts.
-        const allParsedHandles = new Set<string>();
-        const eligibleHandles = new Set<string>();
-        const eligibleHits = new Map<string, number>();
-        for (const post of posts) {
-          const postHandles = [post.authorHandle, ...relatedLocationAuthors(post).map((a) => a.handle)]
-            .map((h) => String(h || '').toLowerCase())
-            .filter(Boolean);
-          for (const h of postHandles) allParsedHandles.add(h);
-          const bypassed = prefs.accountOverrides[post.authorHandle]?.mode === 'whitelist_bypass';
-          const detExcluded = !bypassed && (
-            evaluateDeterministicContentRules(post, prefs).length > 0 ||
-            Boolean(prefs.filters.hideAiGeneratedContent && disclosedAiReason(post))
-          );
-          if (!detExcluded) {
-            for (const h of postHandles) {
-              eligibleHandles.add(h);
-              eligibleHits.set(h, (eligibleHits.get(h) || 0) + 1);
+        const combined = [...unknownAuthors, ...staleAuthors];
+        await rehydrateMissingFromL2(combined, prefs.country, now, staleAuthors.length > 0);
+
+        const queueItems: Array<{ handle: string; accountId?: string; priority: LookupPriority; hits?: number; tabId: number; generation: number; sessionEpoch?: string }> = [];
+
+        if (unknownAuthors.length) {
+          // Skip country lookups for posts already excluded by deterministic content filters,
+          // and weight repeating authors across eligible posts.
+          const allParsedHandles = new Set<string>();
+          const eligibleHandles = new Set<string>();
+          const eligibleHits = new Map<string, number>();
+          for (const post of posts) {
+            const postHandles = [post.authorHandle, ...relatedLocationAuthors(post).map((a) => a.handle)]
+              .map((h) => String(h || '').toLowerCase())
+              .filter(Boolean);
+            for (const h of postHandles) allParsedHandles.add(h);
+            const bypassed = prefs.accountOverrides[post.authorHandle]?.mode === 'whitelist_bypass';
+            const detExcluded = !bypassed && (
+              evaluateDeterministicContentRules(post, prefs).length > 0 ||
+              Boolean(prefs.filters.hideAiGeneratedContent && disclosedAiReason(post))
+            );
+            if (!detExcluded) {
+              for (const h of postHandles) {
+                eligibleHandles.add(h);
+                eligibleHits.set(h, (eligibleHits.get(h) || 0) + 1);
+              }
+            }
+          }
+
+          for (const a of unknownAuthors) {
+            const h = String(a.handle || '').toLowerCase();
+            if (!h) continue;
+            if (allParsedHandles.has(h) && !eligibleHandles.has(h)) continue;
+            if (swL1Cache.classify(a.id, h, prefs.country, now).needsLookup) {
+              queueItems.push({
+                handle: h,
+                accountId: a.id,
+                priority: 'batch',
+                hits: eligibleHits.get(h) || 1,
+                tabId,
+                generation,
+                sessionEpoch,
+              });
             }
           }
         }
 
-        await rehydrateMissingFromL2(unknownAuthors, prefs.country, now);
-        const sessionEpoch = typeof (message.payload as any)?.sessionEpoch === 'string'
-          ? String((message.payload as any).sessionEpoch)
-          : undefined;
-        const items = unknownAuthors
-          .filter((a) => {
-            const h = String(a.handle || '').toLowerCase();
-            if (!h) return false;
-            if (allParsedHandles.has(h) && !eligibleHandles.has(h)) return false;
-            return swL1Cache.classify(a.id, h, prefs.country, now).needsLookup;
-          })
-          .map((a) => {
-            const h = a.handle.toLowerCase();
-            return {
-              handle: h,
-              accountId: a.id,
-              priority: 'batch' as const,
-              hits: eligibleHits.get(h) || 1,
-              tabId,
-              generation,
-              sessionEpoch,
-            };
-          });
-        if (items.length) scheduler.enqueue(items);
+        if (staleAuthors.length) {
+          let addedStale = 0;
+          for (const s of staleAuthors) {
+            if (addedStale >= 4) break;
+            const h = String(s.handle || '').toLowerCase();
+            if (!h) continue;
+            const cdKey = s.id && /^\d+$/.test(s.id) ? s.id : h;
+            if (!canAttemptStaleRevalidate(cdKey, now)) continue;
+            if (swL1Cache.classify(s.id, h, prefs.country, now).needsLookup) {
+              noteStaleRevalidate(cdKey, now);
+              queueItems.push({
+                handle: h,
+                accountId: s.id,
+                priority: 'stale',
+                hits: 1,
+                tabId,
+                generation,
+                sessionEpoch,
+              });
+              addedStale++;
+            }
+          }
+        }
+
+        if (queueItems.length) scheduler.enqueue(queueItems);
       }
 
       return { ok: true, upserted: toUpsert.length };
@@ -1219,10 +1354,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'xalg:ingest_about_account') {
       await ensureL1Hydrated();
-      const { accountId, handle, accountBasedIn, locationAccurate } = message.payload || {};
+      const { accountId, handle, accountBasedIn, locationAccurate, observedAt } = message.payload || {};
       if (typeof handle !== 'string' || !/^[a-z0-9_]{1,15}$/i.test(handle) ||
           typeof accountBasedIn !== 'string' || !accountBasedIn.trim()) return { ok: false };
-      const existingGeo = await getGeoMetadataForAccounts([{ id: String(accountId || ""), handle }]);
+      const obsTs = typeof observedAt === 'number' && observedAt > 0 ? observedAt : Date.now();
+      const existingGeo = await getGeoMetadataForAccounts([{ id: String(accountId || ''), handle }]);
       const prev = geoForPost(existingGeo, String(accountId || ''), handle);
       const swPrev = swL1Cache.get(accountId ? String(accountId) : null, handle);
       const prevMerged = prev ?? (swPrev ? { ...swPrev, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null);
@@ -1234,6 +1370,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         profileLocation: prevMerged?.rawProfileLocation,
         refreshDays: prefs.country.refreshDays,
         previous: prevMerged,
+        observedAt: obsTs,
       });
       const reconciled = reconcileGeoMetadata(geo, prevMerged);
       enqueueGeoDbWrite(reconciled);
@@ -1257,6 +1394,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (type === 'xalg:ingest_account_profile') {
       await ensureL1Hydrated();
       const acc = message.payload as AccountProfile;
+      const obsTs = typeof acc.updatedAt === 'number' && acc.updatedAt > 0 ? acc.updatedAt : Date.now();
       await upsertAccounts([acc]);
       const prev = geoForPost(await getGeoMetadataForAccounts([acc]), acc.id, acc.handle);
       const swPrev = swL1Cache.get(acc.id, acc.handle);
@@ -1284,6 +1422,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         profileLocation: acc.selfReportedLocation,
         refreshDays: prefs.country.refreshDays,
         previous: prevMerged,
+        observedAt: obsTs,
       });
       const reconciled = reconcileGeoMetadata(geo, prevMerged);
       enqueueGeoDbWrite(reconciled);
@@ -1520,6 +1659,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'xalg:set_filter_enabled') {
       const next = { ...prefs, filterEnabled: message.payload?.enabled === true };
+      swPrefsRevision++;
       prefsCache = next;
       if (!next.filterEnabled) scheduler.clear();
       await savePreferences(next);
@@ -1530,6 +1670,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (type === 'xalg:update_preferences') {
       await ensureL1Hydrated();
       const next = message.payload as UserPreferences;
+      swPrefsRevision++;
       prefsCache = next;
       swL1Cache.setProtectedCountry(next.country);
       swL0Blocked.recompute(next.country, swL1Cache);
@@ -1556,6 +1697,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         accountOverrides: prefs.accountOverrides,
         themeOverride: prefs.themeOverride,
       };
+      swPrefsRevision++;
       prefsCache = next;
       swL1Cache.setProtectedCountry(next.country);
       swL0Blocked.recompute(next.country, swL1Cache);
@@ -1616,6 +1758,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         themeOverride: prefs.themeOverride,
       };
       await ensureL1Hydrated();
+      swPrefsRevision++;
       prefsCache = next;
       swL1Cache.setProtectedCountry(next.country);
       swL0Blocked.recompute(next.country, swL1Cache);
@@ -1631,6 +1774,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await ensureL1Hydrated();
       const action = message.payload as ExplicitFeedbackAction;
       const next = await applyExplicitFeedback(action, prefs);
+      swPrefsRevision++;
       prefsCache = next;
       swL1Cache.setProtectedCountry(next.country);
       swL0Blocked.recompute(next.country, swL1Cache);

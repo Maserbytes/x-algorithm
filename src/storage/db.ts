@@ -460,7 +460,8 @@ export async function getExcludedIdsFromL2(
   for (const rows of chunks) {
     for (const row of rows) {
       if (!row?.accountId || !/^\d+$/.test(row.accountId)) continue;
-      if (row.provenance !== 'platform_inferred' || row.negativeUntil) continue;
+      // Lookup cooldown fields (negativeUntil/lastFailureAt) never invalidate confirmed platform_inferred locations
+      if (row.provenance !== 'platform_inferred' || !row.code) continue;
       const norm = normalizeCountryCode(row.code);
       if (!norm) continue;
       if (!pairs.has(row.accountId)) {
@@ -537,7 +538,10 @@ export async function upsertGeoMetadata(items: GeoMetadata[]): Promise<void> {
       next.provenance !== existing.provenance ||
       next.updatedAt !== existing.updatedAt ||
       next.nextRefreshAt !== existing.nextRefreshAt ||
-      next.locationAccurate !== existing.locationAccurate
+      next.locationAccurate !== existing.locationAccurate ||
+      (next.negativeUntil ?? null) !== (existing.negativeUntil ?? null) ||
+      (next.lastFailureAt ?? null) !== (existing.lastFailureAt ?? null) ||
+      (next.consecutiveFailures ?? 0) !== (existing.consecutiveFailures ?? 0)
     ) {
       await reqPromise(store.put(next));
     }

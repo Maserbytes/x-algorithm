@@ -9,7 +9,7 @@
  */
 import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
 import { evaluateDeterministicContentRules } from '../filters/filter-engine';
-import { hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
+import { countryRuleSignature, hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
 import {
   L0BlockedAccounts,
   L1CountryCache,
@@ -34,6 +34,7 @@ import {
   sendL1DeltaToPage,
   sendL1Hydrate,
   setupPageBridgeListeners,
+  type L0SyncMeta,
   type StrictBufferStatus,
   type TimelineCapturedPayload,
 } from './page-bridge';
@@ -62,6 +63,104 @@ const dirtyCards = new Set<HTMLElement>();
 const articlesByHandle = new Map<string, Set<HTMLElement>>();
 const seenBatchPostKeys = new Map<string, string>();
 
+const NUMERIC_ID_RE = /^\d+$/;
+const VALID_HANDLE_RE = /^[a-z0-9_]{1,15}$/;
+const MAX_POST_IDENTITIES = 400;
+const MAX_HANDLE_IDS = 1500;
+const recentStaleQueued = new Map<string, number>();
+
+interface CapturedPostAuthorMeta {
+  authorId: string;
+  authorHandle: string;
+  quotedId?: string;
+  quotedAuthorId?: string;
+  quotedHandle?: string;
+  reposterId?: string;
+  reposterHandle?: string;
+}
+
+const capturedPostAuthors = new Map<string, CapturedPostAuthorMeta>();
+const trustedHandleToId = new Map<string, { id: string; observedAt: number }>();
+const trustedIdToHandle = new Map<string, { handle: string; observedAt: number }>();
+
+function registerTrustedIdentity(accountId?: string | null, handle?: string | null, observedAt = Date.now()): boolean {
+  const id = accountId ? String(accountId) : '';
+  const normHandle = String(handle || '').toLowerCase();
+  if (!NUMERIC_ID_RE.test(id) || !VALID_HANDLE_RE.test(normHandle)) return false;
+
+  const existingForId = trustedIdToHandle.get(id);
+  if (existingForId && existingForId.observedAt > observedAt) {
+    return false;
+  }
+
+  const existingForHandle = trustedHandleToId.get(normHandle);
+  if (existingForHandle && existingForHandle.id !== id && existingForHandle.observedAt > observedAt) {
+    // Newer owner already holds this reassigned handle; update ID -> handle map only if free
+    return false;
+  }
+
+  // Handle rename: clean up old handle alias belonging to this account ID
+  if (existingForId && existingForId.handle !== normHandle) {
+    const oldAlias = trustedHandleToId.get(existingForId.handle);
+    if (oldAlias?.id === id) {
+      trustedHandleToId.delete(existingForId.handle);
+    }
+  }
+
+  // Handle reassignment: unlink previous owner's handle pointer when newer owner claims @handle
+  if (existingForHandle && existingForHandle.id !== id) {
+    const prevOwner = trustedIdToHandle.get(existingForHandle.id);
+    if (prevOwner?.handle === normHandle) {
+      trustedIdToHandle.delete(existingForHandle.id);
+    }
+  }
+
+  const changed = existingForHandle?.id !== id;
+  trustedIdToHandle.delete(id);
+  trustedIdToHandle.set(id, { handle: normHandle, observedAt });
+  trustedHandleToId.delete(normHandle);
+  trustedHandleToId.set(normHandle, { id, observedAt });
+
+  while (trustedIdToHandle.size > MAX_HANDLE_IDS) {
+    trustedIdToHandle.delete(trustedIdToHandle.keys().next().value!);
+  }
+  while (trustedHandleToId.size > MAX_HANDLE_IDS) {
+    trustedHandleToId.delete(trustedHandleToId.keys().next().value!);
+  }
+  return changed;
+}
+
+function resolveDomNumericAuthorId(
+  handle: string,
+  tweetId?: string | null,
+  role: 'primary' | 'quote' | 'repost' = 'primary',
+): string {
+  const normHandle = handle.toLowerCase();
+  if (tweetId) {
+    const postMeta = capturedPostAuthors.get(tweetId);
+    if (postMeta) {
+      if (role === 'primary' && postMeta.authorHandle === normHandle && NUMERIC_ID_RE.test(postMeta.authorId)) {
+        return postMeta.authorId;
+      }
+      if (role === 'quote' && postMeta.quotedHandle === normHandle && postMeta.quotedAuthorId && NUMERIC_ID_RE.test(postMeta.quotedAuthorId)) {
+        return postMeta.quotedAuthorId;
+      }
+      if (role === 'repost' && postMeta.reposterHandle === normHandle && postMeta.reposterId && NUMERIC_ID_RE.test(postMeta.reposterId)) {
+        return postMeta.reposterId;
+      }
+    }
+  }
+  const l1Match = l1Cache.peek(null, normHandle);
+  if (l1Match && NUMERIC_ID_RE.test(l1Match.accountId) && l1Match.handle === normHandle) {
+    return l1Match.accountId;
+  }
+  const mapped = trustedHandleToId.get(normHandle);
+  if (mapped && NUMERIC_ID_RE.test(mapped.id)) {
+    return mapped.id;
+  }
+  return `handle:${normHandle}`;
+}
+
 interface SchedulerStatusInfo {
   rateLimited?: boolean;
   budgetPaused?: boolean;
@@ -79,6 +178,9 @@ let geoRevision = 1;
 let lookupGeneration = 1;
 let filterRuleKey = '';
 let l1SentToPage = false;
+let activeSwEpoch = '';
+let lastSwL0Rev = -1;
+let lastSwPrefsRev = -1;
 
 let networkBlockedCount = 0;
 let domHiddenCount = 0;
@@ -266,10 +368,14 @@ function parseArticle(
     : 'post';
   const now = Date.now();
 
+  const resolvedPrimaryId = resolveDomNumericAuthorId(handle, id, 'primary');
+  const resolvedQuoteId = quote ? resolveDomNumericAuthorId(quote.handle, id, 'quote') : null;
+  const resolvedRepostId = kind === 'repost' && repostHandle ? resolveDomNumericAuthorId(repostHandle, id, 'repost') : null;
+
   return {
     id,
     canonicalId: id,
-    authorId: `handle:${handle}`,
+    authorId: resolvedPrimaryId,
     authorHandle: handle,
     authorName: name,
     authorAvatar: avatar,
@@ -288,6 +394,7 @@ function parseArticle(
     inReplyToId: null,
     inReplyToHandle: null,
     repostedByHandle: kind === 'repost' ? repostHandle : null,
+    repostedById: resolvedRepostId,
     repostedByName: null,
     text,
     isLongForm: text.length > 600,
@@ -299,7 +406,7 @@ function parseArticle(
     quotedPost: quote
       ? {
           id: quote.id,
-          authorId: 'handle:' + quote.handle,
+          authorId: resolvedQuoteId || ('handle:' + quote.handle),
           authorHandle: quote.handle,
           authorName: quote.handle,
           isVerified: false,
@@ -694,24 +801,39 @@ function checkAiContent(
 }
 
 function enqueueUnknownAuthors(
-  authorsByPriority: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }>,
+  authorsByPriority: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' | 'stale' }>,
 ): void {
   if (!authorsByPriority.length || !enabled || !prefs?.country.lookupPlatformMetadata) return;
   const now = Date.now();
-  const deduped = new Map<string, { handle: string; accountId?: string; priority: 'viewport' | 'batch' }>();
+  const deduped = new Map<string, { handle: string; accountId?: string; priority: 'viewport' | 'batch' | 'stale' }>();
+  const rank = (p: 'viewport' | 'batch' | 'stale') => (p === 'viewport' ? 2 : p === 'batch' ? 1 : 0);
   for (const item of authorsByPriority) {
     const h = item.handle.toLowerCase();
     if (!h || h === 'unknown') continue;
+    if (item.priority === 'stale') {
+      const cdKey = item.accountId && NUMERIC_ID_RE.test(item.accountId) ? item.accountId : h;
+      const last = recentStaleQueued.get(cdKey);
+      if (last && now - last < 5 * 60_000) continue;
+    }
     const prev = deduped.get(h);
-    if (!prev || item.priority === 'viewport') {
+    if (!prev || rank(item.priority) > rank(prev.priority)) {
       deduped.set(h, { handle: h, accountId: item.accountId, priority: item.priority });
     }
-    if (!isLookupPaused(now)) {
+    if (item.priority !== 'stale' && !isLookupPaused(now)) {
       l1Cache.markPending(h, now);
     }
   }
   if (!deduped.size) return;
   const queuedItems = Array.from(deduped.values());
+  for (const item of queuedItems) {
+    if (item.priority === 'stale') {
+      const cdKey = item.accountId && NUMERIC_ID_RE.test(item.accountId) ? item.accountId : item.handle;
+      recentStaleQueued.set(cdKey, now);
+      while (recentStaleQueued.size > 500) {
+        recentStaleQueued.delete(recentStaleQueued.keys().next().value!);
+      }
+    }
+  }
   void sendBg<{ ok?: boolean; queued?: number; stats?: SchedulerStatusInfo }>('xalg:enqueue_geo_lookups', {
     items: queuedItems,
     generation: lookupGeneration,
@@ -721,7 +843,9 @@ function enqueueUnknownAuthors(
       schedulerStats = res.stats;
       rateLimitedUntil = Math.max(rateLimitedUntil, res.stats.backoffUntil || 0);
       if (isLookupPaused()) {
-        for (const item of queuedItems) l1Cache.clearPending(item.handle);
+        for (const item of queuedItems) {
+          if (item.priority !== 'stale') l1Cache.clearPending(item.handle);
+        }
       }
       updateStatusControls();
     }
@@ -734,7 +858,7 @@ function evaluateSingleArticle(
   now: number,
   pendingWrites?: Array<() => void>,
   precomputedAd?: boolean,
-): Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }> {
+): Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' | 'stale' }> {
   const queueWrite = (fn: () => void) => {
     if (pendingWrites) pendingWrites.push(fn);
     else fn();
@@ -748,8 +872,11 @@ function evaluateSingleArticle(
   const aiLabel = Boolean(prefs?.filters.hideAiGeneratedContent && hasAiLabel(article));
   const quote = quoteAuthorOf(article);
   const repostHandle = repostAuthorOf(article);
+  const primaryId = resolveDomNumericAuthorId(handle, id, 'primary');
+  const quoteId = quote ? resolveDomNumericAuthorId(quote.handle, id, 'quote') : '';
+  const repostId = repostHandle ? resolveDomNumericAuthorId(repostHandle, id, 'repost') : '';
   const textSample = article.querySelector('[data-testid="tweetText"]')?.textContent || '';
-  const sig = `${id}|${handle}|${quote?.id ?? ''}|${quote?.handle ?? ''}|${repostHandle ?? ''}|${source}|${hashText(textSample)}|${aiLabel ? 1 : 0}|${promoted ? 1 : 0}`;
+  const sig = `${id}|${primaryId}|${handle}|${quote?.id ?? ''}|${quoteId}|${quote?.handle ?? ''}|${repostId}|${repostHandle ?? ''}|${source}|${hashText(textSample)}|${aiLabel ? 1 : 0}|${promoted ? 1 : 0}`;
 
   const prev = cardStates.get(article);
   if (
@@ -799,7 +926,7 @@ function evaluateSingleArticle(
   );
 
   // Critical path: synchronous L1 + hard-filter evaluation (reads precede deferred DOM writes)
-  const unknownToQueue: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }> = [];
+  const unknownToQueue: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' | 'stale' }> = [];
   if (filterConfig && enabled) {
     const hardRes = evaluatePostPreRender(
       { id: post.id, isPromoted: post.isPromoted, authors },
@@ -817,6 +944,11 @@ function evaluateSingleArticle(
       if (!inView) {
         const missing = hardRes.unknownAuthors;
         queueWrite(() => observeViewportPriority(article, missing));
+      }
+    }
+    if (hardRes.staleAuthors.length && !deterministicExcluded) {
+      for (const s of hardRes.staleAuthors) {
+        unknownToQueue.push({ handle: s.handle, accountId: s.id, priority: 'stale' });
       }
     }
 
@@ -1086,7 +1218,7 @@ function scheduleScan(): void {
       return;
     }
 
-    const toLookup: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }> = [];
+    const toLookup: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' | 'stale' }> = [];
     let evaluatedCards: HTMLElement[] = [];
     let processed = 0;
     if (enabled && dirtyCards.size > 0) {
@@ -1147,10 +1279,19 @@ function scheduleScan(): void {
 function handleL1Updates(tuples: CompactL1Tuple[]): void {
   if (!tuples.length) return;
   const decoded = decodeL1Tuples(tuples);
-  l1Cache.hydrate(decoded);
-  if (filterConfig?.country) {
-    for (const entry of decoded) {
-      l0Cache.updateFromEntry(entry, filterConfig.country);
+  const impactedHandles = new Set<string>();
+  const updatedIds = new Set<string>();
+  for (const entry of decoded) {
+    const accepted = l1Cache.set(entry);
+    if (accepted.handle && trustedHandleToId.has(accepted.handle)) {
+      registerTrustedIdentity(accepted.accountId, accepted.handle, accepted.updatedAt);
+    }
+    if (accepted.handle) impactedHandles.add(accepted.handle);
+    if (entry.handle) impactedHandles.add(entry.handle);
+    if (accepted.accountId) updatedIds.add(accepted.accountId);
+    if (entry.accountId) updatedIds.add(entry.accountId);
+    if (filterConfig?.country) {
+      l0Cache.updateFromEntry(accepted, filterConfig.country);
     }
   }
   geoRevision++;
@@ -1159,10 +1300,8 @@ function handleL1Updates(tuples: CompactL1Tuple[]): void {
   const source = activeSource();
   const now = Date.now();
   const impacted = new Set<HTMLElement>();
-  const updatedIds = new Set<string>();
-  for (const entry of decoded) {
-    if (entry.accountId) updatedIds.add(entry.accountId);
-    const set = entry.handle ? articlesByHandle.get(entry.handle) : undefined;
+  for (const h of impactedHandles) {
+    const set = articlesByHandle.get(h);
     if (set) {
       for (const article of set) {
         if (article.isConnected) impacted.add(article);
@@ -1176,9 +1315,10 @@ function handleL1Updates(tuples: CompactL1Tuple[]): void {
       if (!state) continue;
       const matchesId =
         updatedIds.has(state.post.authorId) ||
+        (state.post.repostedById && updatedIds.has(state.post.repostedById)) ||
         (state.post.quotedPost?.authorId && updatedIds.has(state.post.quotedPost.authorId)) ||
         state.authors.some((h) => {
-          const entry = l1Cache.get(null, h);
+          const entry = l1Cache.peek(null, h);
           return Boolean(entry?.accountId && updatedIds.has(entry.accountId));
         });
       if (matchesId) impacted.add(article);
@@ -1186,7 +1326,7 @@ function handleL1Updates(tuples: CompactL1Tuple[]): void {
   }
   if (!impacted.size) return;
   const pendingWrites: Array<() => void> = [];
-  const toLookup: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' }> = [];
+  const toLookup: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' | 'stale' }> = [];
   for (const article of impacted) {
     const unknown = evaluateSingleArticle(article, source, now, pendingWrites);
     if (unknown.length) toLookup.push(...unknown);
@@ -1197,8 +1337,21 @@ function handleL1Updates(tuples: CompactL1Tuple[]): void {
   updateStatusControls();
 }
 
-function handleL0Sync(pairs: Array<[string, string]>): void {
+function handleL0Sync(pairs: Array<[string, string]>, meta?: L0SyncMeta): void {
   if (!filterConfig?.country) return;
+  const expectedSig = countryRuleSignature(filterConfig.country);
+  if (meta?.ruleSig && meta.ruleSig !== expectedSig) return;
+  const sameEpoch = Boolean(meta?.swEpoch && activeSwEpoch && meta.swEpoch === activeSwEpoch);
+  if (sameEpoch && typeof meta?.l0Revision === 'number' && meta.l0Revision <= lastSwL0Rev) return;
+  if (sameEpoch && typeof meta?.prefsRevision === 'number' && meta.prefsRevision < lastSwPrefsRev) return;
+  if (meta?.swEpoch && meta.swEpoch !== activeSwEpoch) {
+    activeSwEpoch = meta.swEpoch;
+    lastSwL0Rev = -1;
+    lastSwPrefsRev = -1;
+  }
+  if (typeof meta?.l0Revision === 'number') lastSwL0Rev = meta.l0Revision;
+  if (typeof meta?.prefsRevision === 'number') lastSwPrefsRev = Math.max(lastSwPrefsRev, meta.prefsRevision);
+
   l0Cache.hydratePairs(pairs, filterConfig.country, true);
   l0Cache.recompute(filterConfig.country, l1Cache);
   geoRevision++;
@@ -1218,6 +1371,76 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
     scheduleScan();
   }
 
+  const obsTs = typeof payload.observedAt === 'number' && payload.observedAt > 0 ? payload.observedAt : Date.now();
+  const newlyResolvedHandles = new Set<string>();
+  const recordCapturedIdentity = (id: string | undefined | null, rawHandle: string | undefined | null, ts: number) => {
+    if (!id || !rawHandle || !NUMERIC_ID_RE.test(id)) return;
+    const h = rawHandle.toLowerCase();
+    const l1Match = l1Cache.peek(id, h);
+    if (l1Match && l1Match.accountId === id && l1Match.handle === h) return;
+    if (registerTrustedIdentity(id, h, ts)) {
+      newlyResolvedHandles.add(h);
+    }
+  };
+
+  for (const acc of payload.accounts) {
+    recordCapturedIdentity(acc.id, acc.handle, acc.updatedAt || obsTs);
+  }
+  for (const post of payload.posts) {
+    recordCapturedIdentity(post.authorId, post.authorHandle, obsTs);
+    if (post.quotedPost) {
+      recordCapturedIdentity(post.quotedPost.authorId, post.quotedPost.authorHandle, obsTs);
+    }
+    if (post.repostedByHandle) {
+      recordCapturedIdentity(post.repostedById, post.repostedByHandle, obsTs);
+    }
+    const meta: CapturedPostAuthorMeta = {
+      authorId: post.authorId,
+      authorHandle: post.authorHandle.toLowerCase(),
+      ...(post.quotedPost
+        ? {
+            quotedId: post.quotedPost.id,
+            quotedAuthorId: post.quotedPost.authorId,
+            quotedHandle: post.quotedPost.authorHandle.toLowerCase(),
+          }
+        : {}),
+      ...(post.repostedByHandle
+        ? {
+            reposterHandle: post.repostedByHandle.toLowerCase(),
+            ...(post.repostedById ? { reposterId: post.repostedById } : {}),
+          }
+        : {}),
+    };
+    capturedPostAuthors.delete(post.id);
+    capturedPostAuthors.set(post.id, meta);
+    if (post.quotedPost?.id && post.quotedPost.authorHandle) {
+      capturedPostAuthors.delete(post.quotedPost.id);
+      capturedPostAuthors.set(post.quotedPost.id, {
+        authorId: post.quotedPost.authorId,
+        authorHandle: post.quotedPost.authorHandle.toLowerCase(),
+      });
+    }
+  }
+  while (capturedPostAuthors.size > MAX_POST_IDENTITIES) {
+    capturedPostAuthors.delete(capturedPostAuthors.keys().next().value!);
+  }
+
+  if (newlyResolvedHandles.size && enabled && onFeed) {
+    let anyDirty = false;
+    for (const h of newlyResolvedHandles) {
+      const set = articlesByHandle.get(h);
+      if (set) {
+        for (const card of set) {
+          if (card.isConnected) {
+            dirtyCards.add(card);
+            anyDirty = true;
+          }
+        }
+      }
+    }
+    if (anyDirty) scheduleScan();
+  }
+
   // Deduplicate background DB ingestion of identical post payloads across route/tab scans
   const unsentPosts: PostCandidate[] = [];
   for (const post of payload.posts) {
@@ -1232,8 +1455,12 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
     enabled && prefs?.country.lookupPlatformMetadata
       ? payload.unknownAuthors.filter((a) => l1Cache.classify(a.id, a.handle, prefs!.country).needsLookup)
       : [];
+  const staleToSend =
+    enabled && prefs?.country.lookupPlatformMetadata && Array.isArray(payload.staleAuthors)
+      ? payload.staleAuthors
+      : [];
 
-  if (unsentPosts.length || payload.accounts.length || payload.preBlocked.length || unknownToSend.length) {
+  if (unsentPosts.length || payload.accounts.length || payload.preBlocked.length || unknownToSend.length || staleToSend.length) {
     if (!isLookupPaused()) {
       for (const u of unknownToSend) l1Cache.markPending(u.handle);
     }
@@ -1242,6 +1469,8 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
       accounts: payload.accounts,
       preBlocked: payload.preBlocked,
       unknownAuthors: unknownToSend,
+      staleAuthors: staleToSend,
+      observedAt: obsTs,
       source: payload.source,
       generation: lookupGeneration,
       sessionEpoch: PAGE_SESSION_ID,
@@ -1253,7 +1482,7 @@ setupPageBridgeListeners();
 registerBridgeCallbacks({
   onPrefsUpdated: applyPreferences,
   onL1Delta: (tuples) => handleL1Updates(tuples),
-  onL0Sync: (pairs) => handleL0Sync(pairs),
+  onL0Sync: (pairs, meta) => handleL0Sync(pairs, meta),
   onRateLimitUpdated: (until, stats) => {
     rateLimitedUntil = Math.max(0, until);
     if (stats) schedulerStats = stats;
@@ -1298,6 +1527,7 @@ function hydrateFastFromLocalStorage(): void {
         if (storedPrefs && !prefs) {
           l0Cache.recompute(storedPrefs.country, l1Cache);
           const cfg = extractPreRenderConfig(storedPrefs, prefsRevision);
+          const ruleSig = countryRuleSignature(storedPrefs.country);
           if (hasStoredTuples || !storedPrefs.filterEnabled) {
             l1SentToPage = true;
             sendL1Hydrate(
@@ -1305,6 +1535,7 @@ function hydrateFastFromLocalStorage(): void {
               cfg,
               Boolean(storedPrefs.engine?.diagnosticsEnabled),
               l0Cache.exportPairs(),
+              { ruleSig },
             );
           } else {
             sendConfigUpdateToPage(cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled));
@@ -1326,6 +1557,10 @@ function bootstrapFromBackground(): void {
     prefs?: UserPreferences;
     tuples?: CompactL1Tuple[];
     l0Pairs?: Array<[string, string]>;
+    swEpoch?: string;
+    l0Revision?: number;
+    prefsRevision?: number;
+    ruleSig?: string;
     rateLimitedUntil?: number;
     schedulerStats?: SchedulerStatusInfo;
   }>('xalg:get_bootstrap').then((res) => {
@@ -1336,10 +1571,20 @@ function bootstrapFromBackground(): void {
     if (res.ok && res.prefs) {
       bootstrapRetryCount = 0;
       const cfg = extractPreRenderConfig(res.prefs, prefsRevision);
+      const ruleSig = res.ruleSig || countryRuleSignature(res.prefs.country);
       if (res.tuples?.length) {
         l1Cache.hydrate(decodeL1Tuples(res.tuples));
       }
-      if (Array.isArray(res.l0Pairs)) {
+      const sameEpoch = Boolean(res.swEpoch && activeSwEpoch && res.swEpoch === activeSwEpoch);
+      const staleBoot = sameEpoch && typeof res.l0Revision === 'number' && res.l0Revision < lastSwL0Rev;
+      if (Array.isArray(res.l0Pairs) && !staleBoot) {
+        if (res.swEpoch && res.swEpoch !== activeSwEpoch) {
+          activeSwEpoch = res.swEpoch;
+          lastSwL0Rev = -1;
+          lastSwPrefsRev = -1;
+        }
+        if (typeof res.l0Revision === 'number') lastSwL0Rev = Math.max(lastSwL0Rev, res.l0Revision);
+        if (typeof res.prefsRevision === 'number') lastSwPrefsRev = Math.max(lastSwPrefsRev, res.prefsRevision);
         l0Cache.hydratePairs(res.l0Pairs, res.prefs.country, true);
       }
       l0Cache.recompute(res.prefs.country, l1Cache);
@@ -1349,6 +1594,12 @@ function bootstrapFromBackground(): void {
         cfg,
         Boolean(res.prefs.engine?.diagnosticsEnabled),
         l0Cache.exportPairs(),
+        {
+          swEpoch: activeSwEpoch || res.swEpoch,
+          l0Revision: typeof res.l0Revision === 'number' ? res.l0Revision : undefined,
+          prefsRevision: typeof res.prefsRevision === 'number' ? res.prefsRevision : undefined,
+          ruleSig,
+        },
       );
       applyPreferences(res.prefs);
       scheduleScan();

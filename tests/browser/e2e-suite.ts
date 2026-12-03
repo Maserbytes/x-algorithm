@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { launchExtensionHarness, type FixtureTweetSpec, type TimelinePageBatch } from './x-harness.ts';
 
@@ -692,5 +693,237 @@ await runTest('10. Region inheritance (South Asia -> Sri Lanka), L0+L2 persisten
     await h.cleanup();
   }
 });
+
+await runTest('11. Unavailable stale refresh stays blocked across L1 clear + browser restart while IN->JP & JP->IN update L0', async () => {
+  const tweets: FixtureTweetSpec[] = [
+    { id: '99100', authorId: '9910', handle: 'in_fail_keep', text: 'Expired blocked hits unavailable refresh' },
+    { id: '99110', authorId: '9911', handle: 'in_to_jp', text: 'Expired blocked moves from India to Japan' },
+    { id: '99120', authorId: '9912', handle: 'jp_to_in', text: 'Japan moves to India via native correction' },
+    { id: '99130', authorId: '9913', handle: 'jp_safe_end', text: 'Always allowed Japan post' },
+  ];
+  const session1 = await launchExtensionHarness(DIST_DIR, {
+    preserveUserDataDir: true,
+    batchesByOp: {
+      HomeTimeline: [{ cursor: null, nextCursor: null, terminated: true, tweets }],
+    },
+    aboutResponses: {
+      in_fail_keep: { status: 200, accountId: '9910', unavailable: true, delayMs: 20 },
+      in_to_jp: { status: 200, accountId: '9911', accountBasedIn: 'Japan', locationAccurate: true, delayMs: 20 },
+      jp_to_in: { status: 200, accountId: '9912', accountBasedIn: 'India', locationAccurate: true, delayMs: 20 },
+    },
+    htmlOptions: { transport: 'fetch', pageDelayMs: 10 },
+  });
+
+  const sharedDir = session1.userDataDir;
+  try {
+    await session1.setPreferences({
+      filterEnabled: true,
+      engine: { diagnosticsEnabled: true },
+      country: {
+        excludedCodes: ['IN'],
+        blockedRegions: [],
+        filteringMode: 'smooth',
+        requireConfirmedLocation: true,
+        lookupPlatformMetadata: true,
+      },
+    });
+
+    // Seed expired confirmed platform metadata for 9910 & 9911 directly into IDB, and fresh Japan for 9912 & 9913
+    const extPage = await session1.context.newPage();
+    await extPage.goto(`chrome-extension://${session1.extensionId}/popup.html`);
+    await extPage.evaluate(async () => {
+      const now = Date.now();
+      const oldTs = now - 10 * 86_400_000;
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open('XAlgorithmDB', 2);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          const s = d.objectStoreNames.contains('geo') ? req.transaction!.objectStore('geo') : d.createObjectStore('geo', { keyPath: 'accountId' });
+          if (!s.indexNames.contains('handle')) s.createIndex('handle', 'handle', { unique: false });
+          if (!s.indexNames.contains('code')) s.createIndex('code', 'code', { unique: false });
+          if (!s.indexNames.contains('nextRefreshAt')) s.createIndex('nextRefreshAt', 'nextRefreshAt', { unique: false });
+          if (!s.indexNames.contains('updatedAt')) s.createIndex('updatedAt', 'updatedAt', { unique: false });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('geo', 'readwrite');
+        const store = tx.objectStore('geo');
+        store.put({ accountId: '9910', handle: 'in_fail_keep', code: 'IN', label: 'India', macroRegion: 'south_asia', provenance: 'platform_inferred', locationAccurate: true, rawProfileLocation: null, rawPlatformLocation: 'India', updatedAt: oldTs, nextRefreshAt: now - 5_000, attempts: 1, negativeUntil: null, lastFailureAt: null, consecutiveFailures: 0 });
+        store.put({ accountId: '9911', handle: 'in_to_jp', code: 'IN', label: 'India', macroRegion: 'south_asia', provenance: 'platform_inferred', locationAccurate: true, rawProfileLocation: null, rawPlatformLocation: 'India', updatedAt: oldTs, nextRefreshAt: now - 5_000, attempts: 1, negativeUntil: null, lastFailureAt: null, consecutiveFailures: 0 });
+        store.put({ accountId: '9912', handle: 'jp_to_in', code: 'JP', label: 'Japan', macroRegion: 'east_asia', provenance: 'platform_inferred', locationAccurate: true, rawProfileLocation: null, rawPlatformLocation: 'Japan', updatedAt: now, nextRefreshAt: now + 7 * 86_400_000, attempts: 1, negativeUntil: null, lastFailureAt: null, consecutiveFailures: 0 });
+        store.put({ accountId: '9913', handle: 'jp_safe_end', code: 'JP', label: 'Japan', macroRegion: 'east_asia', provenance: 'platform_inferred', locationAccurate: true, rawProfileLocation: null, rawPlatformLocation: 'Japan', updatedAt: now, nextRefreshAt: now + 7 * 86_400_000, attempts: 1, negativeUntil: null, lastFailureAt: null, consecutiveFailures: 0 });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+      await chrome.storage.local.remove('x_algorithm_l1_geo_v1');
+    });
+    await extPage.close();
+    await session1.stopServiceWorkers();
+
+    await session1.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await session1.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+
+    const rendered1: string[] = await session1.page.evaluate(() => (window as any).__xMockStats.renderedIds);
+    assert.ok(!rendered1.includes('99100'), 'Expired blocked account in_fail_keep must stay blocked pre-render');
+    assert.ok(!rendered1.includes('99110'), 'Expired blocked account in_to_jp must start blocked pre-render');
+    assert.ok(rendered1.includes('99120'), 'Initially allowed jp_to_in must render');
+    assert.ok(rendered1.includes('99130'), 'jp_safe_end must render');
+
+    // Trigger native correction JP -> IN and wait for background stale refreshes (9910 -> unavailable, 9911 -> Japan)
+    const nativeJpToIn = await session1.page.evaluate(() => (window as any).__xTriggerNativeAbout('jp_to_in'));
+    assert.deepEqual(nativeJpToIn, { ok: true, status: 200, accountBasedIn: 'India', locationAccurate: true });
+    await session1.page.waitForFunction(() => {
+      const el = document.querySelector('[data-fixture-handle="jp_to_in"]');
+      return el && el.getAttribute('data-xa-hidden') === '1';
+    }, null, { timeout: 8000 });
+
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      const sawFail = session1.aboutCallLog.some((c) => c.handle === 'in_fail_keep');
+      const sawJp = session1.aboutCallLog.some((c) => c.handle === 'in_to_jp');
+      if (sawFail && sawJp) break;
+      await session1.page.waitForTimeout(200);
+    }
+    assert.ok(session1.aboutCallLog.some((c) => c.handle === 'in_fail_keep'), 'Stale blocked in_fail_keep must attempt low-priority refresh');
+    assert.ok(session1.aboutCallLog.some((c) => c.handle === 'in_to_jp'), 'Stale blocked in_to_jp must attempt low-priority refresh');
+
+    // Simulate L1 eviction / storage snapshot wipe before full browser restart
+    const wipePage = await session1.context.newPage();
+    await wipePage.goto(`chrome-extension://${session1.extensionId}/popup.html`);
+    await wipePage.evaluate(async () => {
+      await chrome.storage.local.remove('x_algorithm_l1_geo_v1');
+    });
+    await wipePage.close();
+  } finally {
+    await session1.cleanup();
+  }
+
+  // Real browser restart on the exact same userDataDir with ZERO seed helpers and empty aboutResponses
+  const session2 = await launchExtensionHarness(DIST_DIR, {
+    userDataDir: sharedDir,
+    batchesByOp: {
+      HomeTimeline: [{ cursor: null, nextCursor: null, terminated: true, tweets }],
+    },
+    aboutResponses: {},
+    htmlOptions: { transport: 'fetch', pageDelayMs: 10 },
+  });
+  try {
+    await session2.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await session2.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+    await session2.page.waitForTimeout(300);
+
+    const rendered2: string[] = await session2.page.evaluate(() => (window as any).__xMockStats.renderedIds);
+    assert.ok(!rendered2.includes('99100'), 'in_fail_keep (failed/unavailable refresh + L1 cleared + browser restart) MUST stay blocked pre-render');
+    assert.ok(!rendered2.includes('99120'), 'jp_to_in (corrected to India) MUST stay blocked pre-render after restart');
+    assert.ok(rendered2.includes('99110'), 'in_to_jp (corrected to Japan) MUST invalidate L0 and render after restart');
+    assert.ok(rendered2.includes('99130'), 'jp_safe_end must render');
+    assert.equal(session2.aboutCallLog.length, 0, 'Warm restart recovery + cooldown must trigger 0 extra AboutAccountQuery calls');
+  } finally {
+    await session2.cleanup();
+    fs.rmSync(sharedDir, { recursive: true, force: true });
+  }
+});
+
+await runTest('12. Rapid regional toggling rejects stale L0 syncs and unknown accounts preempt stale revalidation', async () => {
+  const tweets: FixtureTweetSpec[] = [
+    { id: '99200', authorId: '9920', handle: 'lk_toggle_u', text: 'Sri Lanka rapid toggle' },
+    { id: '99210', authorId: '9921', handle: 'in_toggle_u', text: 'India direct stays excluded' },
+    { id: '99220', authorId: '9922', handle: 'stale_one', text: 'Expired India stale 1' },
+    { id: '99230', authorId: '9923', handle: 'cold_unknown_u', text: 'Cold unknown author must run before stale' },
+  ];
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: {
+      HomeTimeline: [{ cursor: null, nextCursor: null, terminated: true, tweets }],
+    },
+    aboutResponses: {
+      cold_unknown_u: { status: 200, accountId: '9923', accountBasedIn: 'Japan', locationAccurate: true, delayMs: 25 },
+      stale_one: { status: 200, accountId: '9922', accountBasedIn: 'India', locationAccurate: true, delayMs: 25 },
+    },
+    htmlOptions: { transport: 'fetch', pageDelayMs: 10 },
+  });
+  try {
+    await h.setPreferences({
+      filterEnabled: true,
+      engine: { diagnosticsEnabled: true },
+      country: {
+        excludedCodes: ['IN'],
+        blockedRegions: ['south_asia'],
+        filteringMode: 'smooth',
+        requireConfirmedLocation: true,
+        lookupPlatformMetadata: true,
+      },
+    });
+    const extPage = await h.context.newPage();
+    await extPage.goto(`chrome-extension://${h.extensionId}/popup.html`);
+    await extPage.evaluate(async () => {
+      const now = Date.now();
+      const oldTs = now - 10 * 86_400_000;
+      const send = (type: string, payload: unknown) => new Promise((r) => chrome.runtime.sendMessage({ type, payload }, r));
+      await send('xalg:ingest_about_account', { accountId: '9920', handle: 'lk_toggle_u', accountBasedIn: 'Sri Lanka', locationAccurate: true });
+      await send('xalg:ingest_about_account', { accountId: '9921', handle: 'in_toggle_u', accountBasedIn: 'India', locationAccurate: true });
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open('XAlgorithmDB', 2);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('geo', 'readwrite');
+        tx.objectStore('geo').put({ accountId: '9922', handle: 'stale_one', code: 'IN', label: 'India', macroRegion: 'south_asia', provenance: 'platform_inferred', locationAccurate: true, rawProfileLocation: null, rawPlatformLocation: 'India', updatedAt: oldTs, nextRefreshAt: now - 5_000, attempts: 1, negativeUntil: null, lastFailureAt: null, consecutiveFailures: 0 });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+      await chrome.storage.local.remove('x_algorithm_l1_geo_v1');
+    });
+    await sessionRestartStop(h);
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+
+    // Wait for cold_unknown_u + stale_one ordering check
+    await h.page.waitForTimeout(3500);
+    const coldIdx = h.aboutCallLog.findIndex((c) => c.handle === 'cold_unknown_u');
+    const staleIdx = h.aboutCallLog.findIndex((c) => c.handle === 'stale_one');
+    assert.ok(coldIdx >= 0, 'cold_unknown_u must execute lookup');
+    if (staleIdx >= 0) {
+      assert.ok(coldIdx < staleIdx, 'Unknown author lookup must execute before low-priority stale revalidation');
+    }
+    assert.equal(h.aboutCallLog.some((c) => c.handle === 'lk_toggle_u' || c.handle === 'in_toggle_u'), false, 'Fresh cached accounts must not trigger extra AboutAccountQuery');
+
+    // Rapid back-to-back region toggles ON -> OFF -> ON -> OFF without waiting
+    await extPage.evaluate(async () => {
+      const state: any = await new Promise((r) => chrome.runtime.sendMessage({ type: 'xalg:get_prefs' }, r));
+      const base = state.prefs;
+      const sendPrefs = (regions: string[]) =>
+        new Promise((r) => chrome.runtime.sendMessage({
+          type: 'xalg:update_preferences',
+          payload: { ...base, country: { ...base.country, excludedCodes: ['IN'], blockedRegions: regions } },
+        }, r));
+      await Promise.all([
+        sendPrefs(['south_asia']),
+        sendPrefs([]),
+        sendPrefs(['south_asia']),
+        sendPrefs([]),
+      ]);
+    });
+    await extPage.close();
+    await h.page.waitForTimeout(300);
+
+    // Final settled state: blockedRegions: [], excludedCodes: ['IN'] -> lk_toggle_u visible, in_toggle_u hidden!
+    await h.page.reload({ waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+    const renderedFinal: string[] = await h.page.evaluate(() => (window as any).__xMockStats.renderedIds);
+    assert.ok(renderedFinal.includes('99200'), 'Rapid region toggle settling on [] must allow Sri Lanka');
+    assert.ok(!renderedFinal.includes('99210'), 'Rapid region toggle settling on [] must still exclude direct India');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+async function sessionRestartStop(h: Awaited<ReturnType<typeof launchExtensionHarness>>) {
+  await h.stopServiceWorkers();
+}
 
 console.log('ALL BROWSER E2E TESTS PASSED');
