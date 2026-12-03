@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { launchExtensionHarness, type FixtureTweetSpec, type TimelinePageBatch } from './x-harness.ts';
 import { runContentScenarios } from './content-suite.ts';
@@ -920,6 +921,221 @@ await runTest('12. Rapid regional toggling rejects stale L0 syncs and unknown ac
     assert.ok(!renderedFinal.includes('99210'), 'Rapid region toggle settling on [] must still exclude direct India');
   } finally {
     await h.cleanup();
+  }
+});
+
+await runTest('12b. Chromium IDB v2->v3 upgrade preserves geo records, filtered_log protects country category, and live quote role=link DOM blocks reliably', async () => {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xalgo-v2-upgrade-'));
+  const h = await launchExtensionHarness(DIST_DIR, {
+    batchesByOp: {
+      HomeTimeline: [
+        {
+          cursor: null,
+          nextCursor: null,
+          terminated: true,
+          tweets: [
+            { id: '99301', authorId: '88101', handle: 'us_host_q', text: 'Clean host commentary', country: 'United States' },
+          ],
+        },
+      ],
+    },
+    aboutResponses: {
+      us_host_q: { status: 200, accountId: '88101', accountBasedIn: 'United States', locationAccurate: true, delayMs: 10 },
+      quoted_bd: { status: 200, accountId: '88102', accountBasedIn: 'Bangladesh', locationAccurate: true, delayMs: 10 },
+    },
+    userDataDir: profileDir,
+  });
+  try {
+    // Recreate a v2 XAlgorithmDB on an idle extension origin page while SW is stopped, then wake SW to trigger v2 -> v3 upgrade
+    await h.stopServiceWorkers();
+    const extPage = await h.context.newPage();
+    await extPage.goto(`chrome-extension://${h.extensionId}/manifest.json`);
+    await extPage.evaluate(async () => {
+      await new Promise<void>((resolve, reject) => {
+        const del = indexedDB.deleteDatabase('XAlgorithmDB');
+        del.onsuccess = () => resolve();
+        del.onerror = () => reject(del.error);
+        del.onblocked = () => reject(new Error('deleteDatabase XAlgorithmDB blocked'));
+      });
+      await new Promise<void>((resolve, reject) => {
+        const req = indexedDB.open('XAlgorithmDB', 2);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          db.createObjectStore('posts', { keyPath: 'id' });
+          db.createObjectStore('analyses', { keyPath: 'postId' });
+          db.createObjectStore('embeddings', { keyPath: 'key' });
+          db.createObjectStore('accounts', { keyPath: 'id' });
+          const geo = db.createObjectStore('geo', { keyPath: 'accountId' });
+          geo.createIndex('handle', 'handle', { unique: false });
+          geo.createIndex('code', 'code', { unique: false });
+          geo.createIndex('nextRefreshAt', 'nextRefreshAt', { unique: false });
+          db.createObjectStore('clusters', { keyPath: 'id' });
+          db.createObjectStore('feedback', { keyPath: 'id' });
+          db.createObjectStore('interactions', { keyPath: 'id' });
+          db.createObjectStore('learned_interests', { keyPath: 'key' });
+          const fl = db.createObjectStore('filtered_log', { keyPath: 'postId' });
+          fl.createIndex('timestamp', 'timestamp', { unique: false });
+          db.createObjectStore('telemetry', { keyPath: 'id' });
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction(['geo', 'filtered_log'], 'readwrite');
+          tx.objectStore('geo').put({
+            accountId: '88102',
+            handle: 'quoted_bd',
+            code: 'BD',
+            label: 'Bangladesh',
+            macroRegion: 'south_asia',
+            provenance: 'platform_inferred',
+            locationAccurate: true,
+            updatedAt: Date.now() - 1000,
+            nextRefreshAt: Date.now() + 86_400_000,
+            attempts: 1,
+            lastFailureAt: null,
+            consecutiveFailures: 0,
+            negativeUntil: null,
+            rawPlatformLocation: 'Bangladesh',
+            rawProfileLocation: null,
+          });
+          tx.objectStore('filtered_log').put({
+            postId: '99302',
+            authorHandle: 'quoted_bd',
+            reasons: ['Excluded region: South Asia'],
+            category: 'country',
+            sources: ['for_you'],
+            timestamp: Date.now(),
+          });
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+        req.onerror = () => reject(req.error);
+      });
+    });
+
+    await h.setPreferences({
+      filterEnabled: true,
+      country: { blockedRegions: ['south_asia'], excludedCodes: [], filteringMode: 'smooth', requireConfirmedLocation: true, lookupPlatformMetadata: true },
+      filters: { hideAdsPromotions: true, hideAiGeneratedContent: true, aiGeneratedEvidence: 'disclosed_only' },
+    });
+
+    // Wake SW -> triggers v2 -> v3 upgrade while reading state
+    const upgraded: any = await extPage.evaluate(async () => {
+      const logRes = await new Promise<any>((r) => chrome.runtime.sendMessage({ type: 'xalg:get_country_blocked_posts', payload: { limit: 20 } }, r));
+      // Attempt to overwrite country log entry '99302' via AI batch -> saveFilteredLog must keep 'country'
+      await new Promise<any>((r) =>
+        chrome.runtime.sendMessage(
+          {
+            type: 'xalg:evaluate_content_batch',
+            payload: {
+              posts: [
+                {
+                  id: '99302',
+                  canonicalId: '99302',
+                  authorId: '88102',
+                  authorHandle: 'quoted_bd',
+                  authorName: 'Quoted BD',
+                  authorAvatar: '',
+                  authorVerified: false,
+                  authorBlueVerified: false,
+                  isFollowing: null,
+                  isFollowedBy: null,
+                  isMutual: null,
+                  createdAt: Date.now(),
+                  collectedAt: Date.now(),
+                  lastSeenAt: Date.now(),
+                  sources: ['for_you'],
+                  aiMediaDisclosed: true,
+                  kind: 'post',
+                  isThread: false,
+                  inReplyToId: null,
+                  inReplyToHandle: null,
+                  repostedByHandle: null,
+                  repostedById: null,
+                  repostedByName: null,
+                  text: 'Wake up everyone outraged!! Made with AI',
+                  isLongForm: false,
+                  language: 'en',
+                  formats: ['text'],
+                  media: [],
+                  poll: null,
+                  card: null,
+                  quotedPost: null,
+                  urls: [],
+                  hashtags: [],
+                  mentions: [],
+                  metrics: { views: 0, likes: 0, reposts: 0, replies: 0, bookmarks: 0, quotes: 0 },
+                  viewerState: { liked: false, reposted: false, bookmarked: false },
+                  textHash: '99302:1',
+                },
+              ],
+            },
+          },
+          r,
+        ),
+      );
+      const afterOverwrite = await new Promise<any>((r) =>
+        chrome.runtime.sendMessage({ type: 'xalg:get_country_blocked_posts', payload: { limit: 20 } }, r),
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      const afterSettledOverwrite = await new Promise<any>((r) =>
+        chrome.runtime.sendMessage({ type: 'xalg:get_country_blocked_posts', payload: { limit: 20 } }, r),
+      );
+      const dbMeta = await new Promise<{ version: number; hasUpdatedAtIdx: boolean; hasAiScores: boolean; preservedCode: string | null }>((resolve, reject) => {
+        const r = indexedDB.open('XAlgorithmDB');
+        r.onsuccess = () => {
+          const db = r.result;
+          const tx = db.transaction('geo', 'readonly');
+          const store = tx.objectStore('geo');
+          const hasUpdatedAtIdx = store.indexNames.contains('updatedAt');
+          const getReq = store.get('88102');
+          getReq.onsuccess = () => {
+            const val = getReq.result;
+            db.close();
+            resolve({
+              version: db.version,
+              hasUpdatedAtIdx,
+              hasAiScores: db.objectStoreNames.contains('ai_scores'),
+              preservedCode: val?.code ?? null,
+            });
+          };
+        };
+        r.onerror = () => reject(r.error);
+      });
+      return { logRes, afterOverwrite: afterSettledOverwrite ?? afterOverwrite, dbMeta };
+    });
+    await extPage.close();
+
+    assert.equal(upgraded.dbMeta.version, 3);
+    assert.equal(upgraded.dbMeta.hasUpdatedAtIdx, true);
+    assert.equal(upgraded.dbMeta.hasAiScores, true);
+    assert.equal(upgraded.dbMeta.preservedCode, 'BD');
+    assert.ok(upgraded.afterOverwrite.items.some((i: any) => i.postId === '99302' && i.category === 'country'));
+
+    // Also verify real Chromium DOM hides live-X <div role="link"> quote card quoting @quoted_bd without <a href*="/status/"> <time>
+    await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+    await h.page.waitForFunction(() => (window as any).__xMockStats?.firstPaintMs !== null, null, { timeout: 10000 });
+    await h.page.evaluate(() => {
+      const col = document.querySelector('[data-testid="primaryColumn"]')!;
+      const card = document.createElement('article');
+      card.id = 'live-quote-dom-card';
+      card.dataset.testid = 'tweet';
+      card.innerHTML =
+        '<div data-testid="User-Name"><a href="/us_host_q">US Host</a><a href="/us_host_q/status/99303"><time datetime="2026-12-01"></time></a></div>' +
+        '<div data-testid="tweetText" lang="en">Outer neutral note</div>' +
+        '<div role="link" tabindex="0"><div data-testid="User-Name"><span>BD Quoter</span><span>@quoted_bd</span></div><time datetime="2026-12-01">1h</time></div>';
+      col.append(card);
+    });
+    await h.page.waitForFunction(
+      () => document.querySelector('#live-quote-dom-card')?.getAttribute('data-xa-hidden') === '1',
+      null,
+      { timeout: 6000 },
+    );
+  } finally {
+    await h.cleanup();
+    fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 });
 

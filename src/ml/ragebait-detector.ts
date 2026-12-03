@@ -381,8 +381,8 @@ export function assessRagebait(params: {
     const score = Math.max(0, Math.min(hasEvidence ? 1 : 0.49, raw - damp));
     categories[cat] = { category: cat, score, triggers };
 
-    const rule = settings.categories[cat];
-    const sensitivity = rule?.sensitivity ?? settings.globalSensitivity;
+    const rule = settings.categories?.[cat];
+    const sensitivity = rule?.sensitivity ?? settings.globalSensitivity ?? 50;
     // sensitivity 100 -> threshold 0.25; sensitivity 50 -> threshold 0.50; sensitivity 0 -> disabled (1.05)
     const threshold = sensitivity <= 0 ? 1.05 : Math.max(0.24, 0.85 - (sensitivity / 100) * 0.58);
 

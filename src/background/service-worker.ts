@@ -1,6 +1,14 @@
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
-import { disclosedAiReason, neuralAiEnabled, photosForAiDetection, textForAiDetection } from '../ml/ai-content';
-import type { AiDetectionResult, AiDetectorKind } from '../ml/ai-content-worker';
+import {
+  aiInputKey,
+  disclosedAiReason,
+  neuralAiEnabled,
+  photosForAiDetection,
+  resolveCachedAiOutcomes,
+  textForAiDetection,
+  type AiDetectionResult,
+  type AiDetectorKind,
+} from '../ml/ai-content';
 import {
   PREFS_KEY,
   clearFilteredLogByCategory,
@@ -31,6 +39,7 @@ import {
   mergePostCandidate,
   pruneGeoMetadata,
   pruneStorage,
+  readAiScores,
   saveClusters,
   saveCustomPresets,
   saveFilteredLog,
@@ -73,6 +82,8 @@ import {
   L1CountryCache,
   decodeL1Tuples,
   encodeL1Tuples,
+  evaluatePostPreRender,
+  extractPreRenderConfig,
   toL1GeoEntry,
   type CompactL1Tuple,
   type L1GeoEntry,
@@ -122,7 +133,14 @@ let l0RecomputeToken = 0;
 const STALE_REVALIDATE_COOLDOWN_MS = 60 * 60_000;
 const staleRevalidateCooldown = new Map<string, number>();
 
-const ingestedPostSignatures = new Map<string, string>();
+interface IngestedPostSig {
+  sig: string;
+  fromGraphql: boolean;
+  textLen: number;
+  isPromoted: boolean;
+}
+
+const ingestedPostSignatures = new Map<string, IngestedPostSig>();
 const pendingGeoDbWrites = new Map<string, GeoMetadata>();
 let geoDbFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -273,7 +291,7 @@ function scheduleL1Persist(): void {
   if (l1PersistTimer) return;
   l1PersistTimer = setTimeout(() => {
     void flushL1Persist();
-  }, 40);
+  }, 600);
 }
 
 async function rehydrateMissingFromL2(
@@ -1107,8 +1125,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const toUpsert: PostCandidate[] = [];
       for (const post of posts) {
         const sig = `${post.textHash}|${post.isFollowing}|${post.isMutual}|${post.isPromoted}|${post.metrics.likes}`;
-        if (ingestedPostSignatures.get(post.id) === sig) continue;
-        ingestedPostSignatures.set(post.id, sig);
+        const prev = ingestedPostSignatures.get(post.id);
+        if (prev?.sig === sig) continue;
+        ingestedPostSignatures.delete(post.id);
+        ingestedPostSignatures.set(post.id, {
+          sig,
+          fromGraphql: true,
+          textLen: post.text.length,
+          isPromoted: Boolean(post.isPromoted),
+        });
         while (ingestedPostSignatures.size > 2000) {
           ingestedPostSignatures.delete(ingestedPostSignatures.keys().next().value!);
         }
@@ -1294,12 +1319,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const includeCountryFallback = Boolean(message.payload?.includeCountryFallback);
       if (!incoming.length || !prefs.filterEnabled) return { ok: true, decisions: [] };
 
-      // Deduplicate post DB upserts
+      // Skip redundant IDB upserts when rich GraphQL ingestion already persisted this post
       const toUpsert: PostCandidate[] = [];
       for (const post of incoming) {
         const sig = `${post.textHash}|${post.isFollowing}|${post.isMutual}|${post.isPromoted}|${post.metrics.likes}`;
-        if (ingestedPostSignatures.get(post.id) !== sig) {
-          ingestedPostSignatures.set(post.id, sig);
+        const prev = ingestedPostSignatures.get(post.id);
+        if (prev?.fromGraphql && post.text.length <= prev.textLen && Boolean(post.isPromoted) === prev.isPromoted) {
+          continue;
+        }
+        if (prev?.sig !== sig) {
+          ingestedPostSignatures.delete(post.id);
+          ingestedPostSignatures.set(post.id, {
+            sig,
+            fromGraphql: prev?.fromGraphql ?? false,
+            textLen: post.text.length,
+            isPromoted: Boolean(post.isPromoted),
+          });
+          while (ingestedPostSignatures.size > 2000) {
+            ingestedPostSignatures.delete(ingestedPostSignatures.keys().next().value!);
+          }
           toUpsert.push(post);
         }
       }
@@ -1310,35 +1348,49 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const aiEnabled = prefs.filters.hideAiGeneratedContent;
       const topicsEnabled = needsTopicContentCheck(prefs);
       const ragebaitEnabled = needsRagebaitContentCheck(prefs);
-      const ids = incoming.filter((post) => aiEnabled || topicsEnabled || ragebaitEnabled && mightContainRagebait(post)).map((post) => post.id);
+      const relationshipEnabled = prefs.filters.relationshipFilter !== 'all';
+      const ids = incoming
+        .filter((post) => aiEnabled || topicsEnabled || relationshipEnabled || (ragebaitEnabled && mightContainRagebait(post)))
+        .map((post) => post.id);
       const stored = ids.length ? await getPostsById(ids).catch(() => []) : [];
       const records = new Map(stored.flatMap((post) => post ? [[post.id, post]] : []));
       const posts = incoming.map((post) => mergeLiveContent(post, records.get(post.id)));
       const evaluateContent = batchContentFilter(posts, prefs, true);
       const aiAllowed = prefs.filters.hideAiGeneratedContent ? await postCorrections(posts, 'ai') : new Set<string>();
+      const preRenderCfg = extractPreRenderConfig(prefs, swPrefsRevision);
       const decisions = [];
-      const filtered = [];
+      const filtered: FilteredPostRecord[] = [];
       const now = Date.now();
 
       for (const post of posts) {
         const handle = post.authorHandle;
-        let verdict: ReturnType<typeof evaluateHardFilters> | null = null;
-        if (includeCountryFallback) {
-          const subjects = [{ id: post.authorId, handle: post.authorHandle }, ...relatedLocationAuthors(post)].map((a) => {
-            const entry = swL1Cache.get(a.id, a.handle);
-            return {
-              handle: a.handle,
-              geo: entry ? { ...entry, rawProfileLocation: null, rawPlatformLocation: null, attempts: 1 } : null,
-            };
-          });
-          verdict = evaluateHardFilters(post, subjects[0]?.geo ?? null, prefs, subjects.slice(1));
-        } else {
-          // Only ad/account hard rules when country was already evaluated via L1
-          if (prefs.filters.hideAdsPromotions && post.isPromoted) {
-            verdict = { passed: false, collapseReason: null, reasons: ['Paid ad on X'], primaryCategory: 'spam_safety' };
-          } else if (prefs.accountOverrides[handle]?.mode === 'block' || prefs.filters.blockedHandles.includes(handle)) {
-            verdict = { passed: false, collapseReason: null, reasons: ['Blocked account @' + handle], primaryCategory: 'account' };
-          }
+        const hardRes = evaluatePostPreRender(
+          {
+            id: post.id,
+            isPromoted: post.isPromoted,
+            authors: [{ id: post.authorId, handle }, ...relatedLocationAuthors(post)],
+          },
+          preRenderCfg,
+          swL1Cache,
+          now,
+          swL0Blocked,
+        );
+        let verdict: FilterEvaluation | null = null;
+        if (hardRes.verdict === 'block_ad' || hardRes.verdict === 'block_account' || hardRes.verdict === 'block_country') {
+          verdict = {
+            passed: false,
+            collapseReason: null,
+            reasons: [hardRes.reason || 'Blocked'],
+            primaryCategory:
+              hardRes.verdict === 'block_country' ? 'country' : hardRes.verdict === 'block_account' ? 'account' : 'spam_safety',
+          };
+        } else if (hardRes.verdict === 'withhold_strict' && includeCountryFallback) {
+          verdict = {
+            passed: false,
+            collapseReason: null,
+            reasons: [hardRes.reason || 'Awaiting country verification'],
+            primaryCategory: 'country',
+          };
         }
 
         if (!verdict) {
@@ -1358,9 +1410,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           filtered.push({
             postId: post.id,
             authorHandle: handle,
+            ...(recordCategory === 'country' ? {
+              authorName: post.authorName,
+              textSnippet: post.text.replace(/\s+/g, ' ').trim().slice(0, 220),
+              ...(hardRes.matchedAuthor ? {
+                matchedHandle: hardRes.matchedAuthor.handle,
+                matchedLocationCode: hardRes.matchedAuthor.code,
+                matchedLocationLabel: hardRes.matchedAuthor.label,
+                matchedProvenance: hardRes.matchedAuthor.provenance,
+              } : {}),
+              blockedStage: includeCountryFallback ? 'fallback' as const : 'dom_live' as const,
+            } : {}),
             reasons: verdict.collapseReason ? [verdict.collapseReason] : verdict.reasons,
             category: recordCategory,
-            ...(verdict.detector ? {
+            ...(verdict.detector && recordCategory !== 'country' && recordCategory !== 'account' ? {
               detector: verdict.detector,
               contentFingerprint: contentFingerprint(post, verdict.detector),
               textSnippet: post.text.slice(0, 220),
@@ -1622,6 +1685,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'xalg:evaluate_ai_content') {
+      await ensureL1Hydrated();
       if (!prefs.filterEnabled || !neuralAiEnabled(prefs.filters)) return { ok: true, matches: [] };
       const kind = message.payload?.detector as AiDetectorKind;
       if (kind !== 'text' && kind !== 'image') return { ok: false };
@@ -1632,24 +1696,74 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const stored = await getPostsById(incoming.map((post) => post.id)).catch(() => []);
       const candidates = incoming.map((post, index) => mergeLiveContent(post, stored[index]));
       const allowed = await postCorrections(candidates, 'ai');
+      const preRenderCfg = extractPreRenderConfig(prefs, swPrefsRevision);
+      const now = Date.now();
       const reason = kind === 'text' ? 'Likely AI-generated text' : 'Likely AI-generated image';
       const items = candidates.flatMap((candidate) => {
         if (allowed.has(candidate.id) || prefs.accountOverrides[candidate.authorHandle]?.mode === 'whitelist_bypass' ||
             disclosedAiReason(candidate) || evaluateDeterministicContentRules(candidate, prefs).length) return [];
+        const hard = evaluatePostPreRender(
+          {
+            id: candidate.id,
+            isPromoted: candidate.isPromoted,
+            authors: [{ id: candidate.authorId, handle: candidate.authorHandle }, ...relatedLocationAuthors(candidate)],
+          },
+          preRenderCfg,
+          swL1Cache,
+          now,
+          swL0Blocked,
+        );
+        if (hard.verdict !== 'allow') return [];
         const text = kind === 'text' ? textForAiDetection(candidate) : null;
         const values = kind === 'image' ? photosForAiDetection(candidate) : text ? [text] : [];
         return values.length ? [{ id: candidate.id, values }] : [];
       });
       if (cancelledAiOwners.has(owner) || !items.length) return { ok: true, matches: [], unsupported: incoming.length - items.length };
-      aiStatus[kind] = { ...aiStatus[kind], state: 'checking' };
-      const result = await askOffscreenML({ type: 'detect_ai', detector: kind, items, owner,
-        priority: sender.tab?.active ? 1 : 0 }, () => cancelledAiOwners.has(owner));
-      if (!result?.ok) {
-        const state = result?.status === 'deferred' ? 'deferred' : 'failed';
-        aiStatus[kind] = { ...aiStatus[kind], state };
-        return { ok: false, matches: [], status: state, error: result?.error };
+
+      // Fast-path IDB ai_scores cache check in SW so 100% cached batches avoid waking offscreen/WASM
+      const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
+      const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value)] as const)));
+      const cachedScores = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
+      const { resolvedOutcomes, uncachedItems, cacheHits: swCacheHits } = resolveCachedAiOutcomes(kind, items, keys, cachedScores);
+      if (cancelledAiOwners.has(owner)) return { ok: true, matches: [] };
+
+      let raw: AiDetectionResult;
+      if (uncachedItems.length === 0) {
+        raw = {
+          outcomes: items.map((item) => ({ id: item.id, outcome: resolvedOutcomes.get(item.id)! })),
+          cacheHits: swCacheHits,
+          inferences: 0,
+          modelLoadMs: 0,
+          inferenceMs: 0,
+        };
+      } else {
+        aiStatus[kind] = { ...aiStatus[kind], state: 'checking' };
+        const result = await askOffscreenML({
+          type: 'detect_ai',
+          detector: kind,
+          items: uncachedItems,
+          owner,
+          priority: sender.tab?.active ? 1 : 0,
+        }, () => cancelledAiOwners.has(owner));
+        if (!result?.ok) {
+          const state = result?.status === 'deferred' ? 'deferred' : 'failed';
+          aiStatus[kind] = { ...aiStatus[kind], state };
+          return { ok: false, matches: [], status: state, error: result?.error };
+        }
+        const workerRes = result.result as AiDetectionResult;
+        const workerOutcomes = new Map(workerRes.outcomes.map((row) => [row.id, row.outcome]));
+        raw = {
+          outcomes: items.map((item) => ({
+            id: item.id,
+            outcome: resolvedOutcomes.get(item.id) ?? workerOutcomes.get(item.id) ?? 'failed',
+          })),
+          cacheHits: swCacheHits + workerRes.cacheHits,
+          inferences: workerRes.inferences,
+          modelLoadMs: workerRes.modelLoadMs,
+          inferenceMs: workerRes.inferenceMs,
+        };
       }
-      const raw = result.result as AiDetectionResult;
+
       const state = raw.outcomes.some((row) => row.outcome === 'failed') ? 'failed' :
         raw.outcomes.some((row) => row.outcome === 'deferred') ? 'deferred' : 'ready';
       aiStatus[kind] = {

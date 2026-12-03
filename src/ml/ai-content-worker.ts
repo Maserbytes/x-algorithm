@@ -1,36 +1,13 @@
-import type { PipelineType } from '@huggingface/transformers';
 import { readAiScores, writeAiScores } from '../storage/db';
-import { AI_IMAGE_THRESHOLD, AI_TEXT_THRESHOLD } from './ai-content';
+import {
+  AI_MODELS_META,
+  aiInputKey,
+  type AiDetectionResult,
+  type AiDetectorKind,
+  type AiInput,
+} from './ai-content';
 
-export type AiDetectorKind = 'text' | 'image';
-export type AiInput = { id: string; values: string[] };
-export type AiOutcome = 'likely' | 'ambiguous' | 'no_evidence' | 'failed' | 'deferred';
-export type AiDetectionResult = {
-  outcomes: Array<{ id: string; outcome: AiOutcome }>;
-  cacheHits: number;
-  inferences: number;
-  modelLoadMs: number;
-  inferenceMs: number;
-};
-
-const MODELS = {
-  text: {
-    task: 'text-classification',
-    id: 'onnx-community/tmr-ai-text-detector-ONNX',
-    revision: 'b9aa251e5bcda7e429fcc936767d921435945b60',
-    dtype: 'q8',
-    label: 'ai',
-    threshold: AI_TEXT_THRESHOLD,
-  },
-  image: {
-    task: 'image-classification',
-    id: 'Tamarillo/ai-image-forensics-guard-tiny',
-    revision: '9f10e7139ec3d3a1a408ca1fd66b9a24e9600f9c',
-    dtype: 'fp32',
-    label: 'artificial',
-    threshold: AI_IMAGE_THRESHOLD,
-  },
-} as const satisfies Record<AiDetectorKind, { task: PipelineType; id: string; revision: string; dtype: string; label: string; threshold: number }>;
+export type { AiDetectionResult, AiDetectorKind, AiInput, AiOutcome } from './ai-content';
 
 type Score = { label: string; score: number };
 type Detector = { classify(value: string): Promise<Score[]>; dispose(): Promise<unknown> };
@@ -47,7 +24,7 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
   if (active?.kind === kind) return active.detector;
   if ((failures.get(kind) ?? 0) > Date.now()) throw new Error('AI model temporarily unavailable');
   await releaseAiModel();
-  const model = MODELS[kind];
+  const model = AI_MODELS_META[kind];
   try {
     const { env, pipeline } = await import('@huggingface/transformers');
     env.allowLocalModels = false;
@@ -82,20 +59,13 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
   }
 }
 
-async function inputKey(kind: AiDetectorKind, value: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
-  const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-  const model = MODELS[kind];
-  return ['v1', kind, model.revision, model.dtype, hash].join(':');
-}
-
 export async function detectAiBatch(
   kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string,
 ): Promise<AiDetectionResult> {
-  const model = MODELS[kind];
+  const model = AI_MODELS_META[kind];
   const result: AiDetectionResult = { outcomes: [], cacheHits: 0, inferences: 0, modelLoadMs: 0, inferenceMs: 0 };
   const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
-  const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await inputKey(kind, value)] as const)));
+  const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value)] as const)));
   const cached = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
   const scored = new Map<string, number>();
   const failed = new Set<string>();

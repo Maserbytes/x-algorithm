@@ -14,7 +14,7 @@ async function getTransformers() {
 
 export interface WorkerRequest {
   id: string;
-  type: 'init' | 'embed_batch' | 'benchmark' | 'capabilities' | 'detect_ai' | 'cancel';
+  type: 'init' | 'embed_batch' | 'benchmark' | 'capabilities' | 'detect_ai' | 'release_ai' | 'cancel';
   modelChoice?: ModelChoice;
   preferWebGPU?: boolean;
   wasmBaseUrl?: string;
@@ -155,6 +155,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     return;
   }
   try {
+    if (req.type === 'release_ai') {
+      await releaseAiModel();
+      await releaseExtractor();
+      self.postMessage({ id: req.id, ok: true });
+      return;
+    }
     if (req.type === 'detect_ai' && req.detector) {
       const request = { id: req.id, cancelled: false };
       activeAiRequest = request;

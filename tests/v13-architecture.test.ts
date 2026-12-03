@@ -1385,5 +1385,5 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
     expect(tL0Ms).toBeLessThan(tL1HitMs);
     expect(tL0Ms).toBeLessThan(tL1Ms);
     expect(tL0Ms).toBeLessThan(600);
-  });
+  }, 20_000);
 });

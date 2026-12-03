@@ -25,14 +25,21 @@ export function needsSemanticContentCheck(prefs: UserPreferences): boolean {
 
 export function needsTopicContentCheck(prefs: UserPreferences): boolean {
   const f = prefs.filters;
-  return Boolean(prefs.strictExcludedTopics.length || f.blockedCustomCategoryIds.length ||
-    Object.values(prefs.topicPreferences).some((v) => v === 0) ||
-    prefs.customInterests.some((c) => c.strictExclude && c.preference === 0));
+  return Boolean(
+    prefs.strictExcludedTopics?.length ||
+      f.blockedCustomCategoryIds?.length ||
+      Object.values(prefs.topicPreferences ?? {}).some((v) => v === 0) ||
+      prefs.customInterests?.some((c) => c.strictExclude && c.preference === 0),
+  );
 }
 
 export function needsRagebaitContentCheck(prefs: UserPreferences): boolean {
-  return prefs.ragebait.enabled && Object.values(prefs.ragebait.categories).some((c) =>
-    c.sensitivity > 0 && (c.action === 'hide' || c.action === 'collapse'));
+  if (!prefs.ragebait?.enabled) return false;
+  const categories = prefs.ragebait.categories;
+  if (!categories) return true;
+  return Object.values(categories).some(
+    (c) => c.sensitivity > 0 && (c.action === 'hide' || c.action === 'collapse'),
+  );
 }
 
 export function needsSpecialContentCheck(filters: UserPreferences['filters']): boolean {
@@ -54,7 +61,7 @@ export function evaluateHardFilters(
 ): FilterEvaluation | null {
   const handle = post.authorHandle.toLowerCase();
   if (prefs.filters.hideAdsPromotions && post.isPromoted) return blocked('spam_safety', 'Paid ad on X');
-  if (prefs.accountOverrides[handle]?.mode === 'block' || prefs.filters.blockedHandles.includes(handle)) {
+  if (prefs.accountOverrides?.[handle]?.mode === 'block' || prefs.filters.blockedHandles?.includes(handle)) {
     return blocked('account', 'Blocked account @' + handle);
   }
   const reason = locationBlock(geo, prefs);
@@ -80,16 +87,16 @@ export function evaluateDeterministicContentRules(
   post: PostCandidate,
   prefs: UserPreferences,
 ): Array<{ category: FilteredPostRecord['category']; reason: string }> {
-  const override: AccountOverride | undefined = prefs.accountOverrides[post.authorHandle.toLowerCase()];
+  const override: AccountOverride | undefined = prefs.accountOverrides?.[post.authorHandle.toLowerCase()];
   if (override?.mode === 'whitelist_bypass') return [];
 
   const matches: Array<{ category: FilteredPostRecord['category']; reason: string }> = [];
   const lang = post.language;
-  if (prefs.filters.blockedLanguages.includes(lang)) {
+  if (prefs.filters.blockedLanguages?.includes(lang)) {
     matches.push({ category: 'language', reason: `Blocked language (${lang})` });
   }
   if (
-    prefs.filters.allowedLanguages.length > 0 &&
+    (prefs.filters.allowedLanguages?.length ?? 0) > 0 &&
     lang !== 'und' &&
     !prefs.filters.allowedLanguages.includes(lang)
   ) {
@@ -130,7 +137,7 @@ export function evaluateContentFilters(params: {
   direct?: FilterEvaluation;
 }): FilterEvaluation {
   const { post, analysis, prefs } = params;
-  const override: AccountOverride | undefined = prefs.accountOverrides[post.authorHandle.toLowerCase()];
+  const override: AccountOverride | undefined = prefs.accountOverrides?.[post.authorHandle.toLowerCase()];
   if (override?.mode === 'whitelist_bypass') {
     return { passed: true, collapseReason: null, reasons: [], primaryCategory: null };
   }
@@ -152,10 +159,10 @@ export function evaluateContentFilters(params: {
   // 2. Topic & custom category strict exclusions (0 preference or explicit strict list)
   for (const t of analysis?.topics ?? []) {
     const strict =
-      prefs.strictExcludedTopics.includes(t.topicId) ||
-      prefs.filters.blockedCustomCategoryIds.includes(t.topicId);
-    const custom = prefs.customInterests.find((c) => c.id === t.topicId);
-    const isZeroStrict = (custom?.strictExclude && custom.preference === 0) || prefs.topicPreferences[t.topicId] === 0;
+      prefs.strictExcludedTopics?.includes(t.topicId) ||
+      prefs.filters.blockedCustomCategoryIds?.includes(t.topicId);
+    const custom = prefs.customInterests?.find((c) => c.id === t.topicId);
+    const isZeroStrict = (custom?.strictExclude && custom.preference === 0) || prefs.topicPreferences?.[t.topicId] === 0;
     if ((strict || (isZeroStrict && t.confidence >= 0.36)) && t.confidence >= 0.32) {
       mark('topic', `Suppressed topic: ${t.label}`);
     }

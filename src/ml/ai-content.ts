@@ -4,6 +4,86 @@ export const AI_TEXT_WORD_MINIMUM = 35;
 export const AI_TEXT_THRESHOLD = 0.98;
 export const AI_IMAGE_THRESHOLD = 0.96;
 
+export type AiDetectorKind = 'text' | 'image';
+export type AiInput = { id: string; values: string[] };
+export type AiOutcome = 'likely' | 'ambiguous' | 'no_evidence' | 'failed' | 'deferred';
+export type AiDetectionResult = {
+  outcomes: Array<{ id: string; outcome: AiOutcome }>;
+  cacheHits: number;
+  inferences: number;
+  modelLoadMs: number;
+  inferenceMs: number;
+};
+
+export const AI_MODELS_META = {
+  text: {
+    task: 'text-classification' as const,
+    id: 'onnx-community/tmr-ai-text-detector-ONNX',
+    revision: 'b9aa251e5bcda7e429fcc936767d921435945b60',
+    dtype: 'q8',
+    label: 'ai',
+    threshold: AI_TEXT_THRESHOLD,
+  },
+  image: {
+    task: 'image-classification' as const,
+    id: 'Tamarillo/ai-image-forensics-guard-tiny',
+    revision: '9f10e7139ec3d3a1a408ca1fd66b9a24e9600f9c',
+    dtype: 'fp32',
+    label: 'artificial',
+    threshold: AI_IMAGE_THRESHOLD,
+  },
+} as const;
+
+export async function aiInputKey(kind: AiDetectorKind, value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const model = AI_MODELS_META[kind];
+  return ['v1', kind, model.revision, model.dtype, hash].join(':');
+}
+
+export function resolveCachedAiOutcomes(
+  kind: AiDetectorKind,
+  items: AiInput[],
+  keys: Map<string, string>,
+  cached: Map<string, number>,
+): {
+  resolvedOutcomes: Map<string, AiOutcome>;
+  uncachedItems: AiInput[];
+  cacheHits: number;
+} {
+  const threshold = AI_MODELS_META[kind].threshold;
+  const resolvedOutcomes = new Map<string, AiOutcome>();
+  const uncachedItems: AiInput[] = [];
+  let cacheHits = 0;
+
+  for (const item of items) {
+    let bestScore = 0;
+    let missing = false;
+    let itemHits = 0;
+    for (const value of item.values) {
+      const score = cached.get(keys.get(value)!);
+      if (score === undefined) {
+        missing = true;
+        continue;
+      }
+      itemHits++;
+      bestScore = Math.max(bestScore, score);
+      if (bestScore >= threshold) break;
+    }
+    if (bestScore >= threshold) {
+      cacheHits += itemHits;
+      resolvedOutcomes.set(item.id, 'likely');
+    } else if (!missing) {
+      cacheHits += itemHits;
+      resolvedOutcomes.set(item.id, bestScore >= 0.8 ? 'ambiguous' : 'no_evidence');
+    } else {
+      uncachedItems.push(item);
+    }
+  }
+
+  return { resolvedOutcomes, uncachedItems, cacheHits };
+}
+
 export function disclosedAiReason(post: PostCandidate): string | null {
   if (post.aiMediaDisclosed) return 'Made with AI label on X';
   const text = post.text.replace(/“[^”]*”|"[^"]*"/g, ' ').trim();

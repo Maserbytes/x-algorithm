@@ -166,10 +166,16 @@ export function openDatabase(): Promise<IDBDatabase> {
         store.createIndex('createdAt', 'createdAt');
       }
     };
+    req.onblocked = () => {
+      console.warn('[X-Algo] IndexedDB upgrade blocked by another connection');
+    };
     req.onsuccess = () => {
       const db = req.result;
       db.onversionchange = () => {
         db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
         dbPromise = null;
       };
       resolve(db);
@@ -831,12 +837,29 @@ export async function clearLearnedInterests(): Promise<void> {
   await txDone(tx);
 }
 
+const LOG_CATEGORY_PRIORITY: Record<FilteredPostRecord['category'], number> = {
+  account: 3,
+  country: 3,
+  topic: 2,
+  ragebait: 2,
+  language: 1,
+  format: 1,
+  spam_safety: 1,
+};
+
 export async function saveFilteredLog(records: FilteredPostRecord[]): Promise<void> {
   if (!records.length) return;
   const db = await openDatabase();
   const tx = db.transaction('filtered_log', 'readwrite');
   const store = tx.objectStore('filtered_log');
   for (const rec of records) {
+    const existing = await reqPromise<FilteredPostRecord | undefined>(store.get(rec.postId));
+    if (
+      existing &&
+      (LOG_CATEGORY_PRIORITY[existing.category] ?? 0) > (LOG_CATEGORY_PRIORITY[rec.category] ?? 0)
+    ) {
+      continue;
+    }
     await reqPromise(store.put(rec));
   }
   await txDone(tx);

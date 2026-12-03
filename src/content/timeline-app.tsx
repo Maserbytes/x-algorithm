@@ -7,8 +7,10 @@
  * handle-to-article indexes, manages AI/content checks asynchronously, and renders the
  * single On/Off toggle + honest status controls.
  */
+import { simpleTextHash } from '../collector/graphql-parser';
 import { PerfDiagnostics } from '../diagnostics/perf-diagnostics';
 import { evaluateDeterministicContentRules, needsSemanticContentCheck, needsSpecialContentCheck } from '../filters/filter-engine';
+import { organicPromotionReason } from '../filters/promotion';
 import { countryRuleSignature, hasLocationExclusions, relatedLocationAuthors } from '../geo/countries';
 import {
   L0BlockedAccounts,
@@ -20,7 +22,7 @@ import {
   type PreRenderFilterConfig,
 } from '../geo/country-cache';
 import { liveFilterSettings } from '../geo/feed-country-plan';
-import { neuralAiEnabled } from '../ml/ai-content';
+import { neuralAiEnabled, textForAiDetection } from '../ml/ai-content';
 import { L1_GEO_STORAGE_KEY, PREFS_KEY } from '../storage/db';
 import type { FeedSource, PostCandidate, PostFormat, PostMedia, UserPreferences } from '../types/domain';
 import { isNativeAd } from './native-ads';
@@ -61,7 +63,9 @@ const domHiddenPostIds = new Set<string>();
 const loggedCountryBlocks = new Set<string>();
 const dirtyAdCards = new Set<HTMLElement>();
 const dirtyCards = new Set<HTMLElement>();
+const domMutatedCards = new WeakSet<HTMLElement>();
 const articlesByHandle = new Map<string, Set<HTMLElement>>();
+const articlesByPostId = new Map<string, HTMLElement>();
 const seenBatchPostKeys = new Map<string, string>();
 
 const NUMERIC_ID_RE = /^\d+$/;
@@ -181,7 +185,9 @@ let filterRuleKey = '';
 let l1SentToPage = false;
 let activeSwEpoch = '';
 let lastSwL0Rev = -1;
+let lastSwL1Rev = 0;
 let lastSwPrefsRev = -1;
+let lastScrollAt = 0;
 
 let networkBlockedCount = 0;
 let domHiddenCount = 0;
@@ -219,6 +225,10 @@ interface CardState {
   geoRev: number;
   settledContent: boolean;
   authors: string[];
+  promoted: boolean;
+  unresolvedLocation: boolean;
+  extractedWithAi: boolean;
+  mediaUrls: string[];
 }
 
 interface Decision {
@@ -235,6 +245,8 @@ interface Decision {
 type AiCard = { state: CardState; applies: (article: HTMLElement, state: CardState) => boolean };
 const aiPending = { text: new Map<HTMLElement, AiCard>(), image: new Map<HTMLElement, AiCard>() };
 const aiInFlight = new Set<keyof typeof aiPending>();
+let aiScheduledTimer: number | null = null;
+let lastAiDetector: keyof typeof aiPending = 'text';
 let aiScope = 0;
 
 let cardStates = new WeakMap<HTMLElement, CardState>();
@@ -313,7 +325,17 @@ function activeSource(): FeedSource {
 }
 
 function quotedPostContainer(article: HTMLElement): HTMLElement | null {
-  return article.querySelector('[data-testid="quote"], [role="link"]:has(a[href*="/status/"] time)');
+  const explicit = article.querySelector<HTMLElement>('[data-testid="quote"]');
+  if (explicit) return explicit;
+  const links = article.querySelectorAll<HTMLElement>('[role="link"]');
+  for (let i = 0; i < links.length; i++) {
+    const candidate = links[i]!;
+    if (candidate.closest('[data-testid="card.wrapper"], [data-testid="tweetText"]')) continue;
+    if (candidate.querySelector('[data-testid="User-Name"], a[href*="/status/"] time')) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 function primaryTweetText(article: HTMLElement, quote: HTMLElement | null): HTMLElement | undefined {
@@ -328,20 +350,70 @@ function articlePhotos(article: HTMLElement, quote: HTMLElement | null): HTMLIma
 }
 
 function hasAiLabel(article: HTMLElement, quote: HTMLElement | null): boolean {
-  return Array.from(article.querySelectorAll<HTMLElement>('[aria-label], span')).some(
-    (element) =>
+  const candidates = article.querySelectorAll<HTMLElement>('[aria-label], span');
+  for (let i = 0; i < candidates.length; i++) {
+    const element = candidates[i]!;
+    const label = element.getAttribute('aria-label');
+    const raw = label ? label.trim() : element.childElementCount === 0 ? element.textContent?.trim() || '' : '';
+    if (!raw || raw.length > 24 || !/^made with ai$/i.test(raw)) continue;
+    if (
       !quote?.contains(element) &&
-      !element.closest('[data-testid="tweetText"], [data-testid="User-Name"], [data-testid="card.wrapper"]') &&
-      /^made with ai$/i.test(
-        (element.getAttribute('aria-label') || (element.childElementCount === 0 ? element.textContent : '') || '').trim(),
-      ),
-  );
+      !element.closest('[data-testid="tweetText"], [data-testid="User-Name"], [data-testid="card.wrapper"]')
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
+const RESERVED_X_PATHS = new Set([
+  'i',
+  'home',
+  'explore',
+  'notifications',
+  'messages',
+  'settings',
+  'search',
+  'compose',
+  'hashtag',
+  'tos',
+  'privacy',
+]);
+
 function quoteAuthorOf(quote: HTMLElement | null) {
-  const link = quote?.querySelector('a[href*="/status/"] time')?.closest<HTMLAnchorElement>('a');
-  const match = link?.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d+)/i);
-  return match ? { handle: match[1]!.toLowerCase(), id: match[2]! } : null;
+  if (!quote) return null;
+  const directLink =
+    quote.querySelector('a[href*="/status/"] time')?.closest<HTMLAnchorElement>('a') ??
+    Array.from(quote.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]')).find((a) => {
+      const m = a.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d+)/i);
+      return Boolean(m && !RESERVED_X_PATHS.has(m[1]!.toLowerCase()));
+    });
+  const statusMatch = directLink?.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d+)/i);
+  if (statusMatch && !RESERVED_X_PATHS.has(statusMatch[1]!.toLowerCase())) {
+    return { handle: statusMatch[1]!.toLowerCase(), id: statusMatch[2]! };
+  }
+
+  // Live X quote cards frequently wrap <time> inside a clickable <div role="link"> without <a href*="/status/">
+  const userName = quote.querySelector<HTMLElement>('[data-testid="User-Name"]');
+  if (userName) {
+    const profileAnchor = Array.from(userName.querySelectorAll<HTMLAnchorElement>('a[href^="/"]')).find((a) => {
+      const m = a.pathname.match(/^\/([a-z0-9_]{1,15})(?:\/|$)/i);
+      return Boolean(m && !RESERVED_X_PATHS.has(m[1]!.toLowerCase()));
+    });
+    const linkHandle = profileAnchor?.pathname.match(/^\/([a-z0-9_]{1,15})(?:\/|$)/i)?.[1];
+    if (linkHandle) return { handle: linkHandle.toLowerCase(), id: '' };
+
+    const handleMatch = userName.textContent?.match(/@([a-z0-9_]{1,15})\b/i);
+    if (handleMatch) return { handle: handleMatch[1]!.toLowerCase(), id: '' };
+  }
+
+  const fallbackProfile = Array.from(quote.querySelectorAll<HTMLAnchorElement>('a[href^="/"]')).find((a) => {
+    if (a.closest('[data-testid="tweetText"]')) return false;
+    const m = a.pathname.match(/^\/([a-z0-9_]{1,15})$/i);
+    return Boolean(m && !RESERVED_X_PATHS.has(m[1]!.toLowerCase()));
+  });
+  const fallbackHandle = fallbackProfile?.pathname.match(/^\/([a-z0-9_]{1,15})$/i)?.[1];
+  return fallbackHandle ? { handle: fallbackHandle.toLowerCase(), id: '' } : null;
 }
 
 function repostAuthorOf(article: HTMLElement): string | null {
@@ -458,7 +530,7 @@ function parseArticle(
       reposted: isPressed(article, 'retweet'),
       bookmarked: isPressed(article, 'bookmark'),
     },
-    textHash: hashText(text),
+    textHash: simpleTextHash(text),
     isPromoted: promoted,
   };
 }
@@ -497,6 +569,11 @@ function restoreArticle(article: HTMLElement): void {
 
 function applyDecision(article: HTMLElement, verdict: Decision): void {
   const reason = verdict.collapseReason || verdict.reasons.join(' · ');
+  const isHardCategory = Boolean(verdict.hard) || verdict.category === 'country' || verdict.category === 'account';
+  // Secondary content / AI decisions must never clear or override an active hard location/account block.
+  if (!isHardCategory && (article.hasAttribute('data-xa-hard-decision') || article.hasAttribute(LOCATION_HIDDEN))) {
+    return;
+  }
   if (verdict.keep && !verdict.collapseReason) {
     restoreArticle(article);
     return;
@@ -715,28 +792,19 @@ function updateStatusControls(): void {
   }
 }
 
-function needsBackgroundContentCheck(p: UserPreferences | null): boolean {
+function hasLocationRules(c?: UserPreferences['country']): boolean {
+  return Boolean(c && (hasLocationExclusions(c) || c.unknownPolicy === 'hide'));
+}
+
+function needsBackgroundContentCheck(p: UserPreferences | null, hasUnknownLocation = false): boolean {
   if (!p || !p.filterEnabled) return false;
   const f = p.filters;
   return Boolean(
-    f.blockedLanguages.length > 0 ||
-      f.allowedLanguages.length > 0 ||
-      !f.includeReposts ||
-      !f.includeQuotes ||
-      !f.includeReplies ||
-      !f.includeImages ||
-      !f.includeVideos ||
-      !f.includeGifs ||
-      !f.includePolls ||
-      !f.includeTextOnly ||
-      !f.includeLongForm ||
-      f.verifiedFilter !== 'all' ||
-      f.relationshipFilter !== 'all' ||
-      f.hideAdsPromotions ||
-      Object.values(f.organicPromotions ?? {}).some(Boolean) ||
+    f.relationshipFilter !== 'all' ||
       f.hideAiGeneratedContent ||
       needsSpecialContentCheck(f) ||
-      needsSemanticContentCheck(p),
+      needsSemanticContentCheck(p) ||
+      (fallbackActive && hasUnknownLocation && hasLocationRules(p.country)),
   );
 }
 
@@ -744,6 +812,14 @@ function scheduleContentFlush(delay = 80): void {
   if (!evaluatingContent && contentPending.size && contentFlushTimer == null) {
     contentFlushTimer = window.setTimeout(() => void flushContentPending(), delay);
   }
+}
+
+function scheduleAiDrain(delay = 0): void {
+  if (aiScheduledTimer != null) window.clearTimeout(aiScheduledTimer);
+  aiScheduledTimer = window.setTimeout(() => {
+    aiScheduledTimer = null;
+    drainAiContent();
+  }, delay);
 }
 
 async function flushContentPending(): Promise<void> {
@@ -760,9 +836,12 @@ async function flushContentPending(): Promise<void> {
 
   const applies = (article: HTMLElement, state: CardState) =>
     currentPrefsRev === prefsRevision &&
+    state.geoRev === geoRevision &&
     enabled &&
     onFeed &&
     article.isConnected &&
+    !article.hasAttribute('data-xa-hard-decision') &&
+    !article.hasAttribute(LOCATION_HIDDEN) &&
     cardStates.get(article) === state &&
     identityOf(article)?.id === state.post.id;
 
@@ -792,15 +871,7 @@ async function flushContentPending(): Promise<void> {
     }
     updateStatusControls();
     if (prefs?.filters.hideAiGeneratedContent && aiCandidates.length) {
-      if (isAdaptiveOverloaded()) {
-        window.setTimeout(() => {
-          if (currentPrefsRev === prefsRevision && enabled && onFeed) {
-            checkAiContent(batch, aiCandidates, applies);
-          }
-        }, 300);
-      } else {
-        checkAiContent(batch, aiCandidates, applies);
-      }
+      checkAiContent(batch, aiCandidates, applies);
     }
   } finally {
     evaluatingContent = false;
@@ -815,22 +886,42 @@ function checkAiContent(
 ): void {
   if (!prefs || !neuralAiEnabled(prefs.filters) || !candidates.length) return;
   const eligible = new Set(candidates.map((post) => post.id));
+  const waitCountry = hasLocationRules(prefs.country) && prefs.country.lookupPlatformMetadata && !isLookupPaused();
   for (const detector of ['text', 'image'] as const) {
     const pending = aiPending[detector];
     for (const [article, state] of batch) {
       if (!eligible.has(state.post.id) || !applies(article, state)) continue;
+      if (waitCountry && state.unresolvedLocation) continue;
+      if (detector === 'text' && !textForAiDetection(state.post)) continue;
       if (detector === 'image' && !state.post.formats.includes('image') && !state.post.media.some((item) => item.type === 'photo')) continue;
       pending.delete(article);
       pending.set(article, { state, applies });
     }
     while (pending.size > 24) pending.delete(pending.keys().next().value!);
-    drainAiContent(detector);
   }
+  drainAiContent();
 }
 
-function drainAiContent(detector: keyof typeof aiPending): void {
+function pickAiDetector(preferred?: keyof typeof aiPending): keyof typeof aiPending | null {
+  if (preferred && aiPending[preferred].size > 0) return preferred;
+  if (aiPending[lastAiDetector].size > 0) return lastAiDetector;
+  if (aiPending.text.size > 0) return 'text';
+  if (aiPending.image.size > 0) return 'image';
+  return null;
+}
+
+function drainAiContent(preferred?: keyof typeof aiPending): void {
+  if (!prefs || !neuralAiEnabled(prefs.filters) || !enabled || !onFeed || aiInFlight.size > 0) return;
+  const detector = pickAiDetector(preferred);
+  if (!detector) return;
+  if (lastScrollAt > 0) {
+    const sinceScroll = Date.now() - lastScrollAt;
+    if (sinceScroll < 350) {
+      scheduleAiDrain(360 - sinceScroll);
+      return;
+    }
+  }
   const pending = aiPending[detector];
-  if (!prefs || !neuralAiEnabled(prefs.filters) || !enabled || !onFeed || aiInFlight.has(detector) || !pending.size) return;
   const ranked = [...pending].flatMap(([article, work]) => {
     if (!work.applies(article, work.state)) {
       pending.delete(article);
@@ -840,10 +931,16 @@ function drainAiContent(detector: keyof typeof aiPending): void {
     const distance = Math.max(0, bounds.top - window.innerHeight, -bounds.bottom);
     return [{ article, work, distance }];
   }).sort((a, b) => a.distance - b.distance);
-  const constrained = navigator.hardwareConcurrency <= 4 || isAdaptiveOverloaded();
-  const batch = ranked.slice(0, constrained ? 4 : 8);
-  if (!batch.length) return;
+  if (!ranked.length) {
+    const next = pickAiDetector();
+    if (next) scheduleAiDrain(0);
+    return;
+  }
+  const lowMem = typeof (navigator as any).deviceMemory === 'number' && (navigator as any).deviceMemory <= 4;
+  const constrained = lowMem || navigator.hardwareConcurrency <= 4 || isAdaptiveOverloaded();
+  const batch = ranked.slice(0, constrained ? 2 : 4);
   const scope = aiScope;
+  lastAiDetector = detector;
   for (const { article } of batch) pending.delete(article);
   aiInFlight.add(detector);
   void sendBg<{ matches?: Array<{ id: string; reason: string }> }>('xalg:evaluate_ai_content', {
@@ -856,6 +953,7 @@ function drainAiContent(detector: keyof typeof aiPending): void {
       const reason = matches.get(id);
       if (reason && scope === aiScope && work.applies(article, work.state) &&
           !article.hasAttribute(LOCATION_HIDDEN) &&
+          !article.hasAttribute('data-xa-hard-decision') &&
           !(prefs?.filters.hideAdsPromotions && article.hasAttribute('data-xa-native-ad'))) {
         applyDecision(article, { id, keep: false, reasons: [reason], category: 'spam_safety', detector: 'ai', neural: true });
       }
@@ -863,11 +961,19 @@ function drainAiContent(detector: keyof typeof aiPending): void {
     updateStatusControls();
   }).finally(() => {
     aiInFlight.delete(detector);
-    if (pending.size) window.setTimeout(() => drainAiContent(detector), isAdaptiveOverloaded() ? 300 : 0);
+    const recentlyScrolling = lastScrollAt > 0 && Date.now() - lastScrollAt < 2000;
+    const delay = isAdaptiveOverloaded() && recentlyScrolling ? 250 : isAdaptiveOverloaded() ? 40 : 0;
+    if (aiPending.text.size || aiPending.image.size) {
+      scheduleAiDrain(delay);
+    }
   });
 }
 
 function cancelAiContent(): void {
+  if (aiScheduledTimer != null) {
+    window.clearTimeout(aiScheduledTimer);
+    aiScheduledTimer = null;
+  }
   aiPending.text.clear();
   aiPending.image.clear();
   const scope = `${PAGE_SESSION_ID}:${aiScope++}`;
@@ -943,24 +1049,18 @@ function evaluateSingleArticle(
 
   const { id, handle } = identity;
   const promoted = precomputedAd ?? article.hasAttribute('data-xa-native-ad');
-  const quoteCard = quotedPostContainer(article);
-  const aiLabel = Boolean(prefs?.filters.hideAiGeneratedContent && hasAiLabel(article, quoteCard));
-  const quote = quoteAuthorOf(quoteCard);
-  const repostHandle = repostAuthorOf(article);
-  const primaryId = resolveDomNumericAuthorId(handle, id, 'primary');
-  const quoteId = quote ? resolveDomNumericAuthorId(quote.handle, id, 'quote') : '';
-  const repostId = repostHandle ? resolveDomNumericAuthorId(repostHandle, id, 'repost') : '';
-  const authorText = primaryTweetText(article, quoteCard);
-  const textSample = authorText?.textContent || '';
-  const quoteText = quoteCard?.querySelector('[data-testid="tweetText"]')?.textContent?.trim() ?? '';
-  const photos = prefs && neuralAiEnabled(prefs.filters) ? articlePhotos(article, quoteCard) : undefined;
-  const mediaSignature = photos?.map((image) => image.src).join('|') ?? '';
-  const sig = `${id}|${primaryId}|${handle}|${quote?.id ?? ''}|${quoteId}|${quote?.handle ?? ''}|${repostId}|${repostHandle ?? ''}|${source}|${hashText(textSample)}|${hashText(quoteText)}|${authorText?.lang ?? ''}|${mediaSignature}|${aiLabel ? 1 : 0}|${promoted ? 1 : 0}`;
-
   const prev = cardStates.get(article);
+  const aiExtractNeeded = Boolean(prefs?.filters.hideAiGeneratedContent);
+  const domDirty =
+    !prev ||
+    domMutatedCards.delete(article) ||
+    prev.post.id !== id ||
+    prev.post.authorHandle !== handle ||
+    (aiExtractNeeded && !prev.extractedWithAi);
+
   if (
-    prev &&
-    prev.sig === sig &&
+    !domDirty &&
+    prev.promoted === promoted &&
     prev.prefsRev === prefsRevision &&
     prev.geoRev === geoRevision &&
     prev.settledContent
@@ -969,16 +1069,91 @@ function evaluateSingleArticle(
     return [];
   }
 
-  // Recycled DOM element detection
-  if (prev && (prev.post.id !== id || prev.post.authorHandle !== handle || prev.post.quotedPost?.id !== quote?.id)) {
-    queueWrite(() => restoreArticle(article));
-    indexArticleAuthors(article, [], prev.authors);
+  let post: PostCandidate;
+  let sig: string;
+  let aiLabel: boolean;
+  let mediaUrls: string[];
+
+  if (!domDirty) {
+    aiLabel = Boolean(prev.post.aiMediaDisclosed);
+    sig = prev.sig;
+    mediaUrls = prev.mediaUrls;
+    const primaryId = resolveDomNumericAuthorId(handle, id, 'primary');
+    const existingQuote = prev.post.quotedPost;
+    const quoteAuthorId = existingQuote ? resolveDomNumericAuthorId(existingQuote.authorHandle, id, 'quote') : '';
+    const existingRepost = prev.post.repostedByHandle;
+    const repostId = existingRepost ? resolveDomNumericAuthorId(existingRepost, id, 'repost') : null;
+    if (
+      prev.post.authorId === primaryId &&
+      (existingQuote?.authorId ?? '') === quoteAuthorId &&
+      prev.post.repostedById === repostId &&
+      prev.post.isPromoted === promoted &&
+      prev.post.sources[0] === source
+    ) {
+      post = prev.post;
+    } else {
+      post = {
+        ...prev.post,
+        authorId: primaryId,
+        repostedById: repostId,
+        isPromoted: promoted,
+        sources: [source],
+        quotedPost: existingQuote ? { ...existingQuote, authorId: quoteAuthorId } : null,
+      };
+    }
+    articlesByPostId.set(id, article);
+  } else {
+    const capturedMeta = capturedPostAuthors.get(id);
+    const quoteCard = quotedPostContainer(article);
+    aiLabel = Boolean(aiExtractNeeded && hasAiLabel(article, quoteCard));
+    let quote = quoteAuthorOf(quoteCard);
+    if (quote && !quote.id && capturedMeta?.quotedHandle === quote.handle && capturedMeta.quotedId) {
+      quote = { handle: quote.handle, id: capturedMeta.quotedId };
+    } else if (!quote && capturedMeta?.quotedHandle) {
+      quote = { handle: capturedMeta.quotedHandle, id: capturedMeta.quotedId ?? '' };
+    }
+
+    let repostHandle = repostAuthorOf(article);
+    if (!repostHandle && capturedMeta?.reposterHandle) {
+      const scText = article.querySelector('[data-testid="socialContext"]')?.textContent || '';
+      if (/reposted/i.test(scText)) repostHandle = capturedMeta.reposterHandle;
+    }
+
+    const primaryId = resolveDomNumericAuthorId(handle, id, 'primary');
+    const quoteId = quote ? resolveDomNumericAuthorId(quote.handle, id, 'quote') : '';
+    const repostId = repostHandle ? resolveDomNumericAuthorId(repostHandle, id, 'repost') : '';
+    const authorText = primaryTweetText(article, quoteCard);
+    const textSample = authorText?.textContent || '';
+    const quoteText = quoteCard?.querySelector('[data-testid="tweetText"]')?.textContent?.trim() ?? '';
+    const photos = prefs && neuralAiEnabled(prefs.filters) ? articlePhotos(article, quoteCard) : undefined;
+    mediaUrls = photos ? photos.map((image) => image.src) : [];
+    const mediaSignature = mediaUrls.join('|');
+    sig = `${id}|${primaryId}|${handle}|${quote?.id ?? ''}|${quoteId}|${quote?.handle ?? ''}|${repostId}|${repostHandle ?? ''}|${source}|${hashText(textSample)}|${hashText(quoteText)}|${authorText?.lang ?? ''}|${mediaSignature}|${aiLabel ? 1 : 0}|${promoted ? 1 : 0}`;
+
+    // Recycled DOM element detection
+    if (
+      prev &&
+      (prev.post.id !== id ||
+        prev.post.authorHandle !== handle ||
+        (prev.post.quotedPost?.id && quote?.id && prev.post.quotedPost.id !== quote.id) ||
+        prev.post.quotedPost?.authorHandle !== quote?.handle ||
+        prev.post.repostedByHandle !== repostHandle)
+    ) {
+      queueWrite(() => restoreArticle(article));
+      indexArticleAuthors(article, [], prev.authors);
+      if (articlesByPostId.get(prev.post.id) === article) articlesByPostId.delete(prev.post.id);
+      contentPending.delete(article);
+      aiPending.text.delete(article);
+      aiPending.image.delete(article);
+    }
+
+    post =
+      prev?.sig === sig
+        ? prev.post
+        : parseArticle(article, source, id, handle, promoted, aiLabel, quote, repostHandle, authorText, quoteText, photos ?? articlePhotos(article, quoteCard));
+    articlesByPostId.set(id, article);
   }
 
-  const post =
-    prev?.sig === sig
-      ? prev.post
-      : parseArticle(article, source, id, handle, promoted, aiLabel, quote, repostHandle, authorText, quoteText, photos ?? articlePhotos(article, quoteCard));
   const related = relatedLocationAuthors(post);
   const authors = [
     { id: post.authorId, handle: post.authorHandle },
@@ -987,25 +1162,19 @@ function evaluateSingleArticle(
   const authorHandles = authors.map((a) => a.handle);
   indexArticleAuthors(article, authorHandles, prev?.authors);
 
-  const shouldRunContent = needsBackgroundContentCheck(prefs);
-  const state: CardState = {
-    post,
-    sig,
-    prefsRev: prefsRevision,
-    geoRev: geoRevision,
-    settledContent: !shouldRunContent,
-    authors: authorHandles,
-  };
-  cardStates.set(article, state);
-
-  const deterministicExcluded = Boolean(
-    prefs &&
-      prefs.accountOverrides[post.authorHandle]?.mode !== 'whitelist_bypass' &&
-      (aiLabel || evaluateDeterministicContentRules(post, prefs).length > 0),
-  );
+  const bypassed = Boolean(prefs && prefs.accountOverrides?.[post.authorHandle]?.mode === 'whitelist_bypass');
+  const detHits =
+    prefs && !bypassed && prefs.filters.relationshipFilter === 'all'
+      ? evaluateDeterministicContentRules(post, prefs)
+      : [];
+  const promoReason = prefs && !bypassed ? organicPromotionReason(post, prefs.filters) : null;
+  const localContentReasons = [...detHits.map((h) => h.reason), ...(promoReason ? [promoReason] : [])];
+  const deterministicExcluded = Boolean(prefs && !bypassed && (aiLabel || detHits.length > 0 || Boolean(promoReason)));
 
   // Critical path: synchronous L1 + hard-filter evaluation (reads precede deferred DOM writes)
   const unknownToQueue: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' | 'stale' }> = [];
+  let unresolvedLocation = false;
+  let hardHandled = false;
   if (filterConfig && enabled) {
     const hardRes = evaluatePostPreRender(
       { id: post.id, isPromoted: post.isPromoted, authors },
@@ -1016,6 +1185,7 @@ function evaluateSingleArticle(
     );
 
     if (hardRes.unknownAuthors.length && !deterministicExcluded) {
+      unresolvedLocation = true;
       const inView = viewportVisible.has(article);
       for (const u of hardRes.unknownAuthors) {
         unknownToQueue.push({ handle: u.handle, accountId: u.id, priority: inView ? 'viewport' : 'batch' });
@@ -1032,8 +1202,10 @@ function evaluateSingleArticle(
     }
 
     if (hardRes.verdict === 'block_ad' || hardRes.verdict === 'block_account' || hardRes.verdict === 'block_country') {
-      state.settledContent = true;
+      hardHandled = true;
       contentPending.delete(article);
+      aiPending.text.delete(article);
+      aiPending.image.delete(article);
       const decision: Decision = {
         id: post.id,
         keep: false,
@@ -1065,12 +1237,11 @@ function evaluateSingleArticle(
         }
       }
       queueWrite(() => applyDecision(article, decision));
-      return unknownToQueue;
-    }
-
-    if (hardRes.verdict === 'withhold_strict') {
-      state.settledContent = true;
+    } else if (hardRes.verdict === 'withhold_strict') {
+      hardHandled = true;
       contentPending.delete(article);
+      aiPending.text.delete(article);
+      aiPending.image.delete(article);
       const decision: Decision = {
         id: post.id,
         keep: false,
@@ -1078,14 +1249,48 @@ function evaluateSingleArticle(
         category: 'country',
       };
       queueWrite(() => applyDecision(article, decision));
-      return unknownToQueue;
     }
+  }
 
-    // A country cache update can clear a hard decision without clearing a content decision.
-    if (article.hasAttribute('data-xa-hard-decision') || !shouldRunContent && article.hasAttribute(HIDDEN_ATTR) ||
-        prev?.sig !== sig && article.hasAttribute('data-xa-neural-decision')) {
-      queueWrite(() => restoreArticle(article));
-    }
+  const shouldRunContent = needsBackgroundContentCheck(prefs, unresolvedLocation);
+  const state: CardState = {
+    post,
+    sig,
+    prefsRev: prefsRevision,
+    geoRev: geoRevision,
+    settledContent: hardHandled || localContentReasons.length > 0 || !shouldRunContent,
+    authors: authorHandles,
+    promoted,
+    unresolvedLocation,
+    extractedWithAi: aiExtractNeeded,
+    mediaUrls,
+  };
+  cardStates.set(article, state);
+
+  if (hardHandled) return unknownToQueue;
+
+  if (localContentReasons.length > 0) {
+    contentPending.delete(article);
+    aiPending.text.delete(article);
+    aiPending.image.delete(article);
+    const localCat = detHits[0]?.category ?? 'spam_safety';
+    queueWrite(() =>
+      applyDecision(article, {
+        id: post.id,
+        keep: false,
+        reasons: localContentReasons,
+        category: localCat,
+      }),
+    );
+    return unknownToQueue;
+  }
+
+  if (
+    article.hasAttribute('data-xa-hard-decision') ||
+    (!shouldRunContent && article.hasAttribute(HIDDEN_ATTR)) ||
+    (prev?.sig !== sig && article.hasAttribute('data-xa-neural-decision'))
+  ) {
+    queueWrite(() => restoreArticle(article));
   }
 
   queueWrite(() => observeDwell(article, id));
@@ -1112,9 +1317,13 @@ function refreshCards(): void {
   cardStates = new WeakMap();
   contentPending.clear();
   articlesByHandle.clear();
+  articlesByPostId.clear();
   unhideAll();
   dirtyCards.clear();
-  for (const card of visibleTimelineArticles()) dirtyCards.add(card);
+  for (const card of visibleTimelineArticles()) {
+    domMutatedCards.add(card);
+    dirtyCards.add(card);
+  }
   scheduleScan();
 }
 
@@ -1359,7 +1568,10 @@ function scheduleScan(): void {
   });
 }
 
-function handleL1Updates(tuples: CompactL1Tuple[]): void {
+function handleL1Updates(tuples: CompactL1Tuple[], incomingRev?: number): void {
+  if (typeof incomingRev === 'number' && incomingRev > lastSwL1Rev) {
+    lastSwL1Rev = incomingRev;
+  }
   if (!tuples.length) return;
   const decoded = decodeL1Tuples(tuples);
   const impactedHandles = new Set<string>();
@@ -1391,9 +1603,10 @@ function handleL1Updates(tuples: CompactL1Tuple[]): void {
       }
     }
   }
-  // If an account renamed or ID changed, also check mounted cards whose resolved ID matches
-  if (impacted.size === 0 && updatedIds.size > 0) {
+  // Always check ID-matched mounted cards (e.g., renamed accounts or quoted/reposted IDs) even when handle matches exist
+  if (updatedIds.size > 0) {
     for (const article of visibleTimelineArticles()) {
+      if (impacted.has(article)) continue;
       const state = cardStates.get(article);
       if (!state) continue;
       const matchesId =
@@ -1456,12 +1669,13 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
 
   const obsTs = typeof payload.observedAt === 'number' && payload.observedAt > 0 ? payload.observedAt : Date.now();
   const newlyResolvedHandles = new Set<string>();
+  const enrichedPostIds = new Set<string>();
   const recordCapturedIdentity = (id: string | undefined | null, rawHandle: string | undefined | null, ts: number) => {
     if (!id || !rawHandle || !NUMERIC_ID_RE.test(id)) return;
     const h = rawHandle.toLowerCase();
     const l1Match = l1Cache.peek(id, h);
-    if (l1Match && l1Match.accountId === id && l1Match.handle === h) return;
-    if (registerTrustedIdentity(id, h, ts)) {
+    const changed = registerTrustedIdentity(id, h, ts);
+    if (changed || !l1Match || l1Match.accountId !== id || l1Match.handle !== h) {
       newlyResolvedHandles.add(h);
     }
   };
@@ -1477,6 +1691,7 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
     if (post.repostedByHandle) {
       recordCapturedIdentity(post.repostedById, post.repostedByHandle, obsTs);
     }
+    const prevMeta = capturedPostAuthors.get(post.id);
     const meta: CapturedPostAuthorMeta = {
       authorId: post.authorId,
       authorHandle: post.authorHandle.toLowerCase(),
@@ -1494,6 +1709,15 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
           }
         : {}),
     };
+    if (
+      prevMeta?.quotedHandle !== meta.quotedHandle ||
+      prevMeta?.quotedAuthorId !== meta.quotedAuthorId ||
+      prevMeta?.reposterHandle !== meta.reposterHandle ||
+      prevMeta?.reposterId !== meta.reposterId ||
+      prevMeta?.authorId !== meta.authorId
+    ) {
+      enrichedPostIds.add(post.id);
+    }
     capturedPostAuthors.delete(post.id);
     capturedPostAuthors.set(post.id, meta);
     if (post.quotedPost?.id && post.quotedPost.authorHandle) {
@@ -1508,7 +1732,7 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
     capturedPostAuthors.delete(capturedPostAuthors.keys().next().value!);
   }
 
-  if (newlyResolvedHandles.size && enabled && onFeed) {
+  if ((newlyResolvedHandles.size || enrichedPostIds.size) && enabled && onFeed) {
     let anyDirty = false;
     for (const h of newlyResolvedHandles) {
       const set = articlesByHandle.get(h);
@@ -1519,6 +1743,14 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
             anyDirty = true;
           }
         }
+      }
+    }
+    for (const pid of enrichedPostIds) {
+      const card = articlesByPostId.get(pid);
+      if (card?.isConnected) {
+        domMutatedCards.add(card);
+        dirtyCards.add(card);
+        anyDirty = true;
       }
     }
     if (anyDirty) scheduleScan();
@@ -1564,12 +1796,23 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
 setupPageBridgeListeners();
 registerBridgeCallbacks({
   onPrefsUpdated: applyPreferences,
-  onL1Delta: (tuples) => handleL1Updates(tuples),
+  onL1Delta: (tuples, revision) => handleL1Updates(tuples, revision),
   onL0Sync: (pairs, meta) => handleL0Sync(pairs, meta),
   onRateLimitUpdated: (until, stats) => {
+    const wasPaused = isLookupPaused();
     rateLimitedUntil = Math.max(0, until);
     if (stats) schedulerStats = stats;
     updateStatusControls();
+    if (!wasPaused && isLookupPaused() && enabled && onFeed && prefs && neuralAiEnabled(prefs.filters)) {
+      let anyWoken = false;
+      for (const card of visibleTimelineArticles()) {
+        if (cardStates.get(card)?.unresolvedLocation) {
+          dirtyCards.add(card);
+          anyWoken = true;
+        }
+      }
+      if (anyWoken) scheduleScan();
+    }
   },
   onStrictBufferStatus: (status) => {
     strictStatus = status;
@@ -1601,8 +1844,11 @@ function hydrateFastFromLocalStorage(): void {
   try {
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
       chrome.storage.local.get([PREFS_KEY, L1_GEO_STORAGE_KEY], (res) => {
-        const storedL1 = res?.[L1_GEO_STORAGE_KEY] as { tuples?: CompactL1Tuple[] } | undefined;
+        const storedL1 = res?.[L1_GEO_STORAGE_KEY] as { revision?: number; tuples?: CompactL1Tuple[] } | undefined;
         const storedPrefs = res?.[PREFS_KEY] as UserPreferences | undefined;
+        if (typeof storedL1?.revision === 'number' && storedL1.revision > lastSwL1Rev) {
+          lastSwL1Rev = storedL1.revision;
+        }
         const hasStoredTuples = Array.isArray(storedL1?.tuples) && storedL1.tuples.length > 0;
         if (hasStoredTuples) {
           l1Cache.hydrate(decodeL1Tuples(storedL1!.tuples!));
@@ -1642,6 +1888,7 @@ function bootstrapFromBackground(): void {
     l0Pairs?: Array<[string, string]>;
     swEpoch?: string;
     l0Revision?: number;
+    l1Revision?: number;
     prefsRevision?: number;
     ruleSig?: string;
     rateLimitedUntil?: number;
@@ -1650,16 +1897,22 @@ function bootstrapFromBackground(): void {
     if (res.ok) {
       rateLimitedUntil = Number(res.rateLimitedUntil) || 0;
       schedulerStats = res.schedulerStats || null;
+      if (typeof res.l1Revision === 'number' && res.l1Revision > lastSwL1Rev) {
+        lastSwL1Rev = res.l1Revision;
+      }
     }
     if (res.ok && res.prefs) {
       bootstrapRetryCount = 0;
       const cfg = extractPreRenderConfig(res.prefs, prefsRevision);
       const ruleSig = res.ruleSig || countryRuleSignature(res.prefs.country);
-      if (res.tuples?.length) {
-        l1Cache.hydrate(decodeL1Tuples(res.tuples));
+      const hadEarlyPrefs = Boolean(prefs);
+      const hasNewTuples = Boolean(res.tuples?.length);
+      if (hasNewTuples) {
+        l1Cache.hydrate(decodeL1Tuples(res.tuples!));
       }
       const sameEpoch = Boolean(res.swEpoch && activeSwEpoch && res.swEpoch === activeSwEpoch);
       const staleBoot = sameEpoch && typeof res.l0Revision === 'number' && res.l0Revision < lastSwL0Rev;
+      const hasNewL0 = Boolean(Array.isArray(res.l0Pairs) && res.l0Pairs.length > 0 && !staleBoot);
       if (Array.isArray(res.l0Pairs) && !staleBoot) {
         if (res.swEpoch && res.swEpoch !== activeSwEpoch) {
           activeSwEpoch = res.swEpoch;
@@ -1685,6 +1938,10 @@ function bootstrapFromBackground(): void {
         },
       );
       applyPreferences(res.prefs);
+      if (hadEarlyPrefs && (hasNewTuples || hasNewL0)) {
+        geoRevision++;
+        for (const card of visibleTimelineArticles()) dirtyCards.add(card);
+      }
       scheduleScan();
       return;
     }
@@ -1720,12 +1977,20 @@ function attachTimelineObserver(): void {
 
     const changed = new Set<HTMLElement>();
     const targets = ARTICLE + ', ' + AD_WIDGET;
-    const collect = (node: Node, includeChildren: boolean) => {
+    const collect = (node: Node, includeChildren: boolean, markDomMutated = false) => {
       const element = node instanceof Element ? node : node.parentElement;
       if (!element) return;
       const owner = element.closest<HTMLElement>(targets);
-      if (owner) changed.add(owner);
-      if (includeChildren) element.querySelectorAll<HTMLElement>(targets).forEach((card) => changed.add(card));
+      if (owner) {
+        changed.add(owner);
+        if (markDomMutated) domMutatedCards.add(owner);
+      }
+      if (includeChildren) {
+        element.querySelectorAll<HTMLElement>(targets).forEach((card) => {
+          changed.add(card);
+          if (markDomMutated) domMutatedCards.add(card);
+        });
+      }
     };
 
     let tabSwitched = false;
@@ -1734,17 +1999,23 @@ function attachTimelineObserver(): void {
         if (record.attributeName === 'aria-selected' && record.target instanceof Element && record.target.matches('[role="tab"]')) {
           tabSwitched = true;
         } else if (record.attributeName === 'href') {
-          collect(record.target, false);
+          collect(record.target, false, true);
         }
         continue;
       }
-      collect(record.target, false);
+      collect(record.target, false, true);
       for (const node of record.removedNodes) {
         if (!(node instanceof Element) || node.isConnected) continue;
         const detached = node.matches(ARTICLE) ? [node as HTMLElement] : node.querySelectorAll<HTMLElement>(ARTICLE);
         for (const card of detached) {
           const prev = cardStates.get(card);
-          if (prev) indexArticleAuthors(card, [], prev.authors);
+          if (prev) {
+            indexArticleAuthors(card, [], prev.authors);
+            if (articlesByPostId.get(prev.post.id) === card) articlesByPostId.delete(prev.post.id);
+          }
+          contentPending.delete(card);
+          aiPending.text.delete(card);
+          aiPending.image.delete(card);
           if (dwellObserver) {
             dwellObserver.unobserve(card);
             dwellIds.delete(card);
@@ -1753,7 +2024,7 @@ function attachTimelineObserver(): void {
         }
       }
       for (const node of record.addedNodes) {
-        if (node instanceof Element) collect(node, true);
+        if (node instanceof Element) collect(node, true, true);
       }
     }
 
@@ -1785,12 +2056,18 @@ function bootstrap(): void {
   attachNativeInteractionObserver(() => prefs, identityOf);
   window.addEventListener('popstate', scheduleScan);
   window.addEventListener('pageshow', scheduleScan);
+  window.addEventListener('scroll', () => {
+    lastScrollAt = Date.now();
+  }, { passive: true });
   document.addEventListener('load', (event) => {
     if (!enabled || !onFeed || !prefs || !neuralAiEnabled(prefs.filters)) return;
     const image = event.target;
     if (!(image instanceof HTMLImageElement) || !image.src.startsWith('https://pbs.twimg.com/media/')) return;
     const card = image.closest<HTMLElement>(ARTICLE);
-    if (!card) return;
+    if (!card || card.hasAttribute('data-xa-hard-decision') || card.hasAttribute(LOCATION_HIDDEN)) return;
+    const prev = cardStates.get(card);
+    if (prev && prev.extractedWithAi && prev.mediaUrls.includes(image.src)) return;
+    domMutatedCards.add(card);
     dirtyCards.add(card);
     scheduleScan();
   }, true);
@@ -1809,10 +2086,33 @@ function bootstrap(): void {
       if (changes[PREFS_KEY]?.newValue) {
         applyPreferences(changes[PREFS_KEY].newValue as UserPreferences);
       }
-      const l1Change = changes[L1_GEO_STORAGE_KEY]?.newValue as { tuples?: CompactL1Tuple[] } | undefined;
+      const l1Change = changes[L1_GEO_STORAGE_KEY]?.newValue as { revision?: number; tuples?: CompactL1Tuple[] } | undefined;
       if (Array.isArray(l1Change?.tuples)) {
-        sendL1DeltaToPage(l1Change.tuples);
-        handleL1Updates(l1Change.tuples);
+        const incomingRev = Number(l1Change.revision) || 0;
+        if (incomingRev > 0 && incomingRev <= lastSwL1Rev) return;
+        const decoded = decodeL1Tuples(l1Change.tuples);
+        const changedTuples: CompactL1Tuple[] = [];
+        for (let i = 0; i < l1Change.tuples.length; i++) {
+          const entry = decoded[i]!;
+          const existing = l1Cache.peek(entry.accountId, entry.handle);
+          if (
+            !existing ||
+            existing.accountId !== entry.accountId ||
+            existing.handle !== entry.handle ||
+            existing.code !== entry.code ||
+            existing.provenance !== entry.provenance ||
+            existing.updatedAt !== entry.updatedAt ||
+            existing.negativeUntil !== entry.negativeUntil ||
+            existing.locationAccurate !== entry.locationAccurate
+          ) {
+            changedTuples.push(l1Change.tuples[i]!);
+          }
+        }
+        if (incomingRev > lastSwL1Rev) lastSwL1Rev = incomingRev;
+        if (changedTuples.length) {
+          sendL1DeltaToPage(changedTuples);
+          handleL1Updates(changedTuples, incomingRev);
+        }
       }
     });
   }

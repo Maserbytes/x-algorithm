@@ -527,15 +527,44 @@ export function transformTimelinePayload(params: {
   };
 
   const removePaid = effectiveConfig.filterEnabled && effectiveConfig.hideAdsPromotions;
-  const filterModuleItems = (items: any[], parentPromoted: boolean) => {
+  const filterModuleItems = (items: any[], parentPromoted: boolean): { kept: any[]; modified: boolean } => {
     const kept: any[] = [];
     let modified = false;
     for (const item of items) {
-      const promoted = parentPromoted || Boolean(item?.item?.promotedMetadata || item?.promotedMetadata);
+      const promoted =
+        parentPromoted ||
+        Boolean(item?.item?.promotedMetadata || item?.item?.content?.promotedMetadata || item?.promotedMetadata);
       const itemContent = resolveModItemContent(item);
       if (!itemContent) {
-        if (removePaid && promoted) modified = true;
-        else kept.push(item);
+        if (Array.isArray(item?.item?.items)) {
+          const nested = filterModuleItems(item.item.items, promoted);
+          if (nested.modified) {
+            modified = true;
+            if (nested.kept.length) kept.push({ ...item, item: { ...item.item, items: nested.kept } });
+          } else {
+            kept.push(item);
+          }
+        } else if (Array.isArray(item?.items)) {
+          const nested = filterModuleItems(item.items, promoted);
+          if (nested.modified) {
+            modified = true;
+            if (nested.kept.length) kept.push({ ...item, items: nested.kept });
+          } else {
+            kept.push(item);
+          }
+        } else if (Array.isArray(item?.content?.items)) {
+          const nested = filterModuleItems(item.content.items, promoted);
+          if (nested.modified) {
+            modified = true;
+            if (nested.kept.length) kept.push({ ...item, content: { ...item.content, items: nested.kept } });
+          } else {
+            kept.push(item);
+          }
+        } else if (removePaid && promoted) {
+          modified = true;
+        } else {
+          kept.push(item);
+        }
         continue;
       }
       const { verdict, meta } = evaluateItemContent(itemContent, promoted);

@@ -38,7 +38,7 @@ function safeInt(val: unknown): number | null {
   return null;
 }
 
-function simpleTextHash(text: string): string {
+export function simpleTextHash(text: string): string {
   const normalized = text
     .toLowerCase()
     .replace(/https?:\/\/\S+/g, '')
