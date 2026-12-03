@@ -81,11 +81,12 @@ describe('Semantic Topic Intelligence & Ragebait Classification', () => {
   });
 
   it('discovers emerging topic clusters dynamically with c-TF-IDF labels', () => {
+    const createdAt = Date.now() - 1_800_000;
     const posts = [
-      makePost('c1', 'Artemis lunar lander telemetry check passed orbit burn #artemis'),
-      makePost('c2', 'Artemis lunar lander solar array deployed smoothly after orbit burn'),
-      makePost('c3', 'Live stream from Artemis lunar lander orbit trajectory confirmed'),
-      makePost('c4', 'Fresh sourdough recipe with 78% hydration and rye starter'),
+      makePost('c1', 'Artemis lunar lander telemetry check passed orbit burn #artemis', { createdAt }),
+      makePost('c2', 'Artemis lunar lander solar array deployed smoothly after orbit burn', { createdAt: createdAt - 1000 }),
+      makePost('c3', 'Live stream from Artemis lunar lander orbit trajectory confirmed', { createdAt: createdAt - 2000 }),
+      makePost('c4', 'Fresh sourdough recipe with 78% hydration and rye starter', { createdAt: createdAt - 3000 }),
     ];
     const vecs = new Map(posts.map((p) => [p.id, encodeLocalSemanticVector(p.text)]));
     const clusters = discoverEmergingClusters({ posts, vectorsByPostId: vecs, minClusterSize: 3 });

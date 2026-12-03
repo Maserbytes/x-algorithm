@@ -134,7 +134,8 @@ try {
   rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 }
 
-const cold = await launchExtensionHarness(root, { batchesByOp: {}, aboutResponses: {} });
+// Playwright's offline setting does not always reach the extension's offscreen Worker.
+const cold = await launchExtensionHarness(root, { batchesByOp: {}, aboutResponses: {}, blockModelDownloads: true });
 try {
   await cold.setPreferences({ filters: { hideAiGeneratedContent: true } });
   await cold.context.setOffline(true);

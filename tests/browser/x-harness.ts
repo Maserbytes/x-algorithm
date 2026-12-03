@@ -680,6 +680,7 @@ export interface HarnessServerConfig {
   htmlOptions?: Parameters<typeof buildMockXHtml>[0];
   userDataDir?: string;
   preserveUserDataDir?: boolean;
+  blockModelDownloads?: boolean;
 }
 
 export async function launchExtensionHarness(
@@ -706,6 +707,9 @@ export async function launchExtensionHarness(
     '--no-first-run',
     '--no-default-browser-check',
   ];
+  if (config.blockModelDownloads) {
+    args.push('--no-proxy-server', '--host-resolver-rules=MAP huggingface.co ~NOTFOUND');
+  }
   if (extensionDir) {
     args.push(`--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`);
   }
