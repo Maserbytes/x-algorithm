@@ -58,6 +58,19 @@ describe('offscreen model residency', () => {
     expect(next).toHaveBeenCalledOnce();
   });
 
+  it('measures actual wait before dispatch, not elapsed inference time', async () => {
+    const { instances, detect } = await setup();
+    const first = detect('image');
+    const second = detect('text');
+    const worker = instances[0]!;
+    vi.advanceTimersByTime(120);
+    worker.finish(0);
+    vi.advanceTimersByTime(110);
+    worker.finish(1);
+    expect(first).toHaveBeenCalledWith(expect.objectContaining({ queueWaitMs: 0 }));
+    expect(second).toHaveBeenCalledWith(expect.objectContaining({ queueWaitMs: 120 }));
+  });
+
   it('terminates a released worker that remains idle without sending another release', async () => {
     const { instances, detect } = await setup();
     detect('image');

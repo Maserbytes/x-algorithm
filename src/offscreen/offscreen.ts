@@ -7,6 +7,7 @@ type Job = {
   payload: Payload;
   enqueuedAt: number;
   deadline: number;
+  startedAt?: number;
   respond(response: unknown): void;
 };
 
@@ -65,6 +66,7 @@ function dispatch(): void {
       job.respond({ ok: false, status: 'failed', error: 'AI detector is recovering from a timeout' });
       continue;
     }
+    job.startedAt = Date.now();
     active = job;
     try {
       if (!worker) {
@@ -73,11 +75,13 @@ function dispatch(): void {
         activeDetector = undefined;
         instance.onmessage = (event) => {
           if (worker !== instance || typeof event.data?.id !== 'string') return;
+          const current = active;
           if (event.data.id === idleReleaseId) {
             workerReleased = event.data.ok === true;
             finish(event.data, !workerReleased);
-          } else if (event.data.id === active?.id) {
-            finish(event.data);
+          } else if (current && event.data.id === current.id) {
+            const queueWaitMs = Math.max(0, (current.startedAt ?? current.enqueuedAt) - current.enqueuedAt);
+            finish(current.payload.type === 'detect_ai' ? { ...event.data, queueWaitMs } : event.data);
           }
         };
         instance.onerror = () => {

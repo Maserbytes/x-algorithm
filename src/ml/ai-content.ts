@@ -13,7 +13,33 @@ export type AiDetectionResult = {
   inferences: number;
   modelLoadMs: number;
   inferenceMs: number;
+  imageLoadMs: number;
 };
+
+export type AiBatchTiming = {
+  queueWaitMs: number;
+  modelLoadMs: number;
+  imageLoadMs: number;
+  inferenceMs: number;
+};
+
+export function retainLastAiTiming(
+  previous: AiBatchTiming | undefined, result: AiDetectionResult, queueWaitMs: number,
+): AiBatchTiming | undefined {
+  if (!result.inferences && !result.modelLoadMs && !result.inferenceMs && !queueWaitMs) return previous;
+  return { queueWaitMs, modelLoadMs: result.modelLoadMs, imageLoadMs: result.imageLoadMs, inferenceMs: result.inferenceMs };
+}
+
+export function describeAiTiming(kind: AiDetectorKind, timing: AiBatchTiming): string {
+  const duration = (ms: number) => ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : Math.round(ms) + ' ms';
+  const steps = [
+    'queue ' + duration(timing.queueWaitMs),
+    'model load ' + duration(timing.modelLoadMs),
+  ];
+  if (kind === 'image') steps.push('fetch & decode ' + duration(timing.imageLoadMs));
+  steps.push('preprocess & run ' + duration(Math.max(0, timing.inferenceMs - timing.imageLoadMs)));
+  return steps.join(' · ');
+}
 
 export const AI_MODELS_META = {
   text: {

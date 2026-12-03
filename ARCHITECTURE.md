@@ -77,3 +77,7 @@ X native React virtualizer renders clean feed
 2. **Turning filtering off after pre-render removal**: Posts removed from GraphQL responses before React rendered them cannot be restored via CSS alone; toggling filtering off immediately restores DOM-hidden posts and offers a one-click `"Reload feed"` pill to fetch an unfiltered timeline.
 3. **X GraphQL API changes**: X periodically rotates query IDs or required feature flags; query IDs are dynamically discovered from live requests/bundles with fallback constants.
 4. **Edge on Android**: Verified via mobile-sized (`390x844`) Chromium emulation with 4x CPU throttling and slow network; physical Android device testing was not available in this environment.
+
+### Neural timing diagnostics
+
+When developer diagnostics are enabled, Filters shows the last measured batch for each neural detector: offscreen queue wait, model initialization, image fetch/decode, and the remaining preprocessing/model run time. Figures are batch totals, not per-image means. A cache-only request leaves the displayed timing alone. Timings live in service-worker memory and do not add stored text, image bytes, URLs, or identifiers. Image jobs cancel between decode and inference if the requesting card becomes stale.

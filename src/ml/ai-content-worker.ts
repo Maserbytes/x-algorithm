@@ -10,7 +10,10 @@ import {
 export type { AiDetectionResult, AiDetectorKind, AiInput, AiOutcome } from './ai-content';
 
 type Score = { label: string; score: number };
-type Detector = { classify(value: string): Promise<Score[]>; dispose(): Promise<unknown> };
+type Detector = {
+  classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void): Promise<Score[] | null>;
+  dispose(): Promise<unknown>;
+};
 let active: { kind: AiDetectorKind; detector: Detector } | undefined;
 const failures = new Map<AiDetectorKind, number>();
 
@@ -26,7 +29,7 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
   await releaseAiModel();
   const model = AI_MODELS_META[kind];
   try {
-    const { env, pipeline } = await import('@huggingface/transformers');
+    const { env, pipeline, RawImage } = await import('@huggingface/transformers');
     env.allowLocalModels = false;
     env.useBrowserCache = true;
     if (env.backends.onnx.wasm) {
@@ -47,7 +50,13 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
         revision: model.revision, dtype: model.dtype, device: 'wasm',
       });
       detector = {
-        classify: async (value) => await classifier(value, { top_k: 2 }) as Score[],
+        classify: async (value, isObsolete, onImageLoad) => {
+          const started = performance.now();
+          const image = await RawImage.read(value).finally(() => onImageLoad(performance.now() - started));
+          // When a user scrolls away while an image downloads, skip the costly
+          // session run. The pipeline consumes this exact same decoded image.
+          return isObsolete() ? null : await classifier(image, { top_k: 2 }) as Score[];
+        },
         dispose: () => classifier.dispose(),
       };
     }
@@ -63,7 +72,7 @@ export async function detectAiBatch(
   kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string,
 ): Promise<AiDetectionResult> {
   const model = AI_MODELS_META[kind];
-  const result: AiDetectionResult = { outcomes: [], cacheHits: 0, inferences: 0, modelLoadMs: 0, inferenceMs: 0 };
+  const result: AiDetectionResult = { outcomes: [], cacheHits: 0, inferences: 0, modelLoadMs: 0, inferenceMs: 0, imageLoadMs: 0 };
   const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
   const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value)] as const)));
   const cached = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
@@ -104,7 +113,11 @@ export async function detectAiBatch(
         }
         const started = performance.now();
         try {
-          const scores = await detector.classify(value);
+          const scores = await detector.classify(value, isObsolete, (ms) => { result.imageLoadMs += ms; });
+          if (scores === null) {
+            incomplete ??= 'deferred';
+            continue;
+          }
           score = scores.find((entry) => entry.label.toLowerCase() === model.label)?.score;
           if (score === undefined || !Number.isFinite(score) || score < 0 || score > 1) {
             throw new Error('Missing expected AI classification score');

@@ -149,3 +149,28 @@ describe('Semantic Topic Intelligence & Ragebait Classification', () => {
     expect(satAnalysis.ragebait.triggeredCategories.length).toBe(0);
   });
 });
+
+it('does not reclassify explicitly friendly mutual banter as provocation', () => {
+  const prefs = createDefaultPreferences();
+  prefs.ragebait.globalSensitivity = 100;
+  prefs.ragebait.preserveSatireAndCriticism = true;
+  for (const rule of Object.values(prefs.ragebait.categories)) {
+    rule.sensitivity = 100;
+    rule.action = 'collapse';
+  }
+  const examine = (text: string, isMutual: boolean) => analyzePostLocally({
+    post: makePost('banter', text, { kind: 'reply', isMutual }),
+    prefs, customInterestVecs: [], clusters: [], recentHashCounts: new Map(),
+    authorRecentRagebaitCount: 0,
+  }).ragebait;
+
+  const jab = "Love you bestie. You're an idiot, stay mad!";
+  expect(examine(jab, true).triggeredCategories).toHaveLength(0);
+  expect(examine(jab, false).triggeredCategories).toContain('personal_attacks');
+  expect(examine("Love you bestie, but anyone who disagrees is stupid. Stay mad, repost if you agree!", true)
+    .triggeredCategories).toContain('potential_ragebait');
+  expect(examine("Love you bestie. Comment YES and I'll DM you!", true)
+    .triggeredCategories).toContain('spam_engagement_prompts');
+  prefs.ragebait.preserveSatireAndCriticism = false;
+  expect(examine(jab, true).triggeredCategories).toContain('potential_ragebait');
+});

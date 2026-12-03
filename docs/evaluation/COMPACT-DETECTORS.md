@@ -39,3 +39,13 @@ Use `gpttrace` for the one-logit GPTTrace model and an actual processor director
 At the deployed threshold (0.96), both versions of Tamarillo flagged the **same one genuine photo**, only after JPEG recompression. Lowering the threshold to recover recall failed the fresh negative check. PE-Core Tiny was fast but caught almost nothing at the matched threshold. PE-Core Small passed the small negative check but did not improve recall under recompression. GPTTrace caught considerably more generated images but failed the independent false-positive gate and was slower than the current model in this cloud runtime. No candidate is ready to ship.
 
 Exploratory follow-up, not an independent result: GPTTrace at **0.995** caught **37/56** original and **18/56** recompressed generated examples and flagged none of these 45 human sources. This cutoff was selected after inspecting those scores; freeze it for a fresh, disjoint controls run before drawing any conclusion. Also freeze the exploratory two-view option (both scores at least 0.90), which found 28/56 original-plus-JPEG positives and zero negatives on these already-inspected cases; it costs a second inference and is not a production suggestion yet.
+
+### Fresh check of frozen exploratory thresholds
+
+The separate `image-second-controls.json` contains 35 additional licensed Commons originals: 10 flowers, 10 streets, 10 software screenshots, and five animals. They are disjoint from the selection and calibration cohorts. Each was tested as retrieved and with the same JPEG transform; creator and license are listed per row.
+
+- GPTTrace single pass at **0.995**: **0/35** new genuine sources flagged in either version (maximum score 0.9912). On the earlier positive cohort this cutoff caught 37/56 originals and 18/56 JPEG encodings. Those positive results informed the cutoff; they are **not** independent validation.
+- GPTTrace two-view rule at **0.90 in both views**: **1/35** genuine sources flagged, so it fails this control set despite doubling inference work.
+- Tamarillo INT8 at the current threshold **0.96**: **2/35** genuine sources flagged by one view (none by both). This additional cohort was not run with FP32; the INT8 result must not be imputed to the current shipping model.
+
+Keep GPTTrace at 0.995 as a research candidate, not a default or browser-verified release. Its smaller file and recall are promising, but CPU kernel latency was ~1.13 s on the cloud, zero errors in 35 controls does not establish a low real-world false-positive rate, and qualified browser integration requires its own tests and license notices.

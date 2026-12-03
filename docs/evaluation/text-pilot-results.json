@@ -1,0 +1,171 @@
+{
+  "baseline": {
+    "sha256": "a1ff8a917090467375ceaf47667459e431217d5691df463c57b7194624f3ff79",
+    "modelBytes": 125855418,
+    "modelType": "roberta",
+    "maxTokens": null,
+    "sessionMs": 1840.058321,
+    "tokenizerMs": 256.52353100000005,
+    "threshold": 0.98,
+    "processPeakRssKiB": 888004,
+    "ineligible": 0,
+    "firstInferenceMs": 430.0440590000003,
+    "warmMedianMs": 1612.2684379999992,
+    "warmP95Ms": 3194.9942669999873,
+    "medianTokens": 322.5,
+    "maximumTokens": 512,
+    "groups": {
+      "ai_generated_2026-09-29": {
+        "total": 56,
+        "flagged": 24,
+        "label": "ai"
+      },
+      "human_literature_publicdomain": {
+        "total": 20,
+        "flagged": 0,
+        "label": "human"
+      },
+      "human_pmc_ccby_nonanglophone": {
+        "total": 20,
+        "flagged": 0,
+        "label": "human"
+      },
+      "human_wikipedia_pre2022": {
+        "total": 20,
+        "flagged": 0,
+        "label": "human"
+      }
+    }
+  },
+  "candidates": {
+    "text-tiny": {
+      "sha256": "8d340b157e6d04f55b50571fbb80b0d83124bc3b9ec2c3a60427ce899d1c7485",
+      "modelBytes": 70426604,
+      "modelType": "modernbert",
+      "maxTokens": null,
+      "sessionMs": 1446.041161,
+      "tokenizerMs": 239.11190299999998,
+      "threshold": 0.98,
+      "processPeakRssKiB": 724764,
+      "ineligible": 0,
+      "firstInferenceMs": 155.51542500000005,
+      "warmMedianMs": 491.37254199999734,
+      "warmP95Ms": 837.5944040000031,
+      "medianTokens": 312.5,
+      "maximumTokens": 687,
+      "groups": {
+        "ai_generated_2026-09-29": {
+          "total": 56,
+          "flagged": 4,
+          "label": "ai"
+        },
+        "human_literature_publicdomain": {
+          "total": 20,
+          "flagged": 0,
+          "label": "human"
+        },
+        "human_pmc_ccby_nonanglophone": {
+          "total": 20,
+          "flagged": 0,
+          "label": "human"
+        },
+        "human_wikipedia_pre2022": {
+          "total": 20,
+          "flagged": 0,
+          "label": "human"
+        }
+      },
+      "newlyFlagged": {
+        "human": 0,
+        "ai": 0
+      },
+      "noLongerFlaggedAI": 20
+    },
+    "text-cap-192": {
+      "sha256": "a1ff8a917090467375ceaf47667459e431217d5691df463c57b7194624f3ff79",
+      "modelBytes": 125855418,
+      "modelType": "roberta",
+      "maxTokens": 192,
+      "sessionMs": 903.824674,
+      "tokenizerMs": 208.300655,
+      "threshold": 0.98,
+      "processPeakRssKiB": 895940,
+      "ineligible": 0,
+      "firstInferenceMs": 615.7977350000001,
+      "warmMedianMs": 1067.7809810000035,
+      "warmP95Ms": 1803.9452259999962,
+      "medianTokens": 192.0,
+      "maximumTokens": 192,
+      "groups": {
+        "ai_generated_2026-09-29": {
+          "total": 56,
+          "flagged": 15,
+          "label": "ai"
+        },
+        "human_literature_publicdomain": {
+          "total": 20,
+          "flagged": 0,
+          "label": "human"
+        },
+        "human_pmc_ccby_nonanglophone": {
+          "total": 20,
+          "flagged": 0,
+          "label": "human"
+        },
+        "human_wikipedia_pre2022": {
+          "total": 20,
+          "flagged": 0,
+          "label": "human"
+        }
+      },
+      "newlyFlagged": {
+        "human": 0,
+        "ai": 1
+      },
+      "noLongerFlaggedAI": 10
+    },
+    "text-cap-256": {
+      "sha256": "a1ff8a917090467375ceaf47667459e431217d5691df463c57b7194624f3ff79",
+      "modelBytes": 125855418,
+      "modelType": "roberta",
+      "maxTokens": 256,
+      "sessionMs": 790.003569,
+      "tokenizerMs": 118.86294700000008,
+      "threshold": 0.98,
+      "processPeakRssKiB": 903392,
+      "ineligible": 0,
+      "firstInferenceMs": 532.147592,
+      "warmMedianMs": 1238.6702899999946,
+      "warmP95Ms": 2357.6147379999893,
+      "medianTokens": 256.0,
+      "maximumTokens": 256,
+      "groups": {
+        "ai_generated_2026-09-29": {
+          "total": 56,
+          "flagged": 14,
+          "label": "ai"
+        },
+        "human_literature_publicdomain": {
+          "total": 20,
+          "flagged": 0,
+          "label": "human"
+        },
+        "human_pmc_ccby_nonanglophone": {
+          "total": 20,
+          "flagged": 0,
+          "label": "human"
+        },
+        "human_wikipedia_pre2022": {
+          "total": 20,
+          "flagged": 0,
+          "label": "human"
+        }
+      },
+      "newlyFlagged": {
+        "human": 0,
+        "ai": 0
+      },
+      "noLongerFlaggedAI": 10
+    }
+  }
+}

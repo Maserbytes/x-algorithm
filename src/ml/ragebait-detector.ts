@@ -255,9 +255,13 @@ export function assessRagebait(params: {
   const mutualBanter = (post.isMutual === true || post.isFollowing === true && post.isFollowedBy === true) &&
     sharedJoke && !disagreementAttack && !circulationBait;
   const hostile = (directAttack || vagueAttack && targeted && taunt) && !mutualBanter;
-  const provocation = (taunt && (disagreementAttack || directAttack || circulationBait)) ||
-    (disagreementAttack && circulationBait);
-  const repeatedProvocation = recentHashCount >= 3 && (taunt || disagreementAttack || circulationBait);
+  // Do not let the generic provocation categories undo the explicit mutual
+  // banter decision. Disagreement attacks and calls to amplify already make
+  // mutualBanter false, even when the author uses friendly wording.
+  const protectedBanter = mutualBanter && settings.preserveSatireAndCriticism !== false;
+  const provocation = !protectedBanter && ((taunt && (disagreementAttack || directAttack || circulationBait)) ||
+    (disagreementAttack && circulationBait));
+  const repeatedProvocation = !protectedBanter && recentHashCount >= 3 && (taunt || disagreementAttack || circulationBait);
   const controversy = /\b(?:election|government|senat(?:e|or)|parliament|politic\w*|polic(?:y|ies)|vote|party|parties)\b/i.test(text);
   const fandom = /\b(?:fans?|fanbases?|fanboys?|fandoms?|stans?|supporters?)\b/i.test(text);
   const persuasion = /\b(?:rage[- ]?share|boycott\b.{0,40}\bnow|if you don'?t (?:repost|share)|make (?:them|everyone) (?:angry|furious))\b/i.test(text);

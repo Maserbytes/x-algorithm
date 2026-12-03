@@ -1,0 +1,18 @@
+{
+  "gpttrace": {
+    "sha256": "9eeafb1e166965d02071f276effe2e054162908e9ff2896fd557a6768ca5e452",
+    "unique_controls": 35,
+    "any_at_0_995": 0,
+    "both_at_0_90": 1,
+    "any_at_0_96": 1,
+    "max_score": 0.9911530588683386
+  },
+  "int8": {
+    "sha256": "d0eced92c7be57954e8ec3258b86f9f85218e3ee7b4d72e66e16a2022bd57724",
+    "unique_controls": 35,
+    "any_at_0_995": 0,
+    "both_at_0_90": 2,
+    "any_at_0_96": 2,
+    "max_score": 0.9904535716993024
+  }
+}

@@ -6,6 +6,8 @@ import {
   neuralAiEnabled,
   photosForAiDetection,
   resolveCachedAiOutcomes,
+  retainLastAiTiming,
+  type AiBatchTiming,
   textForAiDetection,
   type AiDetectionResult,
   type AiDetectorKind,
@@ -112,7 +114,7 @@ import type {
 let prefsCache: UserPreferences | null = null;
 let offscreenCreating: Promise<void> | null = null;
 const cancelledAiOwners = new Set<string>();
-const aiStatus: Partial<Record<AiDetectorKind, { state: string; cacheHits?: number; inferences?: number; modelLoadMs?: number; inferenceMs?: number }>> = {};
+const aiStatus: Partial<Record<AiDetectorKind, { state: string; cacheHits?: number; inferences?: number; modelLoadMs?: number; inferenceMs?: number; imageLoadMs?: number; queueWaitMs?: number; lastTiming?: AiBatchTiming }>> = {};
 const observedCopies = new Map<string, Set<string>>();
 let recentContentFeedback: ReturnType<typeof getRecentContentFeedback> | undefined;
 let rateLimitedUntil = 0;
@@ -1729,6 +1731,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (cancelledAiOwners.has(owner)) return { ok: true, matches: [] };
 
       let raw: AiDetectionResult;
+      let queueWaitMs = 0;
       if (uncachedItems.length === 0) {
         raw = {
           outcomes: items.map((item) => ({ id: item.id, outcome: resolvedOutcomes.get(item.id)! })),
@@ -1736,6 +1739,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           inferences: 0,
           modelLoadMs: 0,
           inferenceMs: 0,
+          imageLoadMs: 0,
         };
       } else {
         aiStatus[kind] = { ...aiStatus[kind], state: 'checking' };
@@ -1752,6 +1756,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return { ok: false, matches: [], status: state, error: result?.error };
         }
         const workerRes = result.result as AiDetectionResult;
+        queueWaitMs = typeof result.queueWaitMs === 'number' && Number.isFinite(result.queueWaitMs) ? result.queueWaitMs : 0;
         const workerOutcomes = new Map(workerRes.outcomes.map((row) => [row.id, row.outcome]));
         raw = {
           outcomes: items.map((item) => ({
@@ -1762,6 +1767,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           inferences: workerRes.inferences,
           modelLoadMs: workerRes.modelLoadMs,
           inferenceMs: workerRes.inferenceMs,
+          imageLoadMs: workerRes.imageLoadMs ?? 0,
         };
       }
 
@@ -1773,6 +1779,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         inferences: (aiStatus[kind]?.inferences ?? 0) + raw.inferences,
         modelLoadMs: raw.modelLoadMs,
         inferenceMs: raw.inferenceMs,
+        imageLoadMs: raw.imageLoadMs,
+        queueWaitMs,
+        lastTiming: retainLastAiTiming(aiStatus[kind]?.lastTiming, raw, queueWaitMs),
       };
       const latestPrefs = await getPrefs();
       if (cancelledAiOwners.has(owner) || !latestPrefs.filterEnabled || !neuralAiEnabled(latestPrefs.filters)) {
