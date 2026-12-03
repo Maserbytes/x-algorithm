@@ -1,7 +1,14 @@
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { COUNTRIES, MACRO_REGIONS } from '../geo/countries';
-import type { AlgorithmPreset, AnalyticsSummary, ModelChoice, UserPreferences } from '../types/domain';
+import {
+  buildAboutAccountUrl,
+  buildPostUrl,
+  formatBlockedLocationSummary,
+  formatBlockedStageLabel,
+  formatBlockedTimestamp,
+} from '../geo/blocked-log-utils';
+import type { AlgorithmPreset, AnalyticsSummary, FilteredPostRecord, ModelChoice, UserPreferences } from '../types/domain';
 import './popup.css';
 
 type SectionId = 'feed' | 'countries' | 'filters' | 'ranking' | 'advanced';
@@ -95,6 +102,29 @@ function PopupApp() {
   const [countryQuery, setCountryQuery] = useState('');
   const [handleInput, setHandleInput] = useState('');
   const [status, setStatus] = useState('');
+  const [showCountryBlocked, setShowCountryBlocked] = useState(false);
+  const [blockedPosts, setBlockedPosts] = useState<FilteredPostRecord[]>([]);
+  const [blockedTotal, setBlockedTotal] = useState(0);
+  const [blockedLoading, setBlockedLoading] = useState(false);
+
+  const loadCountryBlockedPosts = async () => {
+    setBlockedLoading(true);
+    const res = await sendBg<any>('xalg:get_country_blocked_posts', { limit: 60 });
+    setBlockedLoading(false);
+    if (res?.ok) {
+      setBlockedPosts(res.items || []);
+      setBlockedTotal(res.totalCount || 0);
+    }
+  };
+
+  const clearCountryBlockedPosts = async () => {
+    const res = await sendBg<any>('xalg:clear_country_blocked_posts');
+    if (res?.ok) {
+      setBlockedPosts([]);
+      setBlockedTotal(0);
+      setStatus(`Cleared ${res.removed || 0} blocked post records`);
+    }
+  };
 
   const refreshAnalytics = async (collect = false) => {
     if (collect) {
@@ -343,6 +373,101 @@ function PopupApp() {
             <Check label="Require a confirmed location for country blocks" checked={prefs.country.requireConfirmedLocation} onClick={() => void commit({ ...prefs, country: { ...prefs.country, requireConfirmedLocation: !prefs.country.requireConfirmedLocation } })} />
             <Check label="Look up X Account Based In" checked={prefs.country.lookupPlatformMetadata} onClick={() => void commit({ ...prefs, country: { ...prefs.country, lookupPlatformMetadata: !prefs.country.lookupPlatformMetadata } })} />
             <p class="xa-note">Smooth hides blocked countries pre-render while verifying unknowns in the background; Strict withholds unverified accounts until confirmed.</p>
+
+            <button
+              type="button"
+              class="xa-action xa-action-disclosure"
+              aria-expanded={showCountryBlocked}
+              onClick={() => {
+                const next = !showCountryBlocked;
+                setShowCountryBlocked(next);
+                if (next) void loadCountryBlockedPosts();
+              }}
+            >
+              <span>Blocked posts by country or region filtering</span>
+              <span>{showCountryBlocked ? `▾${blockedTotal ? ` (${blockedTotal})` : ''}` : '▸'}</span>
+            </button>
+
+            {showCountryBlocked ? (
+              <div class="xa-blocked-panel">
+                <div class="xa-blocked-toolbar">
+                  <button
+                    type="button"
+                    class="xa-chip"
+                    onClick={() => void loadCountryBlockedPosts()}
+                    disabled={blockedLoading}
+                  >
+                    {blockedLoading ? 'Loading…' : 'Refresh'}
+                  </button>
+                  <button
+                    type="button"
+                    class="xa-chip"
+                    onClick={() => void clearCountryBlockedPosts()}
+                    disabled={blockedLoading || blockedTotal === 0}
+                  >
+                    Clear log
+                  </button>
+                  <button
+                    type="button"
+                    class="xa-chip xa-chip-accent"
+                    onClick={() =>
+                      void chrome.tabs.create({
+                        url: chrome.runtime.getURL('dashboard.html#blocked-country'),
+                      })
+                    }
+                  >
+                    Open full viewer ↗
+                  </button>
+                </div>
+                <p class="xa-note" style={{ marginTop: '6px', marginBottom: '6px' }}>
+                  Inspect the detected location, provenance source, and rule match for recent country/region blocks ({blockedTotal} total logged).
+                </p>
+                {blockedLoading && !blockedPosts.length ? (
+                  <p class="xa-note">Loading blocked posts…</p>
+                ) : blockedPosts.length === 0 ? (
+                  <p class="xa-note">No country or region blocked posts recorded yet. Scroll your X timeline to log blocks here.</p>
+                ) : (
+                  <div class="xa-blocked-list">
+                    {blockedPosts.map((rec) => {
+                      const geo = formatBlockedLocationSummary(rec);
+                      return (
+                        <div key={`${rec.postId}-${rec.timestamp}`} class="xa-blocked-card">
+                          <div class="xa-blocked-head">
+                            <span class="xa-blocked-author">
+                              @{rec.authorHandle}
+                              {rec.authorName ? ` · ${rec.authorName}` : ''}
+                            </span>
+                            <span class="xa-blocked-time">{formatBlockedTimestamp(rec.timestamp)}</span>
+                          </div>
+                          <div class="xa-blocked-badges">
+                            <span class="xa-blocked-pill">{formatBlockedStageLabel(rec.blockedStage)}</span>
+                            <span class="xa-blocked-pill is-geo">{geo.locationText}</span>
+                          </div>
+                          <div class="xa-blocked-evidence">
+                            {geo.isDifferentAccount ? `Triggered via @${geo.matchedHandle} · ` : ''}
+                            {geo.provenanceText}
+                          </div>
+                          <div class="xa-blocked-reason">{rec.reasons[0] || 'Country/region filter match'}</div>
+                          <div class="xa-blocked-snippet">
+                            {rec.textSnippet || `Post ID ${rec.postId} (stripped before snippet capture in older entry)`}
+                          </div>
+                          <div class="xa-blocked-links">
+                            <a href={buildPostUrl(rec.authorHandle, rec.postId)} target="_blank" rel="noreferrer">
+                              View post ↗
+                            </a>
+                            {geo.matchedHandle ? (
+                              <a href={buildAboutAccountUrl(geo.matchedHandle)} target="_blank" rel="noreferrer">
+                                Check @{geo.matchedHandle} on X About ↗
+                              </a>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : null}
           </div>
         ) : null}
 

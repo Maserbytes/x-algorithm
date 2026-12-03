@@ -21,6 +21,7 @@ import type {
   AlgorithmPreset,
   AnalyticsSummary,
   EmergingTopicCluster,
+  FilteredPostRecord,
   LearnedInterestItem,
   ModelChoice,
   PerformanceMode,
@@ -28,6 +29,13 @@ import type {
   RankedPost,
   UserPreferences,
 } from '../types/domain';
+import {
+  buildAboutAccountUrl,
+  buildPostUrl,
+  formatBlockedLocationSummary,
+  formatBlockedStageLabel,
+  formatBlockedTimestamp,
+} from '../geo/blocked-log-utils';
 import { BUILTIN_TOPICS } from '../ml/topics-taxonomy';
 import { RAGEBAIT_CATEGORIES } from '../presets/defaults';
 import { BipolarSlider } from '../ui/components/BipolarSlider';
@@ -89,6 +97,35 @@ function DashboardApp() {
   const [benchBusy, setBenchBusy] = useState(false);
   const [capabilities, setCapabilities] = useState<any>(null);
 
+  // Country/region blocked posts audit log
+  const [showCountryBlocked, setShowCountryBlocked] = useState(
+    typeof window !== 'undefined' && window.location.hash === '#blocked-country'
+  );
+  const [countryBlockedPosts, setCountryBlockedPosts] = useState<FilteredPostRecord[]>([]);
+  const [countryBlockedTotal, setCountryBlockedTotal] = useState(0);
+  const [countryBlockedLoading, setCountryBlockedLoading] = useState(false);
+  const [countryBlockedQuery, setCountryBlockedQuery] = useState('');
+  const [countryBlockedStage, setCountryBlockedStage] = useState<'all' | 'pre_render' | 'dom_live' | 'fallback'>('all');
+
+  const loadCountryBlockedPosts = async () => {
+    setCountryBlockedLoading(true);
+    const res = await sendBg<any>('xalg:get_country_blocked_posts', { limit: 300 });
+    setCountryBlockedLoading(false);
+    if (res?.ok) {
+      setCountryBlockedPosts(res.items || []);
+      setCountryBlockedTotal(res.totalCount || 0);
+    }
+  };
+
+  const clearCountryBlockedPosts = async () => {
+    const res = await sendBg<any>('xalg:clear_country_blocked_posts');
+    if (res?.ok) {
+      setCountryBlockedPosts([]);
+      setCountryBlockedTotal(0);
+      flashStatus(`Cleared ${res.removed || 0} country-blocked records`);
+    }
+  };
+
   const flashStatus = (msg: string) => {
     setStatusMsg(msg);
     setTimeout(() => setStatusMsg((cur) => (cur === msg ? '' : cur)), 3200);
@@ -132,8 +169,18 @@ function DashboardApp() {
   };
 
   useEffect(() => {
+    if (typeof window !== 'undefined' && window.location.hash === '#blocked-country') {
+      setSection('countries');
+      setShowCountryBlocked(true);
+    }
     void refreshState();
   }, []);
+
+  useEffect(() => {
+    if (section === 'countries' && showCountryBlocked) {
+      void loadCountryBlockedPosts();
+    }
+  }, [section, showCountryBlocked]);
 
   const previewTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(previewTimer.current), []);
@@ -736,12 +783,188 @@ function DashboardApp() {
 
         {/* SECTION: COUNTRIES & REGIONS */}
         {section === 'countries' ? (
-          <CountryPicker
-            country={prefs.country}
-            onChange={(nextCountry) =>
-              void commitPrefs({ ...prefs, activePresetId: 'custom', country: nextCountry })
-            }
-          />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <CountryPicker
+              country={prefs.country}
+              onChange={(nextCountry) =>
+                void commitPrefs({ ...prefs, activePresetId: 'custom', country: nextCountry })
+              }
+            />
+
+            <div class="xa-card" id="blocked-country">
+              <div class="xa-row-between" style={{ flexWrap: 'wrap' }}>
+                <div>
+                  <h2 class="xa-card-title">Blocked posts by country or region filtering</h2>
+                  <p class="xa-card-desc" style={{ marginBottom: 0 }}>
+                    Audit recent posts removed or hidden by country/region rules, including detected location, provenance source, and direct verification links on X.
+                  </p>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    class="xa-btn"
+                    onClick={() => setShowCountryBlocked((prev) => !prev)}
+                  >
+                    {showCountryBlocked
+                      ? `Hide audit log (${countryBlockedTotal})`
+                      : 'Show blocked posts'}
+                  </button>
+                  {showCountryBlocked ? (
+                    <>
+                      <button
+                        type="button"
+                        class="xa-btn"
+                        onClick={() => void loadCountryBlockedPosts()}
+                        disabled={countryBlockedLoading}
+                      >
+                        <RefreshCw size={14} /> {countryBlockedLoading ? 'Refreshing…' : 'Refresh'}
+                      </button>
+                      <button
+                        type="button"
+                        class="xa-btn"
+                        onClick={() => void clearCountryBlockedPosts()}
+                        disabled={countryBlockedLoading || countryBlockedTotal === 0}
+                      >
+                        <Trash2 size={14} /> Clear log
+                      </button>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+
+              {showCountryBlocked ? (
+                <div style={{ marginTop: '14px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <div class="xa-row-between" style={{ flexWrap: 'wrap', gap: '10px' }}>
+                    <input
+                      type="search"
+                      class="xa-input"
+                      style={{ flex: '1 1 240px', maxWidth: '420px' }}
+                      placeholder="Filter by @handle, text snippet, country, or rule reason…"
+                      value={countryBlockedQuery}
+                      onInput={(e) => setCountryBlockedQuery((e.target as HTMLInputElement).value)}
+                    />
+                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                      {(
+                        [
+                          ['all', 'All stages'],
+                          ['pre_render', 'Pre-render stripped'],
+                          ['dom_live', 'Live DOM hidden'],
+                          ['fallback', 'Fallback hidden'],
+                        ] as const
+                      ).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          class={`xa-chip-btn ${countryBlockedStage === id ? 'active-danger' : ''}`}
+                          onClick={() => setCountryBlockedStage(id)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const q = countryBlockedQuery.trim().toLowerCase();
+                    const filtered = countryBlockedPosts.filter((rec) => {
+                      if (countryBlockedStage !== 'all' && (rec.blockedStage || 'pre_render') !== countryBlockedStage) {
+                        return false;
+                      }
+                      if (!q) return true;
+                      const geo = formatBlockedLocationSummary(rec);
+                      return (
+                        rec.authorHandle.toLowerCase().includes(q) ||
+                        (rec.authorName || '').toLowerCase().includes(q) ||
+                        (rec.textSnippet || '').toLowerCase().includes(q) ||
+                        geo.matchedHandle.toLowerCase().includes(q) ||
+                        geo.locationText.toLowerCase().includes(q) ||
+                        geo.provenanceText.toLowerCase().includes(q) ||
+                        rec.reasons.some((r) => r.toLowerCase().includes(q))
+                      );
+                    });
+
+                    if (countryBlockedLoading && !countryBlockedPosts.length) {
+                      return <p class="xa-card-desc">Loading country-blocked post records…</p>;
+                    }
+                    if (filtered.length === 0) {
+                      return (
+                        <div class="xa-panel-subbox">
+                          <div class="xa-field-desc">
+                            {countryBlockedPosts.length === 0
+                              ? 'No blocked posts by country or region filtering have been logged yet. Browse X with country filters active, then click Refresh.'
+                              : 'No logged blocked posts match your current search or stage filter.'}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div class="xa-blocked-audit-list">
+                        {filtered.map((rec) => {
+                          const geo = formatBlockedLocationSummary(rec);
+                          return (
+                            <div key={`${rec.postId}-${rec.timestamp}`} class="xa-blocked-audit-item">
+                              <div class="xa-row-between" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                  <strong>@{rec.authorHandle}</strong>
+                                  {rec.authorName ? (
+                                    <span style={{ color: 'var(--xa-text-secondary)', fontSize: '12px' }}>
+                                      {rec.authorName}
+                                    </span>
+                                  ) : null}
+                                  <span class="xa-code-pill">{formatBlockedStageLabel(rec.blockedStage)}</span>
+                                  <span class="xa-code-pill xa-code-pill-danger">{geo.locationText}</span>
+                                </div>
+                                <span style={{ color: 'var(--xa-text-secondary)', fontSize: '12px' }}>
+                                  {formatBlockedTimestamp(rec.timestamp)}
+                                </span>
+                              </div>
+
+                              <div style={{ fontSize: '12px', color: 'var(--xa-text-secondary)' }}>
+                                {geo.isDifferentAccount
+                                  ? `Matched account: @${geo.matchedHandle} (quoted/reposted in post) · `
+                                  : `Matched account: @${geo.matchedHandle} · `}
+                                Source: <strong>{geo.provenanceText}</strong> · Feed: <code>{rec.sources.join(', ')}</code>
+                              </div>
+
+                              <div style={{ fontSize: '12px', fontWeight: 600 }}>
+                                {rec.reasons.join(' · ')}
+                              </div>
+
+                              <div class="xa-blocked-audit-snippet">
+                                {rec.textSnippet || `Post ID ${rec.postId} (stripped before snippet capture in older log entry)`}
+                              </div>
+
+                              <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', fontSize: '12px', fontWeight: 700 }}>
+                                <a
+                                  class="xa-audit-link"
+                                  href={buildPostUrl(rec.authorHandle, rec.postId)}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                >
+                                  View post on X ↗
+                                </a>
+                                {geo.matchedHandle ? (
+                                  <a
+                                    class="xa-audit-link"
+                                    href={buildAboutAccountUrl(geo.matchedHandle)}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                  >
+                                    Verify @{geo.matchedHandle} on X About ↗
+                                  </a>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+                </div>
+              ) : null}
+            </div>
+          </div>
         ) : null}
 
         {/* SECTION: RAGEBAIT SHIELD */}

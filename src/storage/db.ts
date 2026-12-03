@@ -645,6 +645,22 @@ export async function getFilteredLog(): Promise<FilteredPostRecord[]> {
   return reqPromise<FilteredPostRecord[]>(tx.objectStore('filtered_log').getAll());
 }
 
+export async function clearFilteredLogByCategory(category?: FilteredPostRecord['category']): Promise<number> {
+  const db = await openDatabase();
+  const all = await getFilteredLog();
+  const keys = category
+    ? all.filter((r) => r.category === category).map((r) => r.postId)
+    : all.map((r) => r.postId);
+  if (!keys.length) return 0;
+  const tx = db.transaction('filtered_log', 'readwrite');
+  const store = tx.objectStore('filtered_log');
+  for (const key of keys) {
+    store.delete(key);
+  }
+  await txDone(tx);
+  return keys.length;
+}
+
 export async function addTelemetry(level: TelemetryEvent['level'], source: string, message: string): Promise<void> {
   const db = await openDatabase();
   const tx = db.transaction('telemetry', 'readwrite');

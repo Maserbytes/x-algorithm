@@ -4,9 +4,16 @@ import {
   L1CountryCache,
   decodeL1Tuples,
   encodeL1Tuples,
+  evaluatePostPreRender,
   extractPreRenderConfig,
   toL1GeoEntry,
 } from '../src/geo/country-cache';
+import {
+  buildAboutAccountUrl,
+  buildPostUrl,
+  formatBlockedLocationSummary,
+  formatBlockedStageLabel,
+} from '../src/geo/blocked-log-utils';
 import { buildGeoMetadata } from '../src/geo/countries';
 import { GeoLookupScheduler } from '../src/geo/lookup-scheduler';
 import { transformTimelinePayload } from '../src/injected/timeline-transformer';
@@ -584,5 +591,120 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
     expect(res.unknownAuthors).toHaveLength(0);
     expect(cache.get('8801', 'inline_in')?.code).toBe('IN');
     expect(cache.get('8802', 'inline_jp')?.code).toBe('JP');
+  });
+
+  it('records full country audit metadata (snippet, matched handle, location & provenance) for primary and quoted blocks', () => {
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country.excludedCodes = ['IN'];
+    prefs.country.blockedRegions = ['south_asia'];
+    const cache = new L1CountryCache(100);
+    cache.set(toL1GeoEntry(buildGeoMetadata({ accountId: '701', handle: 'in_primary', platformLocation: 'India', locationAccurate: true })));
+    cache.set(toL1GeoEntry(buildGeoMetadata({ accountId: '702', handle: 'us_quoter', platformLocation: 'United States', locationAccurate: true })));
+    cache.set(toL1GeoEntry(buildGeoMetadata({ accountId: '703', handle: 'sa_quoted', platformLocation: 'South Asia', locationAccurate: true })));
+
+    const cfg = extractPreRenderConfig(prefs, 1);
+    const directEval = evaluatePostPreRender(
+      { id: '5001', authors: [{ id: '701', handle: 'in_primary' }] },
+      cfg,
+      cache,
+    );
+    expect(directEval.verdict).toBe('block_country');
+    expect(directEval.matchedAuthor).toEqual({
+      handle: 'in_primary',
+      code: 'IN',
+      label: 'India',
+      provenance: 'platform_inferred',
+    });
+
+    const primaryEntry = buildGraphqlEntry({
+      id: '5001',
+      authorId: '701',
+      handle: 'in_primary',
+      text: 'Primary author blocked tweet text for audit verification.',
+    });
+    const quotedEntry = buildGraphqlEntry({
+      id: '5002',
+      authorId: '702',
+      handle: 'us_quoter',
+      text: 'US user quoting a South Asia account.',
+    });
+    (quotedEntry.content.itemContent.tweet_results.result as any).quoted_status_result = {
+      result: {
+        __typename: 'Tweet',
+        rest_id: '5003',
+        core: {
+          user_results: {
+            result: {
+              __typename: 'User',
+              rest_id: '703',
+              legacy: {
+                screen_name: 'sa_quoted',
+                name: 'South Asia Quoted',
+              },
+            },
+          },
+        },
+        legacy: {
+          id_str: '5003',
+          full_text: 'Quoted content from South Asia',
+        },
+      },
+    };
+
+    const payload = {
+      data: {
+        home: {
+          home_timeline_urt: {
+            instructions: [{ type: 'TimelineAddEntries', entries: [primaryEntry, quotedEntry] }],
+          },
+        },
+      },
+    };
+
+    const res = transformTimelinePayload({
+      payload,
+      source: 'for_you',
+      opName: 'HomeTimeline',
+      config: cfg,
+      cache,
+    });
+    expect(res.emittedTweetCount).toBe(0);
+    expect(res.blocked).toHaveLength(2);
+
+    const primaryBlocked = res.blocked.find((b) => b.postId === '5001')!;
+    expect(primaryBlocked.authorHandle).toBe('in_primary');
+    expect(primaryBlocked.textSnippet).toContain('Primary author blocked tweet text');
+    expect(primaryBlocked.matchedHandle).toBe('in_primary');
+    expect(primaryBlocked.matchedLocationCode).toBe('IN');
+    expect(primaryBlocked.matchedLocationLabel).toBe('India');
+    expect(primaryBlocked.matchedProvenance).toBe('platform_inferred');
+
+    const quoteBlocked = res.blocked.find((b) => b.postId === '5002')!;
+    expect(quoteBlocked.authorHandle).toBe('us_quoter');
+    expect(quoteBlocked.matchedHandle).toBe('sa_quoted');
+    expect(quoteBlocked.matchedLocationLabel).toBe('South Asia');
+    expect(quoteBlocked.matchedProvenance).toBe('platform_inferred');
+
+    const summary = formatBlockedLocationSummary({
+      postId: quoteBlocked.postId,
+      authorHandle: quoteBlocked.authorHandle,
+      reasons: [quoteBlocked.reason],
+      category: 'country',
+      sources: ['for_you'],
+      timestamp: Date.now(),
+      matchedHandle: quoteBlocked.matchedHandle,
+      matchedLocationCode: quoteBlocked.matchedLocationCode,
+      matchedLocationLabel: quoteBlocked.matchedLocationLabel,
+      matchedProvenance: quoteBlocked.matchedProvenance,
+      blockedStage: 'pre_render',
+    });
+    expect(summary.isDifferentAccount).toBe(true);
+    expect(summary.matchedHandle).toBe('sa_quoted');
+    expect(summary.locationText).toBe('South Asia');
+    expect(summary.provenanceText).toBe('Account Based In (X metadata)');
+    expect(formatBlockedStageLabel('dom_live')).toBe('Live DOM hidden');
+    expect(buildPostUrl('us_quoter', '5002')).toBe('https://x.com/us_quoter/status/5002');
+    expect(buildAboutAccountUrl('sa_quoted')).toBe('https://x.com/sa_quoted/about');
   });
 });

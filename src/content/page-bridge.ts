@@ -3,6 +3,7 @@ import type {
   AccountProfile,
   FeedSource,
   FilteredPostRecord,
+  GeoProvenance,
   PostCandidate,
   UserPreferences,
 } from '../types/domain';
@@ -78,7 +79,18 @@ export interface TimelineCapturedPayload {
   accounts: AccountProfile[];
   bottomCursor: string | null;
   topCursor: string | null;
-  preBlocked: Array<{ postId: string; authorHandle: string; reason: string; category: FilteredPostRecord['category'] }>;
+  preBlocked: Array<{
+    postId: string;
+    authorHandle: string;
+    authorName?: string;
+    textSnippet?: string;
+    reason: string;
+    category: FilteredPostRecord['category'];
+    matchedHandle?: string;
+    matchedLocationCode?: string | null;
+    matchedLocationLabel?: string | null;
+    matchedProvenance?: GeoProvenance;
+  }>;
   unknownAuthors: Array<{ id: string; handle: string }>;
   fallbackNeeded: boolean;
   pausedForStrictBuffer: boolean;

@@ -7,13 +7,19 @@ import {
   type PreRenderFilterConfig,
   type PreRenderVerdict,
 } from '../geo/country-cache';
-import type { FeedSource } from '../types/domain';
+import type { FeedSource, GeoProvenance } from '../types/domain';
 
 export interface TransformerBlockedRecord {
   postId: string;
   authorHandle: string;
+  authorName?: string;
+  textSnippet?: string;
   reason: string;
   category: 'country' | 'account' | 'spam_safety';
+  matchedHandle?: string;
+  matchedLocationCode?: string | null;
+  matchedLocationLabel?: string | null;
+  matchedProvenance?: GeoProvenance;
 }
 
 export interface BufferedStrictEntry {
@@ -114,13 +120,18 @@ function seedInlineAboutGeo(
   collected?.set(handle, entry);
 }
 
+interface ExtractedTweetMeta extends BatchPostAuthors {
+  authorName?: string;
+  textSnippet?: string;
+}
+
 function extractAuthorsFromTweetResult(
   rawResult: any,
   isPromotedHint = false,
   cache?: L1CountryCache,
   now = Date.now(),
   collectedGeo?: Map<string, L1GeoEntry>,
-): BatchPostAuthors | null {
+): ExtractedTweetMeta | null {
   if (!rawResult || typeof rawResult !== 'object') return null;
   const tweetNode = unwrapTweetResult(rawResult);
   if (!tweetNode || typeof tweetNode !== 'object') return null;
@@ -156,10 +167,24 @@ function extractAuthorsFromTweetResult(
     authors.push(quotedAuthor);
   }
 
+  const targetUser = isRepost ? (targetTweet?.core?.user_results?.result || targetTweet?.core?.user_results) : (primaryUserRaw?.result || primaryUserRaw);
+  const authorName = String(targetUser?.core?.name || targetUser?.legacy?.name || targetAuthor.handle);
+  const rawText = String(
+    targetTweet?.note_tweet?.note_tweet_results?.result?.text ??
+      targetTweet?.legacy?.full_text ??
+      legacy?.full_text ??
+      '',
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+  const textSnippet = rawText.length > 220 ? `${rawText.slice(0, 217)}...` : rawText;
+
   return {
     id,
     isPromoted: isPromotedHint,
     authors,
+    authorName,
+    textSnippet,
   };
 }
 
@@ -330,8 +355,18 @@ export function transformTimelinePayload(params: {
       blocked.push({
         postId: meta.id,
         authorHandle: meta.authors[0]?.handle || 'unknown',
+        authorName: meta.authorName,
+        textSnippet: meta.textSnippet,
         reason: res.reason || 'Blocked',
         category: cat,
+        ...(res.matchedAuthor
+          ? {
+              matchedHandle: res.matchedAuthor.handle,
+              matchedLocationCode: res.matchedAuthor.code,
+              matchedLocationLabel: res.matchedAuthor.label,
+              matchedProvenance: res.matchedAuthor.provenance,
+            }
+          : {}),
       });
     }
     return { verdict: res.verdict, meta };

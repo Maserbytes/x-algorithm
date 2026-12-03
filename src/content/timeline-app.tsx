@@ -53,6 +53,7 @@ const PAGE_SESSION_ID = `${Date.now().toString(36)}-${Math.random().toString(36)
 const diagnostics = new PerfDiagnostics();
 const paidPostIds = new Set<string>();
 const domHiddenPostIds = new Set<string>();
+const loggedCountryBlocks = new Set<string>();
 const dirtyAdCards = new Set<HTMLElement>();
 const dirtyCards = new Set<HTMLElement>();
 const articlesByHandle = new Map<string, Set<HTMLElement>>();
@@ -824,6 +825,29 @@ function evaluateSingleArticle(
         reasons: [hardRes.reason || 'Blocked'],
         category: hardRes.verdict === 'block_country' ? 'country' : hardRes.verdict === 'block_account' ? 'account' : 'spam_safety',
       };
+      if (hardRes.verdict === 'block_country') {
+        const logKey = `${post.id}|${hardRes.reason || ''}`;
+        if (!loggedCountryBlocks.has(logKey)) {
+          loggedCountryBlocks.add(logKey);
+          while (loggedCountryBlocks.size > 1500) {
+            loggedCountryBlocks.delete(loggedCountryBlocks.values().next().value!);
+          }
+          const cleanSnippet = post.text.replace(/\s+/g, ' ').trim();
+          void sendBg('xalg:log_country_block', {
+            postId: post.id,
+            authorHandle: post.authorHandle,
+            authorName: post.authorName,
+            textSnippet: cleanSnippet.length > 220 ? `${cleanSnippet.slice(0, 217)}...` : cleanSnippet,
+            reasons: decision.reasons,
+            source,
+            matchedHandle: hardRes.matchedAuthor?.handle,
+            matchedLocationCode: hardRes.matchedAuthor?.code ?? null,
+            matchedLocationLabel: hardRes.matchedAuthor?.label ?? null,
+            matchedProvenance: hardRes.matchedAuthor?.provenance,
+            blockedStage: fallbackActive ? 'fallback' : 'dom_live',
+          });
+        }
+      }
       queueWrite(() => applyDecision(article, decision));
       return unknownToQueue;
     }

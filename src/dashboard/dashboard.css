@@ -381,6 +381,46 @@ body {
   margin-bottom: 10px;
 }
 
+.xa-blocked-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 520px;
+  overflow-y: auto;
+}
+
+.xa-blocked-audit-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--xa-border);
+  background: var(--xa-bg);
+}
+
+.xa-blocked-audit-snippet {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--xa-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.xa-code-pill-danger {
+  color: var(--xa-danger);
+  border-color: rgba(244, 33, 46, 0.35);
+}
+
+.xa-audit-link {
+  color: var(--xa-accent);
+  text-decoration: none;
+}
+
+.xa-audit-link:hover {
+  text-decoration: underline;
+}
+
 @media (max-width: 900px) {
   .xa-dash-shell {
     grid-template-columns: 1fr;

@@ -690,6 +690,13 @@ export interface BatchPostAuthors {
 
 export type PreRenderVerdict = 'allow' | 'block_ad' | 'block_account' | 'block_country' | 'withhold_strict';
 
+export interface MatchedBlockedAuthor {
+  handle: string;
+  code: string | null;
+  label: string | null;
+  provenance: GeoProvenance;
+}
+
 export function evaluatePostPreRender(
   post: BatchPostAuthors,
   config: PreRenderFilterConfig,
@@ -698,6 +705,7 @@ export function evaluatePostPreRender(
 ): {
   verdict: PreRenderVerdict;
   reason: string | null;
+  matchedAuthor?: MatchedBlockedAuthor;
   unknownAuthors: Array<{ id: string; handle: string }>;
   cacheHits: number;
   cacheMisses: number;
@@ -737,6 +745,12 @@ export function evaluatePostPreRender(
       return {
         verdict: 'block_country',
         reason: (cls.reason || 'Excluded country/region') + suffix,
+        matchedAuthor: {
+          handle: author.handle.toLowerCase(),
+          code: cls.entry?.code ?? null,
+          label: cls.entry?.label ?? null,
+          provenance: cls.entry?.provenance ?? 'unknown',
+        },
         unknownAuthors: [],
         cacheHits,
         cacheMisses,
@@ -753,6 +767,12 @@ export function evaluatePostPreRender(
           return {
             verdict: 'block_country',
             reason: cls.reason + (author.handle !== primaryHandle ? ` (@${author.handle})` : ''),
+            matchedAuthor: {
+              handle: author.handle.toLowerCase(),
+              code: cls.entry?.code ?? null,
+              label: cls.entry?.label ?? null,
+              provenance: cls.entry?.provenance ?? 'unknown',
+            },
             unknownAuthors: [],
             cacheHits,
             cacheMisses,
@@ -771,6 +791,12 @@ export function evaluatePostPreRender(
           return {
             verdict: 'block_country',
             reason: cls.reason || 'Unknown location hidden by preference',
+            matchedAuthor: {
+              handle: author.handle.toLowerCase(),
+              code: cls.entry?.code ?? null,
+              label: cls.entry?.label ?? null,
+              provenance: cls.entry?.provenance ?? 'unknown',
+            },
             unknownAuthors: [],
             cacheHits,
             cacheMisses,

@@ -449,10 +449,17 @@ export interface RankedPost {
 export interface FilteredPostRecord {
   postId: string;
   authorHandle: string;
+  authorName?: string;
+  textSnippet?: string;
   reasons: string[];
   category: 'topic' | 'country' | 'ragebait' | 'format' | 'account' | 'language' | 'spam_safety';
   sources: FeedSource[];
   timestamp: number;
+  matchedHandle?: string;
+  matchedLocationCode?: string | null;
+  matchedLocationLabel?: string | null;
+  matchedProvenance?: GeoProvenance;
+  blockedStage?: 'pre_render' | 'dom_live' | 'fallback';
 }
 
 export interface EmergingTopicCluster {

@@ -3,6 +3,7 @@ import { disclosedAiReason, photosForAiDetection, textForAiDetection } from '../
 import type { AiDetectorKind } from '../ml/ai-content-worker';
 import {
   PREFS_KEY,
+  clearFilteredLogByCategory,
   clearLearnedInterests,
   getAllPosts,
   getPostsById,
@@ -845,7 +846,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } = (message.payload || {}) as {
         posts: PostCandidate[];
         accounts: AccountProfile[];
-        preBlocked: Array<{ postId: string; authorHandle: string; reason: string; category: FilteredPostRecord['category'] }>;
+        preBlocked: Array<{
+          postId: string;
+          authorHandle: string;
+          authorName?: string;
+          textSnippet?: string;
+          reason: string;
+          category: FilteredPostRecord['category'];
+          matchedHandle?: string;
+          matchedLocationCode?: string | null;
+          matchedLocationLabel?: string | null;
+          matchedProvenance?: GeoMetadata['provenance'];
+        }>;
         unknownAuthors: Array<{ id: string; handle: string }>;
         source?: FeedSource;
         generation?: number;
@@ -906,10 +918,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           preBlocked.map((b) => ({
             postId: b.postId,
             authorHandle: b.authorHandle,
+            ...(b.authorName ? { authorName: b.authorName } : {}),
+            ...(b.textSnippet ? { textSnippet: b.textSnippet } : {}),
             reasons: [b.reason],
             category: b.category,
             sources: [source],
             timestamp: now,
+            ...(b.matchedHandle ? { matchedHandle: b.matchedHandle } : {}),
+            ...(b.matchedLocationCode !== undefined ? { matchedLocationCode: b.matchedLocationCode } : {}),
+            ...(b.matchedLocationLabel !== undefined ? { matchedLocationLabel: b.matchedLocationLabel } : {}),
+            ...(b.matchedProvenance ? { matchedProvenance: b.matchedProvenance } : {}),
+            blockedStage: 'pre_render' as const,
           })),
         ).catch(() => {});
       }
@@ -1271,6 +1290,82 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }))).catch(() => {});
       }
       return { ok: true, matches };
+    }
+
+    if (type === 'xalg:log_country_block') {
+      const p = message.payload as {
+        postId?: string;
+        authorHandle?: string;
+        authorName?: string;
+        textSnippet?: string;
+        reasons?: string[];
+        source?: FeedSource;
+        matchedHandle?: string;
+        matchedLocationCode?: string | null;
+        matchedLocationLabel?: string | null;
+        matchedProvenance?: GeoMetadata['provenance'];
+        blockedStage?: 'pre_render' | 'dom_live' | 'fallback';
+      };
+      if (!p?.postId || !p?.authorHandle) return { ok: false };
+      await saveFilteredLog([
+        {
+          postId: String(p.postId),
+          authorHandle: String(p.authorHandle).toLowerCase(),
+          ...(p.authorName ? { authorName: p.authorName } : {}),
+          ...(p.textSnippet ? { textSnippet: p.textSnippet } : {}),
+          reasons: Array.isArray(p.reasons) && p.reasons.length ? p.reasons : ['Blocked by country/region filter'],
+          category: 'country',
+          sources: [p.source ?? 'for_you'],
+          timestamp: Date.now(),
+          ...(p.matchedHandle ? { matchedHandle: p.matchedHandle.toLowerCase() } : {}),
+          ...(p.matchedLocationCode !== undefined ? { matchedLocationCode: p.matchedLocationCode } : {}),
+          ...(p.matchedLocationLabel !== undefined ? { matchedLocationLabel: p.matchedLocationLabel } : {}),
+          ...(p.matchedProvenance ? { matchedProvenance: p.matchedProvenance } : {}),
+          blockedStage: p.blockedStage ?? 'dom_live',
+        },
+      ]).catch(() => {});
+      return { ok: true };
+    }
+
+    if (type === 'xalg:get_country_blocked_posts') {
+      await ensureL1Hydrated();
+      const limit = Math.max(1, Math.min(500, Number(message.payload?.limit) || 200));
+      const allLog = await getFilteredLog().catch(() => [] as FilteredPostRecord[]);
+      const countryOnly = allLog
+        .filter((r) => r.category === 'country')
+        .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+      const sliced = countryOnly.slice(0, limit);
+      const missingTextIds = sliced.filter((r) => !r.textSnippet).map((r) => r.postId);
+      const postLookup = new Map<string, PostCandidate>();
+      if (missingTextIds.length) {
+        const foundPosts = await getPostsById(missingTextIds).catch(() => []);
+        for (const post of foundPosts) {
+          if (post) postLookup.set(post.id, post);
+        }
+      }
+      const enriched = sliced.map((rec) => {
+        const post = postLookup.get(rec.postId);
+        const reasonMention = rec.reasons.map((r) => /\(@([a-z0-9_]{1,15})\)/i.exec(r)?.[1]).find(Boolean);
+        const matchHandle = (rec.matchedHandle || reasonMention || rec.authorHandle || '').toLowerCase();
+        const cachedGeo = !rec.matchedLocationLabel && matchHandle ? swL1Cache.get(post?.authorId, matchHandle) : null;
+        const snippet = rec.textSnippet || (post?.text ? (post.text.replace(/\s+/g, ' ').trim().slice(0, 220)) : '');
+        return {
+          ...rec,
+          authorName: rec.authorName || post?.authorName,
+          textSnippet: snippet || undefined,
+          matchedHandle: matchHandle || rec.authorHandle,
+          matchedLocationCode: rec.matchedLocationCode ?? cachedGeo?.code ?? null,
+          matchedLocationLabel: rec.matchedLocationLabel ?? cachedGeo?.label ?? null,
+          matchedProvenance: rec.matchedProvenance ?? cachedGeo?.provenance,
+          blockedStage: rec.blockedStage ?? 'pre_render',
+        };
+      });
+      return { ok: true, totalCount: countryOnly.length, items: enriched };
+    }
+
+    if (type === 'xalg:clear_country_blocked_posts') {
+      const removed = await clearFilteredLogByCategory('country').catch(() => 0);
+      return { ok: true, removed };
     }
 
     if (type === 'xalg:get_popup_state') {
