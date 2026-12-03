@@ -16,8 +16,8 @@ export async function runContentScenarios(
       { id: '99402', authorId: '99412', handle: 'fixture_organic', text: 'I shipped my open source browser extension today.', moduleGroupId: 'mixed' },
       { id: '99403', authorId: '99413', handle: 'fixture_sponsor', text: 'Paid partnership with Example Studios' },
       { id: '99404', authorId: '99414', handle: 'fixture_news', text: 'We discussed why #ad labels matter for consumers.' },
-      { id: '99405', authorId: '99415', handle: 'fixture_affiliate', text: 'Affiliate links: here are the supplies I used.' },
-      { id: '99406', authorId: '99416', handle: 'fixture_pressure', text: 'Limited time offer, buy now. Guaranteed returns. DM me now.' },
+      { id: '99405', authorId: '99415', handle: 'fixture_affil', text: 'Affiliate links: here are the supplies I used.' },
+      { id: '99406', authorId: '99416', handle: 'fixture_offer', text: 'Limited time offer, buy now. Guaranteed returns. DM me now.' },
     ];
     const page = { cursor: null, nextCursor: null, terminated: true, tweets };
     const h = await launchExtensionHarness(distDir, {

@@ -34,13 +34,15 @@ Use `dist-edge-android/` (or `x-algorithm-<version>-edge-android.zip`). This var
 
 ### Build from source
 
-Requires Node.js 20+ (tested with Node 22).
+Verification uses Node.js 24. The browser suites use Playwright Chromium with an isolated fixture profile. They can run on a CI runner while a signed-in browser is in use.
 
 ```powershell
 npm ci
 npm run typecheck
 npm test
 npm run build
+npm run test:browser
+npm run test:stress
 npm run package
 ```
 
@@ -61,10 +63,12 @@ npm run package
   - **More**: performance mode, model choice, WebGPU, retention, prune/benchmark, and the before/after table.
 - **Freeze / restore** — freezing snapshots the posts currently on screen. When X tries to auto-refresh with new posts, they are hidden rather than replacing your view; the restore button re-applies the snapshot and scroll position.
 - **Dashboard (optional)** — topic weights, bipolar 0–100 sliders, country groups, ragebait categories, content filters, presets, shareable preset codes, adaptive learning, local model benchmarks, analytics, and retention controls.
-- **AI-generated content** — enable **Likely AI-generated text and images** under **Filters** on desktop. X disclosure labels and explicit author disclosures work immediately. The first eligible text or photo downloads its model. Classification runs locally, and models use conservative thresholds. The text model targets longer English text. The image model evaluates photos. Video can be hidden when it carries an AI disclosure.
-- **Ragebait collapse** — collapsed posts show a **Show post** button and the filter reason.
+- **Ads and promotions** — **Paid ads on X** removes recognized placements before rendering. You can independently hide disclosed paid partnerships, affiliate marketing, and promotional spam. Prior settings carry forward to those controls until you set them individually.
+- **AI-generated content** — choose **Disclosures only** or **Disclosures and strong model signals**. Explicit X labels and author disclosures also cover video and GIFs. Desktop models check English text with at least 35 words and supported X photos. First use can download about 214 MB. Short, unsupported, ambiguous, failed, and deferred checks leave posts visible. On the Edge Android build, explicit disclosures remain available.
+- **Ragebait** — use the Conservative, Balanced, or Aggressive sensitivity shortcut, or set each category’s action in the dashboard. Collapse adds a **Show post** control and gives the reason. Hide suppresses the post in place. Reduced ranking applies to the local ranking preview.
+- **Review recent filter decisions** — restore a post, confirm the decision, or ask to see fewer closely related ragebait posts. Each correction can be undone. The review controls apply to AI and ragebait decisions.
 
-Defaults are intentionally mild: ads/promotional spam, suspected AI spam, giveaways, strict-excluded topics, blocked accounts/countries, and ragebait set to `hide` are removed; everything else stays.
+The default configuration filters paid ads, selected promotions, suspected engagement spam, and giveaways. Country, account, and topic exclusions are controlled by the user. The AI-generated content toggle is off initially.
 
 ---
 
@@ -89,20 +93,17 @@ Defaults are intentionally mild: ads/promotional spam, suspected AI spam, giveaw
 ---
 
 ## Privacy and performance
-- Posts, embeddings, analyses, preferences, and feedback stay in browser IndexedDB (`XAlgorithmDB` v2).
+- Posts, embeddings, analyses, and feedback stay in browser IndexedDB (`XAlgorithmDB` v3). Preferences remain in extension-local storage.
 - Network requests go only to the X endpoints the logged-in page already uses, plus optional model files from Hugging Face when you enable a neural feature. Posts and photos are analyzed on the device. The default engine downloads no models.
 - No telemetry leaves the browser. Adaptive learning never performs automatic likes, follows, reposts, or replies.
-- Pre-render filtering runs via a dedicated `MAIN`-world bridge (`x-bridge.js`, `62.79 kB` / `20.71 kB` gzipped) paired with a slim `ISOLATED`-world companion (`timeline-app.js`, `64.10 kB` / `21.58 kB` gzipped; `timeline-app.css`, `2.52 kB`). Transformers.js (`582.40 kB`) is lazy-loaded only for neural models.
+- The network bridge handles country rules and recognized paid placements synchronously. The DOM companion schedules content checks after rendering. The offscreen worker loads one neural model at a time. The persisted score cache can serve previously checked content after an offline restart.
 
 ---
 
 ## Verification and benchmarks
 
-- `npm run typecheck` — clean (`0` errors).
-- `npm test` — 10 files, 37 unit/regression tests passing.
-- `npm run test:browser` — 9 Playwright Chromium E2E tests passing (warm pre-render, cold Smooth, Strict buffering/429, XHR/fallback/For You & Following, multi-tab/toggle, mobile 4x CPU, deep scroll L1→L2 & umbrella regions, native `AboutAccountQuery` isolation/reuse).
-- `npm run test:stress` — 6 extended stress & benchmark suites passing (220 consecutive batches / 3,520 posts across 12,000+ L2 rows and SW restart: **0 leaked blocked posts**, **0 wasted lookups**, `avg 0.58 ms` transform; 50,500-row L2 bounded hydration & pruning; concurrent native `AboutAccountQuery` protection; persistent browser restart; Strict DOM fallback; disabled vs Smooth/Strict 60-batch comparison).
-- Live Chrome verification on signed-in `x.com/home`: pre-render filtering active (`On · 55 hidden`, `avg 4.7 ms` live GraphQL transform) and native `AboutAccountQuery` (`x.com/elonmusk/about`) returned `HTTP 200` alongside background lookups.
+- `npm run test:models` exercises the packaged desktop WASM classifiers with pinned, sourced text samples and public X photos. It requires Chromium and network access for the initial model downloads.
+- `npm run bench:content -- --baseline <checkout-of-8b208c0> --isarcasm` compares the JavaScript classifiers on synthetic scenarios and uses the pinned SemEval sets to measure sarcasm and satire preservation. The measurements and their limits are in the release notes.
 
 ---
 
@@ -112,6 +113,7 @@ Defaults are intentionally mild: ads/promotional spam, suspected AI spam, giveaw
 - Filtering can only act on posts X actually renders in your signed-in sessions.
 - "Account Based In" is often unavailable; a clear public profile location can be used as a fallback. The unknown-location policy applies when neither signal identifies a location.
 - Edge on Android depends on browser distribution policy; WebGPU/WASM availability varies.
+- AI classifier scores are model signals. Video and animated GIF checks use explicit disclosures. The extension has no general watermark verifier or signed-provenance verifier. Ragebait context beyond the rendered post and already collected metadata can be missing, and the bundled ragebait patterns are primarily English.
 - Media-heavy feeds can use significant browser memory. Retention (14 days / 6000 posts by default) and pruning controls are in the dashboard.
 - No license has been selected. Add your chosen license before public distribution.
 

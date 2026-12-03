@@ -105,6 +105,22 @@ try {
   assert.deepEqual(recovered.outcomes.map((row: {outcome: string}) => row.outcome),
     seen.outcomes.map((row: {outcome: string}) => row.outcome));
 
+  const panel = await h.context.newPage();
+  try {
+    await panel.goto('chrome-extension://' + h.extensionId + '/popup.html');
+    const cancelled = await panel.evaluate(async (post) => {
+      const send = (type: string, payload: object) => new Promise<any>((resolve) =>
+        chrome.runtime.sendMessage({ type, payload }, resolve));
+      const scope = 'cancel-model-fixture';
+      const pending = send('xalg:evaluate_ai_content', { detector: 'text', posts: [post], scope });
+      await send('xalg:cancel_ai_content', { scope });
+      return pending;
+    }, fixture(982099, texts[0]!.text + ' This extra sentence changes the model input.'));
+    assert.deepEqual(cancelled?.matches, []);
+  } finally {
+    await panel.close();
+  }
+
   await h.cleanup();
   h = await launchExtensionHarness(root, setup);
   await h.context.setOffline(true);
@@ -115,5 +131,20 @@ try {
   console.log('CACHE_RECOVERY', JSON.stringify({ seen, recovered, afterRestart }));
 } finally {
   await h?.cleanup();
-  rmSync(profile, { recursive: true, force: true });
+  rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+}
+
+const cold = await launchExtensionHarness(root, { batchesByOp: {}, aboutResponses: {} });
+try {
+  await cold.setPreferences({ filters: { hideAiGeneratedContent: true } });
+  await cold.context.setOffline(true);
+  const failed = await cold.sendExtMessage('xalg:evaluate_ai_content', {
+    detector: 'text', posts: [fixture(983001, texts[0]!.text)],
+  });
+  const status = await cold.sendExtMessage('xalg:get_ai_status');
+  assert.equal(status.detectors.text?.state, 'failed', JSON.stringify({ failed, status }));
+  assert.deepEqual(failed.matches, []);
+  console.log('COLD_OFFLINE', JSON.stringify({ failed, textState: status.detectors.text.state }));
+} finally {
+  await cold.cleanup();
 }

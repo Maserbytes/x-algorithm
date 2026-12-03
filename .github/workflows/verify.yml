@@ -18,6 +18,11 @@ jobs:
         if: ${{ !cancelled() }}
       - run: npm run test:browser
         if: ${{ !cancelled() && !contains(github.event.head_commit.message, 'Reproduce') }}
+      - name: Test the combined content case separately if E2E fails
+        if: ${{ failure() }}
+        env:
+          E2E_FILTER: '14.'
+        run: npm run test:browser
       - run: npm run package
         if: ${{ !cancelled() }}
       - run: npm run test:stress
@@ -47,4 +52,5 @@ jobs:
       - run: npx playwright install chromium
       - run: npm run build
       - run: npm run test:models
+
 

@@ -130,6 +130,39 @@ describe('v1.3.0 L1 Country Cache', () => {
 });
 
 describe('v1.3.0 Pre-Render Network Transformer', () => {
+  it('removes wrapper-marked paid placements from replacement modules and insertions', () => {
+    const cache = new L1CountryCache(100);
+    const config = extractPreRenderConfig(createDefaultPreferences(), 1);
+    const payload = buildTimelinePayload({ cursor: null, nextCursor: 'next', tweets: [], terminated: false });
+    const makeItem = (id: string) => buildGraphqlEntry({ id, authorId: '10', handle: 'test_author', text: 'Fixture' }).content.itemContent;
+    const promotedMetadata = { impressionId: 'fixture' };
+    const authorless = { tweet_results: { result: { rest_id: '10031', legacy: { full_text: 'Paid without a known author' } } } };
+    payload.data.home.home_timeline_urt.instructions.push(
+      { type: 'TimelinePinEntry', entry: { entryId: 'paid_pin', promotedMetadata, content: { itemContent: authorless } } },
+      {
+        type: 'TimelineReplaceEntry',
+        entry: { entryId: 'replacement', content: { items: [
+          { entryId: 'paid_replacement', promotedMetadata, item: { itemContent: makeItem('10032') } },
+          { entryId: 'organic_replacement', item: { itemContent: makeItem('10033') } },
+        ] } },
+      },
+      {
+        type: 'TimelineAddToModule',
+        moduleItems: [
+          { entryId: 'paid_insertion', item: { promotedMetadata, itemContent: makeItem('10034') } },
+          { entryId: 'organic_insertion', item: { itemContent: makeItem('10035') } },
+        ],
+      },
+    );
+    const result = transformTimelinePayload({ payload, source: 'for_you', opName: 'HomeTimeline', config, cache, now: Date.now() });
+    const instructions = result.payload.data.home.home_timeline_urt.instructions;
+    expect(instructions.some((row: any) => row.type === 'TimelinePinEntry')).toBe(false);
+    expect(instructions.find((row: any) => row.type === 'TimelineReplaceEntry').entry.content.items.map((item: any) => item.entryId))
+      .toEqual(['organic_replacement']);
+    expect(instructions.find((row: any) => row.type === 'TimelineAddToModule').moduleItems.map((item: any) => item.entryId))
+      .toEqual(['organic_insertion']);
+  });
+
   it('filters TimelineAddEntries, modules, reposts, quotes, pins, replacements, and preserves cursors', () => {
     const now = Date.now();
     const prefs = createDefaultPreferences();
