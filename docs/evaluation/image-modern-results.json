@@ -1,0 +1,113 @@
+{
+  "fp32": {
+    "sha256": "6e2d9fb000bcbd1552c7cdb719d8e5fdf378a589c7f56ad391808537c6aac832",
+    "modelBytes": 88527361,
+    "sessionMs": 1917.113651,
+    "processorLoadMs": 10.779510000000073,
+    "processPeakRssKiB": 744636,
+    "threshold": 0.96,
+    "firstInferenceMs": 655.1269439999996,
+    "warmMedianMs": 606.4865630000004,
+    "warmP95Ms": 796.8894789999977,
+    "preprocessMedianMs": 22.290821999999025,
+    "jpeg45": {
+      "tp": 3,
+      "fp": 0,
+      "tn": 0,
+      "fn": 21,
+      "precision": null,
+      "recall": 0.125,
+      "fpr": null,
+      "groups": {
+        "pamela-art": {
+          "n": 12,
+          "likely": 0,
+          "ambiguous": 2
+        },
+        "pamela-photorealism": {
+          "n": 12,
+          "likely": 3,
+          "ambiguous": 2
+        }
+      }
+    },
+    "source": {
+      "tp": 2,
+      "fp": 0,
+      "tn": 0,
+      "fn": 22,
+      "precision": null,
+      "recall": 0.08333333333333333,
+      "fpr": null,
+      "groups": {
+        "pamela-art": {
+          "n": 12,
+          "likely": 0,
+          "ambiguous": 1
+        },
+        "pamela-photorealism": {
+          "n": 12,
+          "likely": 2,
+          "ambiguous": 2
+        }
+      }
+    }
+  },
+  "candidate": {
+    "sha256": "d0eced92c7be57954e8ec3258b86f9f85218e3ee7b4d72e66e16a2022bd57724",
+    "modelBytes": 25241820,
+    "sessionMs": 637.890751,
+    "processorLoadMs": 5.783451999999954,
+    "processPeakRssKiB": 509588,
+    "threshold": 0.96,
+    "firstInferenceMs": 421.74736500000006,
+    "warmMedianMs": 384.45558399999936,
+    "warmP95Ms": 431.20432299999993,
+    "preprocessMedianMs": 18.183890000000247,
+    "jpeg45": {
+      "tp": 3,
+      "fp": 0,
+      "tn": 0,
+      "fn": 21,
+      "precision": null,
+      "recall": 0.125,
+      "fpr": null,
+      "groups": {
+        "pamela-art": {
+          "n": 12,
+          "likely": 0,
+          "ambiguous": 2
+        },
+        "pamela-photorealism": {
+          "n": 12,
+          "likely": 3,
+          "ambiguous": 1
+        }
+      }
+    },
+    "source": {
+      "tp": 2,
+      "fp": 0,
+      "tn": 0,
+      "fn": 22,
+      "precision": null,
+      "recall": 0.08333333333333333,
+      "fpr": null,
+      "groups": {
+        "pamela-art": {
+          "n": 12,
+          "likely": 0,
+          "ambiguous": 1
+        },
+        "pamela-photorealism": {
+          "n": 12,
+          "likely": 2,
+          "ambiguous": 2
+        }
+      }
+    }
+  },
+  "meanAbsScoreDelta": 0.0168160264800208,
+  "maxAbsScoreDelta": 0.13425790693267475,
+  "hideDecisionFlips": []
+}

@@ -1,0 +1,142 @@
+{
+  "fp32": {
+    "sha256": "6e2d9fb000bcbd1552c7cdb719d8e5fdf378a589c7f56ad391808537c6aac832",
+    "modelBytes": 88527361,
+    "sessionMs": 1845.050663,
+    "processorLoadMs": 5.663794000000053,
+    "processPeakRssKiB": 719248,
+    "threshold": 0.96,
+    "firstInferenceMs": 739.6780940000003,
+    "warmMedianMs": 705.8902999999991,
+    "warmP95Ms": 986.5872170000002,
+    "preprocessMedianMs": 24.036130000000412,
+    "jpeg45": {
+      "tp": 4,
+      "fp": 0,
+      "tn": 27,
+      "fn": 28,
+      "precision": 1.0,
+      "recall": 0.125,
+      "fpr": 0.0,
+      "groups": {
+        "art": {
+          "n": 16,
+          "likely": 0,
+          "ambiguous": 2
+        },
+        "diffusiondb": {
+          "n": 32,
+          "likely": 4,
+          "ambiguous": 7
+        },
+        "photo": {
+          "n": 11,
+          "likely": 0,
+          "ambiguous": 0
+        }
+      }
+    },
+    "source": {
+      "tp": 4,
+      "fp": 0,
+      "tn": 27,
+      "fn": 28,
+      "precision": 1.0,
+      "recall": 0.125,
+      "fpr": 0.0,
+      "groups": {
+        "art": {
+          "n": 16,
+          "likely": 0,
+          "ambiguous": 0
+        },
+        "diffusiondb": {
+          "n": 32,
+          "likely": 4,
+          "ambiguous": 3
+        },
+        "photo": {
+          "n": 11,
+          "likely": 0,
+          "ambiguous": 0
+        }
+      }
+    }
+  },
+  "candidate": {
+    "sha256": "d0eced92c7be57954e8ec3258b86f9f85218e3ee7b4d72e66e16a2022bd57724",
+    "modelBytes": 25241820,
+    "sessionMs": 889.7003870000001,
+    "processorLoadMs": 6.796613999999977,
+    "processPeakRssKiB": 535188,
+    "threshold": 0.96,
+    "firstInferenceMs": 563.300373,
+    "warmMedianMs": 399.4839759999959,
+    "warmP95Ms": 551.9972500000003,
+    "preprocessMedianMs": 20.46112599999833,
+    "jpeg45": {
+      "tp": 5,
+      "fp": 0,
+      "tn": 27,
+      "fn": 27,
+      "precision": 1.0,
+      "recall": 0.15625,
+      "fpr": 0.0,
+      "groups": {
+        "art": {
+          "n": 16,
+          "likely": 0,
+          "ambiguous": 2
+        },
+        "diffusiondb": {
+          "n": 32,
+          "likely": 5,
+          "ambiguous": 6
+        },
+        "photo": {
+          "n": 11,
+          "likely": 0,
+          "ambiguous": 0
+        }
+      }
+    },
+    "source": {
+      "tp": 4,
+      "fp": 0,
+      "tn": 27,
+      "fn": 28,
+      "precision": 1.0,
+      "recall": 0.125,
+      "fpr": 0.0,
+      "groups": {
+        "art": {
+          "n": 16,
+          "likely": 0,
+          "ambiguous": 0
+        },
+        "diffusiondb": {
+          "n": 32,
+          "likely": 4,
+          "ambiguous": 3
+        },
+        "photo": {
+          "n": 11,
+          "likely": 0,
+          "ambiguous": 0
+        }
+      }
+    }
+  },
+  "meanAbsScoreDelta": 0.010442209933353564,
+  "maxAbsScoreDelta": 0.103651497640121,
+  "hideDecisionFlips": [
+    {
+      "id": "b2800282-36d9-47ea-b64b-e4deed09a663",
+      "variant": "jpeg45",
+      "label": "ai",
+      "group": "diffusiondb",
+      "fp32": 0.9555937664442584,
+      "candidate": 0.9638990950830625
+    }
+  ]
+}
