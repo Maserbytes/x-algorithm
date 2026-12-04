@@ -2,7 +2,7 @@ import { matchMediaTile, type MediaTileIdentity } from '../ml/search-media';
 import { enrichCountryAuditRecord, hasRecordedLocation } from '../geo/blocked-log-utils';
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
 import {
-  aiInputKey, aiModelMeta, selectedAiImageModel, type AiImageTrace,
+  aiInputKey, aiModelMeta, selectedAiImageModel, selectedAiTextModel, type AiImageTrace,
   disclosedAiReason,
   neuralAiEnabled,
   photosForAiDetection,
@@ -1712,7 +1712,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const allowed = await postCorrections(candidates, 'ai');
       const preRenderCfg = extractPreRenderConfig(prefs, swPrefsRevision);
       const now = Date.now();
-      const imageModel = kind === 'image' ? selectedAiImageModel(prefs.filters) : 'legacy';
+      const imageModel = selectedAiImageModel(prefs.filters);
+      const textModel = selectedAiTextModel(prefs.filters);
+      const modelChoice = kind === 'image' ? imageModel : textModel;
       const diagnostics = kind === 'image' && Boolean(prefs.engine.diagnosticsEnabled);
       const imageTrace: AiImageTrace[] | undefined = diagnostics ? [] : undefined;
       const reason = kind === 'text' ? 'Likely AI-generated text' : 'Likely AI-generated image';
@@ -1772,9 +1774,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       // Fast-path IDB ai_scores cache check in SW so 100% cached batches avoid waking offscreen/WASM
       const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
-      const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, imageModel)] as const)));
+      const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, modelChoice)] as const)));
       const cachedScores = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
-      const { resolvedOutcomes, uncachedItems, cacheHits: swCacheHits } = resolveCachedAiOutcomes(kind, items, keys, cachedScores, imageModel);
+      const { resolvedOutcomes, uncachedItems, cacheHits: swCacheHits } = resolveCachedAiOutcomes(kind, items, keys, cachedScores, modelChoice);
       if (imageTrace) for (const item of items) for (const url of item.values) {
         const score = cachedScores.get(keys.get(url)!);
         if (resolvedOutcomes.has(item.id)) imageTrace.push({ id: item.id, url, stage: score === undefined ? 'skipped' : 'service-cache', score });
@@ -1798,6 +1800,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           type: 'detect_ai',
           detector: kind,
           imageModel,
+          textModel,
           diagnostics,
           items: uncachedItems,
           owner,
@@ -1820,6 +1823,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           cacheHits: swCacheHits + workerRes.cacheHits,
           inferences: workerRes.inferences,
           executedImageModel: workerRes.executedImageModel,
+          executedTextModel: workerRes.executedTextModel,
           modelLoadMs: workerRes.modelLoadMs,
           modelLoadReason: workerRes.modelLoadReason,
           inferenceMs: workerRes.inferenceMs,
@@ -1841,7 +1845,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       };
       const latestPrefs = await getPrefs();
       if (cancelledAiOwners.has(owner) || !latestPrefs.filterEnabled || !neuralAiEnabled(latestPrefs.filters) ||
-          (kind === 'image' && selectedAiImageModel(latestPrefs.filters) !== imageModel)) {
+          (kind === 'image' ? selectedAiImageModel(latestPrefs.filters) : selectedAiTextModel(latestPrefs.filters)) !== modelChoice) {
         return { ok: true, matches: [] };
       }
       const corrected = await postCorrections(candidates, 'ai');
@@ -1865,7 +1869,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }))).then(() => diagnostics ? matchedPosts.map(({ id }) => id) : undefined, () => undefined);
       }
       return { ok: true, matches: [...gridMatches, ...matches], gridChecked, outcomes: raw.outcomes, imageTrace, logged,
-        ...(diagnostics ? { model: imageModel, threshold: aiModelMeta(kind, imageModel).threshold } : {}), unsupported: incoming.length - items.length };
+        ...(diagnostics ? { model: modelChoice, threshold: aiModelMeta(kind, modelChoice).threshold } : {}), unsupported: incoming.length - items.length };
     }
 
     if (type === 'xalg:log_country_block') {

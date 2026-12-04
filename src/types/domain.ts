@@ -335,6 +335,7 @@ export interface ContentFilterRules {
   hideSuspectedAiSpam: boolean;
   hideAiGeneratedContent: boolean;
   aiImageModel?: 'legacy' | 'sieve-q8';
+  aiTextModel?: 'legacy' | 'modernbert-q8';
   aiGeneratedEvidence?: 'disclosed_only' | 'disclosed_and_likely';
   blockedCustomCategoryIds: string[];
 }

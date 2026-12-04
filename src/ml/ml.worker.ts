@@ -1,5 +1,5 @@
-import { detectAiBatch, releaseAiModel, residentAiDetector, residentAiImageModel, type AiDetectorKind, type AiInput } from './ai-content-worker';
-import type { AiImageModel } from './ai-content';
+import { detectAiBatch, releaseAiModel, residentAiDetector, residentAiModel, type AiDetectorKind, type AiInput } from './ai-content-worker';
+import type { AiImageModel, AiTextModel } from './ai-content';
 import { encodeLocalSemanticVector, l2Normalize } from './local-encoder';
 import type { ModelChoice } from '../types/domain';
 
@@ -22,6 +22,7 @@ export interface WorkerRequest {
   texts?: string[];
   detector?: AiDetectorKind;
   imageModel?: AiImageModel;
+  textModel?: AiTextModel;
   diagnostics?: boolean;
   items?: AiInput[];
 }
@@ -40,7 +41,7 @@ let activeBackend: WorkerCapabilities['activeBackend'] = 'local-js';
 // Report actual residency, never infer it from the requested detector: cache
 // hits, cancellations and load failures can leave a different/no session live.
 function reply(message: Record<string, unknown>) {
-  self.postMessage({ ...message, residentAiDetector: residentAiDetector() ?? null, residentAiImageModel: residentAiImageModel() });
+  self.postMessage({ ...message, residentAiDetector: residentAiDetector() ?? null, residentAiModel: residentAiModel() });
 }
 
 let activeAiRequest: { id: string; controller: AbortController } | undefined;
@@ -178,7 +179,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         const deadline = Date.now() + 115_000;
         deadlineTimer = setTimeout(() => request.controller.abort(), 115_000);
         const result = await detectAiBatch(
-          req.detector, req.items ?? [], () => Date.now() >= deadline, req.wasmBaseUrl, request.controller.signal, releaseExtractor, req.imageModel, req.diagnostics,
+          req.detector, req.items ?? [], () => Date.now() >= deadline, req.wasmBaseUrl, request.controller.signal, releaseExtractor, req.detector === 'image' ? req.imageModel : req.textModel, req.diagnostics,
         );
         reply({ id: req.id, ok: true, result });
       } finally {

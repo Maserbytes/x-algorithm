@@ -15,12 +15,12 @@ import {
   formatBlockedTimestamp,
 } from '../geo/blocked-log-utils';
 import type { AlgorithmPreset, AnalyticsSummary, FilteredPostRecord, ModelChoice, UserPreferences } from '../types/domain';
-import { installWeight, removeWeight, SIEVE_Q8, verifyStoredWeight } from '../ml/model-store';
-import { describeAiTiming, selectedAiImageModel, type AiBatchTiming } from '../ml/ai-content';
+import { hasStoredWeight, installWeight, MODERN_TEXT_FILES, removeWeight, SIEVE_Q8, verifyStoredWeight } from '../ml/model-store';
+import { describeAiTiming, selectedAiImageModel, selectedAiTextModel, type AiBatchTiming } from '../ml/ai-content';
 import { ORGANIC_PROMOTIONS, promotionEnabled, setNativeAds } from '../filters/promotion';
 import './popup.css';
 
-type SectionId = 'feed' | 'countries' | 'filters' | 'ranking' | 'advanced';
+type SectionId = 'feed' | 'countries' | 'filters' | 'blocked' | 'ranking' | 'advanced';
 type ReviewItem = FilteredPostRecord & { feedback?: 'allow' | 'confirm' | 'less' };
 type AiStatus = { available: boolean; detectors: Partial<Record<'text' | 'image', { state: string; lastTiming?: AiBatchTiming }>> };
 
@@ -120,6 +120,8 @@ function PopupApp() {
   const [contentReview, setContentReview] = useState<ReviewItem[] | null>(null);
   const [sieveStatus, setSieveStatus] = useState<'checking' | 'missing' | 'verified' | 'error'>('checking');
   const [sieveBusy, setSieveBusy] = useState(false);
+  const [modernReady, setModernReady] = useState(false);
+  const [modernBusy, setModernBusy] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
 
   const loadContentReview = async () => {
@@ -192,6 +194,9 @@ function PopupApp() {
     }).catch(() => {
       if (active) setSieveStatus('error');
     });
+    void Promise.all(Object.values(MODERN_TEXT_FILES).map(hasStoredWeight)).then((installed) => {
+      if (active) setModernReady(installed.every(Boolean));
+    }).catch(() => { if (active) setModernReady(false); });
     return () => { active = false; };
   }, [section]);
 
@@ -235,6 +240,33 @@ function PopupApp() {
       setStatus(error instanceof Error ? error.message : 'Could not update the Sieve model');
     } finally {
       setSieveBusy(false);
+    }
+  };
+
+  const updateModernText = async (files?: File[]) => {
+    if (!prefs) return;
+    setModernBusy(true);
+    try {
+      if (files) {
+        const assets = Object.entries(MODERN_TEXT_FILES).map(([name, asset]) => ({
+          asset, file: files.find((file) => file.name === name),
+        }));
+        if (assets.some(({ file }) => !file)) throw new Error('Select all three pinned ModernBERT files');
+        // Verify and store one at a time to bound peak memory on small devices.
+        for (const { asset, file } of assets) await installWeight(asset, file!);
+        setModernReady(true);
+        setStatus('ModernBERT model and tokenizer imported');
+      } else {
+        if (selectedAiTextModel(prefs.filters) === 'modernbert-q8' &&
+            !await commit({ ...prefs, filters: { ...prefs.filters, aiTextModel: 'legacy' } })) return;
+        for (const asset of Object.values(MODERN_TEXT_FILES)) await removeWeight(asset);
+        setModernReady(false);
+        setStatus('ModernBERT files removed');
+      }
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not update ModernBERT');
+    } finally {
+      setModernBusy(false);
     }
   };
 
@@ -760,6 +792,32 @@ function PopupApp() {
             {(sieveStatus === 'verified' || sieveStatus === 'error') && (
               <button type="button" class="xa-action" disabled={sieveBusy} onClick={() => void updateSieveWeight()}>
                 Remove Sieve model
+              </button>
+            )}
+            <label class="xa-select-row">
+              Text detector
+              <select value={selectedAiTextModel(prefs.filters)} disabled={modernBusy} onChange={(event) => {
+                const aiTextModel = event.currentTarget.value === 'modernbert-q8' ? 'modernbert-q8' : 'legacy';
+                void commit({ ...prefs, filters: { ...prefs.filters, aiTextModel } });
+              }}>
+                <option value="legacy">TMR (default)</option>
+                <option value="modernbert-q8" disabled={!modernReady}>ModernBERT Q8 (experimental)</option>
+              </select>
+            </label>
+            <label class="xa-select-row">
+              Import ModernBERT
+              <input type="file" multiple accept=".onnx,.json" disabled={modernBusy} onChange={(event) => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = '';
+                if (files.length) void updateModernText(files);
+              }} />
+            </label>
+            <p class="xa-row-desc" role="status">
+              {modernReady ? 'ModernBERT files installed' : 'Select model_quantized.onnx, tokenizer.json and tokenizer_config.json together.'}
+            </p>
+            {modernReady && (
+              <button type="button" class="xa-action" disabled={modernBusy} onClick={() => void updateModernText()}>
+                Remove ModernBERT files
               </button>
             )}
             <label class="xa-select-row">

@@ -3,6 +3,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 const f = vi.hoisted(() => ({
   clock: 0,
   loadSieve: vi.fn(),
+  loadModern: vi.fn(),
+  modernClassify: vi.fn(),
+  modernDispose: vi.fn(),
   sieveClassify: vi.fn(),
   sieveDispose: vi.fn(),
   hub: { remotePathTemplate: '{model}/resolve/{revision}/' },
@@ -25,6 +28,7 @@ vi.mock('@huggingface/transformers', () => ({
   },
   RawImage: { fromBlob: f.decode },
 }));
+vi.mock('../src/ml/modern-text', () => ({ loadModernTextDetector: f.loadModern }));
 vi.mock('../src/ml/sieve/detector', () => ({ loadSieveDetector: f.loadSieve }));
 vi.mock('../src/storage/db', () => ({
   readAiScores: f.read,
@@ -331,4 +335,43 @@ it('switches image sessions, keeps experimental keys separate, and never persist
   expect(describeAiTiming('image', timing!)).toContain('Sieve QUInt8');
   expect(f.write).toHaveBeenLastCalledWith(new Map([[sieveKey, 0.955]]));
   expect(f.loadSieve).toHaveBeenCalledOnce();
+});
+
+
+it('keeps one resident session across ModernBERT, Sieve and TMR and discards cancelled scores', async () => {
+  const { detectAiBatch, residentAiModel } = await fixture();
+  const { aiInputKey } = await import('../src/ml/ai-content');
+  const value = 'a text fixture';
+  const text = [{ id: 'text', values: [value] }];
+  const image = [{ id: 'image', values: [url] }];
+  const tmrKey = await aiInputKey('text', value);
+  const modernKey = await aiInputKey('text', value, 'modernbert-q8');
+  f.read.mockResolvedValue(new Map([[tmrKey, 0.99]]));
+  f.loadModern.mockResolvedValue({ classify: f.modernClassify, dispose: f.modernDispose });
+  f.loadSieve.mockResolvedValue({ classify: f.sieveClassify, dispose: f.sieveDispose });
+  f.modernClassify.mockResolvedValue([{ label: 'ai_generated', score: 0.955 }]);
+  f.sieveClassify.mockResolvedValue([{ label: 'artificial', score: 0.99 }]);
+
+  const modern = await detectAiBatch('text', text, () => false, undefined, undefined, undefined, 'modernbert-q8');
+  expect(modern).toMatchObject({ executedTextModel: 'modernbert-q8', outcomes: [{ id: 'text', outcome: 'likely' }] });
+  expect(f.write).toHaveBeenLastCalledWith(new Map([[modernKey, 0.955]]));
+  expect(residentAiModel()).toBe('modernbert-q8');
+
+  await detectAiBatch('image', image, () => false, undefined, undefined, undefined, 'sieve-q8');
+  expect(f.modernDispose).toHaveBeenCalledOnce();
+  expect(residentAiModel()).toBe('sieve-q8');
+
+  const rollback = await detectAiBatch('text', text, () => false);
+  expect(rollback.cacheHits).toBe(1);
+  expect(residentAiModel()).toBe('sieve-q8');
+
+  const cancelled = new AbortController();
+  f.modernClassify.mockImplementationOnce(async () => {
+    cancelled.abort();
+    return [{ label: 'ai_generated', score: 0.99 }];
+  });
+  const discarded = await detectAiBatch('text', text, () => false, undefined, cancelled.signal, undefined, 'modernbert-q8');
+  expect(discarded.outcomes).toEqual([{ id: 'text', outcome: 'deferred' }]);
+  expect(f.sieveDispose).toHaveBeenCalledOnce();
+  expect(f.write).toHaveBeenLastCalledWith(new Map());
 });

@@ -5,6 +5,12 @@ export const AI_TEXT_THRESHOLD = 0.98;
 export const AI_IMAGE_THRESHOLD = 0.96;
 
 export type AiImageModel = 'legacy' | 'sieve-q8';
+export type AiTextModel = 'legacy' | 'modernbert-q8';
+export type AiModelChoice = AiImageModel | AiTextModel;
+
+export function selectedAiTextModel(filters: { aiTextModel?: AiTextModel }): AiTextModel {
+  return filters.aiTextModel === 'modernbert-q8' ? 'modernbert-q8' : 'legacy';
+}
 
 export function selectedAiImageModel(filters: { aiImageModel?: AiImageModel }): AiImageModel {
   return filters.aiImageModel === 'sieve-q8' ? 'sieve-q8' : 'legacy';
@@ -44,6 +50,7 @@ export type AiDetectionResult = {
   cacheHits: number;
   inferences: number;
   executedImageModel?: AiImageModel;
+  executedTextModel?: AiTextModel;
   modelLoadMs: number;
   modelLoadReason?: AiModelLoadReason;
   inferenceMs: number;
@@ -52,6 +59,7 @@ export type AiDetectionResult = {
 
 export type AiBatchTiming = {
   executedImageModel?: AiImageModel;
+  executedTextModel?: AiTextModel;
   completedInferences?: number;
   queueWaitMs: number;
   modelLoadMs: number;
@@ -69,6 +77,8 @@ export function retainLastAiTiming(
     queueWaitMs, modelLoadMs: result.modelLoadMs, imageLoadMs: result.imageLoadMs, inferenceMs: result.inferenceMs,
     ...(result.inferences && result.executedImageModel
       ? { executedImageModel: result.executedImageModel, completedInferences: result.inferences } : {}),
+    ...(result.inferences && result.executedTextModel
+      ? { executedTextModel: result.executedTextModel, completedInferences: result.inferences } : {}),
     ...(result.modelLoadReason ? { modelLoadReason: result.modelLoadReason } : {}),
   };
 }
@@ -78,6 +88,9 @@ export function describeAiTiming(kind: AiDetectorKind, timing: AiBatchTiming): s
   const steps = [
     ...(timing.executedImageModel
       ? [(timing.executedImageModel === 'sieve-q8' ? 'Sieve QUInt8' : 'Tamarillo') +
+         ' · completed inferences ' + timing.completedInferences] : []),
+    ...(timing.executedTextModel
+      ? [(timing.executedTextModel === 'modernbert-q8' ? 'ModernBERT Q8' : 'TMR') +
          ' · completed inferences ' + timing.completedInferences] : []),
     'queue ' + duration(timing.queueWaitMs),
     'model load ' + duration(timing.modelLoadMs) + (timing.modelLoadReason ? ' (' + timing.modelLoadReason + ')' : ''),
@@ -106,16 +119,21 @@ export const AI_MODELS_META = {
   },
 } as const;
 
-export function aiModelMeta(kind: AiDetectorKind, imageModel: AiImageModel = 'legacy') {
-  return kind === 'image' && imageModel === 'sieve-q8'
+export function aiModelMeta(kind: AiDetectorKind, model: AiModelChoice = 'legacy') {
+  if (kind === 'text' && model === 'modernbert-q8') {
+    return { ...AI_MODELS_META.text, id: 'Tamarillo/ai-text-forensics-guard-tiny-en',
+      revision: '8d8113c4f95f37bc90dbfffab564bba2fc1ed5d4', dtype: 'q8-tokenizer512-v1',
+      label: 'ai_generated', threshold: 0.95 };
+  }
+  return kind === 'image' && model === 'sieve-q8'
     ? { ...AI_MODELS_META.image, revision: 'sieve-w5810-e43ea7da', dtype: 'uint8-pixels-v1', threshold: 0.95 }
     : AI_MODELS_META[kind];
 }
 
-export async function aiInputKey(kind: AiDetectorKind, value: string, imageModel?: AiImageModel): Promise<string> {
+export async function aiInputKey(kind: AiDetectorKind, value: string, modelChoice?: AiModelChoice): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-  const model = aiModelMeta(kind, imageModel);
+  const model = aiModelMeta(kind, modelChoice);
   return ['v1', kind, model.revision, model.dtype, hash].join(':');
 }
 
@@ -124,13 +142,13 @@ export function resolveCachedAiOutcomes(
   items: AiInput[],
   keys: Map<string, string>,
   cached: Map<string, number>,
-  imageModel?: AiImageModel,
+  modelChoice?: AiModelChoice,
 ): {
   resolvedOutcomes: Map<string, AiOutcome>;
   uncachedItems: AiInput[];
   cacheHits: number;
 } {
-  const threshold = aiModelMeta(kind, imageModel).threshold;
+  const threshold = aiModelMeta(kind, modelChoice).threshold;
   const resolvedOutcomes = new Map<string, AiOutcome>();
   const uncachedItems: AiInput[] = [];
   let cacheHits = 0;

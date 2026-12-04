@@ -1,7 +1,7 @@
 import { readAiScores, writeAiScores } from '../storage/db';
 import {
   AI_MODELS_META,
-  aiInputKey, aiModelMeta, type AiImageModel, type AiImageTrace,
+  aiInputKey, aiModelMeta, type AiModelChoice, type AiImageTrace,
   type AiDetectionResult,
   type AiDetectorKind,
   type AiInput,
@@ -15,7 +15,7 @@ type Detector = {
   classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal, trace?: AiImageTrace): Promise<Score[] | 'abstained' | null>;
   dispose(): Promise<unknown>;
 };
-let active: { kind: AiDetectorKind; imageModel: AiImageModel; detector: Detector } | undefined;
+let active: { kind: AiDetectorKind; modelChoice: AiModelChoice; detector: Detector } | undefined;
 let lastEviction: Exclude<AiModelLoadReason, 'empty worker'> | undefined;
 const failures = new Map<string, number>();
 
@@ -30,19 +30,25 @@ export function residentAiDetector(): AiDetectorKind | undefined {
   return active?.kind;
 }
 
-export function residentAiImageModel(): AiImageModel | undefined {
-  return active?.kind === 'image' ? active.imageModel : undefined;
+export function residentAiModel(): AiModelChoice | undefined {
+  return active?.modelChoice;
 }
 
-async function loadDetector(kind: AiDetectorKind, imageModel: AiImageModel, wasmBaseUrl?: string): Promise<Detector> {
-  if (active?.kind === kind && active.imageModel === imageModel) return active.detector;
+async function loadDetector(kind: AiDetectorKind, modelChoice: AiModelChoice, wasmBaseUrl?: string): Promise<Detector> {
+  if (active?.kind === kind && active.modelChoice === modelChoice) return active.detector;
   await releaseAiModel('detector switch');
   const model = AI_MODELS_META[kind];
   try {
-    if (kind === 'image' && imageModel === 'sieve-q8') {
+    if (kind === 'image' && modelChoice === 'sieve-q8') {
       const { loadSieveDetector } = await import('./sieve/detector');
       const detector = await loadSieveDetector(wasmBaseUrl);
-      active = { kind, imageModel, detector };
+      active = { kind, modelChoice, detector };
+      return detector;
+    }
+    if (kind === 'text' && modelChoice === 'modernbert-q8') {
+      const { loadModernTextDetector } = await import('./modern-text');
+      const detector = await loadModernTextDetector(wasmBaseUrl);
+      active = { kind, modelChoice, detector };
       return detector;
     }
     const { env, pipeline, RawImage, AutoProcessor, AutoModelForImageClassification, ImageClassificationPipeline } =
@@ -104,22 +110,22 @@ async function loadDetector(kind: AiDetectorKind, imageModel: AiImageModel, wasm
         dispose: () => classifier.dispose(),
       };
     }
-    active = { kind, imageModel, detector };
+    active = { kind, modelChoice, detector };
     return detector;
   } catch (error) {
-    failures.set(kind + ':' + imageModel, Date.now() + 60_000);
+    failures.set(kind + ':' + modelChoice, Date.now() + 60_000);
     throw error;
   }
 }
 
 export async function detectAiBatch(
-  kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string, signal?: AbortSignal, beforeModelLoad?: () => Promise<void>, imageModel: AiImageModel = 'legacy', diagnostics = false,
+  kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string, signal?: AbortSignal, beforeModelLoad?: () => Promise<void>, modelChoice: AiModelChoice = 'legacy', diagnostics = false,
 ): Promise<AiDetectionResult> {
-  const model = aiModelMeta(kind, imageModel);
+  const model = aiModelMeta(kind, modelChoice);
   const result: AiDetectionResult = { outcomes: [], cacheHits: 0, inferences: 0, modelLoadMs: 0, inferenceMs: 0, imageLoadMs: 0 };
   const traces = diagnostics && kind === 'image' ? (result.imageTrace = [] as AiImageTrace[]) : undefined;
   const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
-  const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, imageModel)] as const)));
+  const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, modelChoice)] as const)));
   const cached = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
   const scored = new Map<string, number>();
   const failed = new Set<string>();
@@ -157,8 +163,8 @@ export async function detectAiBatch(
         continue;
       } else {
         if (!detector) {
-          const isResident = active?.kind === kind && active.imageModel === imageModel;
-          if (!isResident && (failures.get(kind + ':' + imageModel) ?? 0) > Date.now()) {
+          const isResident = active?.kind === kind && active.modelChoice === modelChoice;
+          if (!isResident && (failures.get(kind + ':' + modelChoice) ?? 0) > Date.now()) {
             loadFailed = true;
             incomplete = 'failed';
             continue;
@@ -171,7 +177,7 @@ export async function detectAiBatch(
               continue;
             }
             if (!isResident) result.modelLoadReason = active ? 'detector switch' : lastEviction ?? 'empty worker';
-            detector = await loadDetector(kind, imageModel, wasmBaseUrl);
+            detector = await loadDetector(kind, modelChoice, wasmBaseUrl);
           } catch {
             loadFailed = true;
             incomplete = 'failed';
@@ -206,7 +212,8 @@ export async function detectAiBatch(
           if (trace) trace.score = score;
           scored.set(key, score);
           result.inferences++;
-          if (kind === 'image') result.executedImageModel = imageModel;
+          if (kind === 'image') result.executedImageModel = modelChoice === 'sieve-q8' ? modelChoice : 'legacy';
+          else result.executedTextModel = modelChoice === 'modernbert-q8' ? modelChoice : 'legacy';
         } catch (error) {
           if (trace) trace.detail = error instanceof Error ? error.message : String(error);
           incomplete = 'failed';
