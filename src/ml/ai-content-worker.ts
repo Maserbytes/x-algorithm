@@ -1,7 +1,7 @@
 import { readAiScores, writeAiScores } from '../storage/db';
 import {
   AI_MODELS_META,
-  aiInputKey,
+  aiInputKey, aiModelMeta, type AiImageModel,
   type AiDetectionResult,
   type AiDetectorKind,
   type AiInput,
@@ -12,12 +12,12 @@ export type { AiDetectionResult, AiDetectorKind, AiInput, AiOutcome } from './ai
 
 type Score = { label: string; score: number };
 type Detector = {
-  classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal): Promise<Score[] | null>;
+  classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal): Promise<Score[] | 'abstained' | null>;
   dispose(): Promise<unknown>;
 };
-let active: { kind: AiDetectorKind; detector: Detector } | undefined;
+let active: { kind: AiDetectorKind; imageModel: AiImageModel; detector: Detector } | undefined;
 let lastEviction: Exclude<AiModelLoadReason, 'empty worker'> | undefined;
-const failures = new Map<AiDetectorKind, number>();
+const failures = new Map<string, number>();
 
 export async function releaseAiModel(reason: Exclude<AiModelLoadReason, 'empty worker'>): Promise<void> {
   const previous = active;
@@ -30,11 +30,21 @@ export function residentAiDetector(): AiDetectorKind | undefined {
   return active?.kind;
 }
 
-async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise<Detector> {
-  if (active?.kind === kind) return active.detector;
+export function residentAiImageModel(): AiImageModel | undefined {
+  return active?.kind === 'image' ? active.imageModel : undefined;
+}
+
+async function loadDetector(kind: AiDetectorKind, imageModel: AiImageModel, wasmBaseUrl?: string): Promise<Detector> {
+  if (active?.kind === kind && active.imageModel === imageModel) return active.detector;
   await releaseAiModel('detector switch');
   const model = AI_MODELS_META[kind];
   try {
+    if (kind === 'image' && imageModel === 'sieve-q8') {
+      const { loadSieveDetector } = await import('./sieve/detector');
+      const detector = await loadSieveDetector(wasmBaseUrl);
+      active = { kind, imageModel, detector };
+      return detector;
+    }
     const { env, pipeline, RawImage, AutoProcessor, AutoModelForImageClassification, ImageClassificationPipeline } =
       await import('@huggingface/transformers');
     env.allowLocalModels = false;
@@ -94,24 +104,25 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
         dispose: () => classifier.dispose(),
       };
     }
-    active = { kind, detector };
+    active = { kind, imageModel, detector };
     return detector;
   } catch (error) {
-    failures.set(kind, Date.now() + 60_000);
+    failures.set(kind + ':' + imageModel, Date.now() + 60_000);
     throw error;
   }
 }
 
 export async function detectAiBatch(
-  kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string, signal?: AbortSignal, beforeModelLoad?: () => Promise<void>,
+  kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string, signal?: AbortSignal, beforeModelLoad?: () => Promise<void>, imageModel: AiImageModel = 'legacy',
 ): Promise<AiDetectionResult> {
-  const model = AI_MODELS_META[kind];
+  const model = aiModelMeta(kind, imageModel);
   const result: AiDetectionResult = { outcomes: [], cacheHits: 0, inferences: 0, modelLoadMs: 0, inferenceMs: 0, imageLoadMs: 0 };
   const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
-  const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value)] as const)));
+  const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, imageModel)] as const)));
   const cached = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
   const scored = new Map<string, number>();
   const failed = new Set<string>();
+  const abstained = new Set<string>();
   let detector: Detector | undefined;
   let loadFailed = false;
   for (const { id, values } of items) {
@@ -123,7 +134,7 @@ export async function detectAiBatch(
       continue;
     }
     let bestScore = 0;
-    let incomplete: 'failed' | 'deferred' | undefined;
+    let incomplete: 'failed' | 'deferred' | 'abstained' | undefined;
     for (const value of values) {
       const key = keys.get(value)!;
       let score = scored.get(key) ?? cached.get(key);
@@ -132,13 +143,16 @@ export async function detectAiBatch(
       } else if (signal?.aborted || isObsolete()) {
         incomplete ??= 'deferred';
         continue;
+      } else if (abstained.has(key)) {
+        incomplete ??= 'abstained';
+        continue;
       } else if (failed.has(key) || loadFailed) {
         incomplete = 'failed';
         continue;
       } else {
         if (!detector) {
-          const isResident = residentAiDetector() === kind;
-          if (!isResident && (failures.get(kind) ?? 0) > Date.now()) {
+          const isResident = active?.kind === kind && active.imageModel === imageModel;
+          if (!isResident && (failures.get(kind + ':' + imageModel) ?? 0) > Date.now()) {
             loadFailed = true;
             incomplete = 'failed';
             continue;
@@ -151,7 +165,7 @@ export async function detectAiBatch(
               continue;
             }
             if (!isResident) result.modelLoadReason = active ? 'detector switch' : lastEviction ?? 'empty worker';
-            detector = await loadDetector(kind, wasmBaseUrl);
+            detector = await loadDetector(kind, imageModel, wasmBaseUrl);
           } catch {
             loadFailed = true;
             incomplete = 'failed';
@@ -167,8 +181,13 @@ export async function detectAiBatch(
         const started = performance.now();
         try {
           const scores = await detector.classify(value, isObsolete, (ms) => { result.imageLoadMs += ms; }, signal);
-          if (scores === null) {
+          if (scores === null || signal?.aborted || isObsolete()) {
             incomplete ??= 'deferred';
+            continue;
+          }
+          if (scores === 'abstained') {
+            abstained.add(key);
+            incomplete ??= 'abstained';
             continue;
           }
           score = scores.find((entry) => entry.label.toLowerCase() === model.label)?.score;

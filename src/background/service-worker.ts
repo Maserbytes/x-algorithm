@@ -1,7 +1,7 @@
 import { enrichCountryAuditRecord, hasRecordedLocation } from '../geo/blocked-log-utils';
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
 import {
-  aiInputKey,
+  aiInputKey, selectedAiImageModel,
   disclosedAiReason,
   neuralAiEnabled,
   photosForAiDetection,
@@ -1701,6 +1701,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const allowed = await postCorrections(candidates, 'ai');
       const preRenderCfg = extractPreRenderConfig(prefs, swPrefsRevision);
       const now = Date.now();
+      const imageModel = kind === 'image' ? selectedAiImageModel(prefs.filters) : 'legacy';
       const reason = kind === 'text' ? 'Likely AI-generated text' : 'Likely AI-generated image';
       const items = candidates.flatMap((candidate) => {
         if (allowed.has(candidate.id) || prefs.accountOverrides[candidate.authorHandle]?.mode === 'whitelist_bypass' ||
@@ -1718,16 +1719,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         );
         if (hard.verdict !== 'allow') return [];
         const text = kind === 'text' ? textForAiDetection(candidate) : null;
-        const values = kind === 'image' ? photosForAiDetection(candidate) : text ? [text] : [];
+        const values = kind === 'image' ? photosForAiDetection(candidate, imageModel) : text ? [text] : [];
         return values.length ? [{ id: candidate.id, values }] : [];
       });
       if (cancelledAiOwners.has(owner) || !items.length) return { ok: true, matches: [], unsupported: incoming.length - items.length };
 
       // Fast-path IDB ai_scores cache check in SW so 100% cached batches avoid waking offscreen/WASM
       const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
-      const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value)] as const)));
+      const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, imageModel)] as const)));
       const cachedScores = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
-      const { resolvedOutcomes, uncachedItems, cacheHits: swCacheHits } = resolveCachedAiOutcomes(kind, items, keys, cachedScores);
+      const { resolvedOutcomes, uncachedItems, cacheHits: swCacheHits } = resolveCachedAiOutcomes(kind, items, keys, cachedScores, imageModel);
       if (cancelledAiOwners.has(owner)) return { ok: true, matches: [] };
 
       let raw: AiDetectionResult;
@@ -1746,6 +1747,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const result = await askOffscreenML({
           type: 'detect_ai',
           detector: kind,
+          imageModel,
           items: uncachedItems,
           owner,
           priority: sender.tab?.active ? 1 : 0,
@@ -1785,7 +1787,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         lastTiming: retainLastAiTiming(aiStatus[kind]?.lastTiming, raw, queueWaitMs),
       };
       const latestPrefs = await getPrefs();
-      if (cancelledAiOwners.has(owner) || !latestPrefs.filterEnabled || !neuralAiEnabled(latestPrefs.filters)) {
+      if (cancelledAiOwners.has(owner) || !latestPrefs.filterEnabled || !neuralAiEnabled(latestPrefs.filters) ||
+          (kind === 'image' && selectedAiImageModel(latestPrefs.filters) !== imageModel)) {
         return { ok: true, matches: [] };
       }
       const corrected = await postCorrections(candidates, 'ai');

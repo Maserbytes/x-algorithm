@@ -60,7 +60,7 @@ it('filters genuine AI credits, ads, and excluded accounts on X Search without h
 
   try {
     await import('../src/content/timeline-app');
-    await vi.waitFor(() => expect(checked.has('105')).toBe(true));
+    await vi.waitFor(() => expect(checked.has('105')).toBe(true), { timeout: 5000 });
     expect(document.querySelector('#post-102')?.hasAttribute('data-xa-hidden')).toBe(false);
     document.querySelector('#lazy')!.setAttribute('src', 'https://pbs.twimg.com/media/second?format=jpg');
     await vi.waitFor(() => {

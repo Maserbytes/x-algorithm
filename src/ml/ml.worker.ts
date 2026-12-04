@@ -1,4 +1,5 @@
-import { detectAiBatch, releaseAiModel, residentAiDetector, type AiDetectorKind, type AiInput } from './ai-content-worker';
+import { detectAiBatch, releaseAiModel, residentAiDetector, residentAiImageModel, type AiDetectorKind, type AiInput } from './ai-content-worker';
+import type { AiImageModel } from './ai-content';
 import { encodeLocalSemanticVector, l2Normalize } from './local-encoder';
 import type { ModelChoice } from '../types/domain';
 
@@ -20,6 +21,7 @@ export interface WorkerRequest {
   wasmBaseUrl?: string;
   texts?: string[];
   detector?: AiDetectorKind;
+  imageModel?: AiImageModel;
   items?: AiInput[];
 }
 
@@ -37,7 +39,7 @@ let activeBackend: WorkerCapabilities['activeBackend'] = 'local-js';
 // Report actual residency, never infer it from the requested detector: cache
 // hits, cancellations and load failures can leave a different/no session live.
 function reply(message: Record<string, unknown>) {
-  self.postMessage({ ...message, residentAiDetector: residentAiDetector() ?? null });
+  self.postMessage({ ...message, residentAiDetector: residentAiDetector() ?? null, residentAiImageModel: residentAiImageModel() });
 }
 
 let activeAiRequest: { id: string; controller: AbortController } | undefined;
@@ -175,7 +177,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         const deadline = Date.now() + 115_000;
         deadlineTimer = setTimeout(() => request.controller.abort(), 115_000);
         const result = await detectAiBatch(
-          req.detector, req.items ?? [], () => Date.now() >= deadline, req.wasmBaseUrl, request.controller.signal, releaseExtractor,
+          req.detector, req.items ?? [], () => Date.now() >= deadline, req.wasmBaseUrl, request.controller.signal, releaseExtractor, req.imageModel,
         );
         reply({ id: req.id, ok: true, result });
       } finally {

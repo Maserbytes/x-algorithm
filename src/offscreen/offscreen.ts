@@ -15,7 +15,11 @@ const queue: Job[] = [];
 const timeoutBackoff = new Map<string, number>();
 let worker: Worker | undefined;
 let active: Job | undefined;
-let activeDetector: AiDetectorKind | undefined;
+let activeDetector: string | undefined;
+
+function detectorSlot(detector?: AiDetectorKind, imageModel?: WorkerRequest['imageModel']) {
+  return detector === 'image' && imageModel === 'sieve-q8' ? 'sieve-q8' : detector;
+}
 let idleReleaseId: string | undefined;
 let workerReleased = false;
 const IDLE_RELEASE_MS = 45_000;
@@ -50,7 +54,7 @@ function dispatch(): void {
   // favoring model reuse. Looking at age pairwise in a sort is non-transitive.
   for (let i = 0; i < queue.length;) {
     const job = queue[i]!;
-    const detector = job.payload.detector;
+    const detector = detectorSlot(job.payload.detector, job.payload.imageModel);
     if (job.deadline <= now) {
       queue.splice(i, 1);
       job.respond({ ok: false, status: 'deferred' });
@@ -66,10 +70,10 @@ function dispatch(): void {
     const atHighest = (job: Job): boolean => (job.payload.priority ?? 0) === highest;
     const aged = queue.findIndex((job) => atHighest(job) && now - job.enqueuedAt >= 12_000);
     const sameModel = activeDetector ? queue.findIndex((job) =>
-      atHighest(job) && job.payload.type === 'detect_ai' && job.payload.detector === activeDetector) : -1;
+      atHighest(job) && job.payload.type === 'detect_ai' && detectorSlot(job.payload.detector, job.payload.imageModel) === activeDetector) : -1;
     const index = aged >= 0 ? aged : sameModel >= 0 ? sameModel : queue.findIndex(atHighest);
     const job = queue.splice(index, 1)[0]!;
-    const detector = job.payload.detector;
+    const detector = detectorSlot(job.payload.detector, job.payload.imageModel);
     job.startedAt = Date.now();
     active = job;
     try {
@@ -85,7 +89,7 @@ function dispatch(): void {
             finish(event.data, !workerReleased);
           } else if (current && event.data.id === current.id) {
             const resident = event.data.residentAiDetector;
-            activeDetector = resident === 'image' || resident === 'text' ? resident : undefined;
+            activeDetector = resident === 'image' || resident === 'text' ? detectorSlot(resident, event.data.residentAiImageModel) : undefined;
             const queueWaitMs = Math.max(0, (current.startedAt ?? current.enqueuedAt) - current.enqueuedAt);
             finish(current.payload.type === 'detect_ai' ? { ...event.data, queueWaitMs } : event.data);
           }

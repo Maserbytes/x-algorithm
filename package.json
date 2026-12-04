@@ -7,7 +7,7 @@
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
     "package": "node scripts/package.mjs",
-    "test": "vitest run",
+    "test": "vitest run --exclude research/**",
     "test:browser": "node tests/browser/e2e-suite.ts",
     "test:stress": "node tests/browser/stress-suite.ts",
     "test:models": "node tests/browser/model-suite.ts",

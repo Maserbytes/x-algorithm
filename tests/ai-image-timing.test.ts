@@ -2,6 +2,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({
   clock: 0,
+  loadSieve: vi.fn(),
+  sieveClassify: vi.fn(),
+  sieveDispose: vi.fn(),
   hub: { remotePathTemplate: '{model}/resolve/{revision}/' },
   fetch: vi.fn(),
   decode: vi.fn(),
@@ -22,6 +25,7 @@ vi.mock('@huggingface/transformers', () => ({
   },
   RawImage: { fromBlob: f.decode },
 }));
+vi.mock('../src/ml/sieve/detector', () => ({ loadSieveDetector: f.loadSieve }));
 vi.mock('../src/storage/db', () => ({
   readAiScores: f.read,
   writeAiScores: f.write,
@@ -299,4 +303,28 @@ it('builds the image pipeline from its pinned processor and model without requir
   expect(f.imagePipeline).toHaveBeenCalledExactlyOnceWith({
     task: 'image-classification', model: f.classify, processor: { fixture: 'image processor' },
   });
+});
+
+it('switches image sessions, keeps experimental keys separate, and never persists abstentions', async () => {
+  const { detectAiBatch } = await fixture();
+  const { aiInputKey } = await import('../src/ml/ai-content');
+  const items = [{ id: '1', values: [url] }];
+  const legacyKey = await aiInputKey('image', url);
+  const sieveKey = await aiInputKey('image', url, 'sieve-q8');
+  f.decode.mockResolvedValue({});
+  f.loadSieve.mockResolvedValue({ classify: f.sieveClassify, dispose: f.sieveDispose });
+  f.sieveClassify.mockResolvedValueOnce('abstained').mockResolvedValueOnce([{ label: 'artificial', score: 0.955 }]);
+
+  await detectAiBatch('image', items, () => false);
+  f.read.mockResolvedValue(new Map([[legacyKey, 0.99]]));
+  const first = await detectAiBatch('image', items, () => false, 'local-ort/', undefined, undefined, 'sieve-q8');
+  expect(first.outcomes).toEqual([{ id: '1', outcome: 'abstained' }]);
+  expect(f.classify.dispose).toHaveBeenCalledOnce();
+  expect(f.loadSieve).toHaveBeenCalledExactlyOnceWith('local-ort/');
+  expect(f.write).toHaveBeenLastCalledWith(new Map());
+
+  const second = await detectAiBatch('image', items, () => false, 'local-ort/', undefined, undefined, 'sieve-q8');
+  expect(second.outcomes).toEqual([{ id: '1', outcome: 'likely' }]);
+  expect(f.write).toHaveBeenLastCalledWith(new Map([[sieveKey, 0.955]]));
+  expect(f.loadSieve).toHaveBeenCalledOnce();
 });

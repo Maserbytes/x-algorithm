@@ -334,6 +334,7 @@ export interface ContentFilterRules {
   hideRepetitiveMemes: boolean;
   hideSuspectedAiSpam: boolean;
   hideAiGeneratedContent: boolean;
+  aiImageModel?: 'legacy' | 'sieve-q8';
   aiGeneratedEvidence?: 'disclosed_only' | 'disclosed_and_likely';
   blockedCustomCategoryIds: string[];
 }

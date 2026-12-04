@@ -15,7 +15,8 @@ import {
   formatBlockedTimestamp,
 } from '../geo/blocked-log-utils';
 import type { AlgorithmPreset, AnalyticsSummary, FilteredPostRecord, ModelChoice, UserPreferences } from '../types/domain';
-import { describeAiTiming, type AiBatchTiming } from '../ml/ai-content';
+import { hasWeight, installWeight, removeWeight, SIEVE_Q8 } from '../ml/model-store';
+import { describeAiTiming, selectedAiImageModel, type AiBatchTiming } from '../ml/ai-content';
 import { ORGANIC_PROMOTIONS, promotionEnabled, setNativeAds } from '../filters/promotion';
 import './popup.css';
 
@@ -117,6 +118,8 @@ function PopupApp() {
   const [blockedTotal, setBlockedTotal] = useState(0);
   const [blockedLoading, setBlockedLoading] = useState(false);
   const [contentReview, setContentReview] = useState<ReviewItem[] | null>(null);
+  const [sieveInstalled, setSieveInstalled] = useState(false);
+  const [sieveBusy, setSieveBusy] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
 
   const loadContentReview = async () => {
@@ -180,7 +183,9 @@ function PopupApp() {
   }, []);
 
   useEffect(() => {
-    if (section === 'advanced' && !analytics) void refreshAnalytics();
+    if (section !== 'advanced') return;
+    if (!analytics) void refreshAnalytics();
+    void hasWeight(SIEVE_Q8).then(setSieveInstalled).catch(() => setSieveInstalled(false));
   }, [section]);
 
   useEffect(() => {
@@ -199,6 +204,29 @@ function PopupApp() {
     setStatus(note);
     const res = await sendBg<any>('xalg:update_preferences', next);
     if (!res?.ok) setStatus(res?.error || 'Could not save settings');
+    return Boolean(res?.ok);
+  };
+
+  const updateSieveWeight = async (file?: File) => {
+    if (!prefs) return;
+    setSieveBusy(true);
+    try {
+      if (file) {
+        await installWeight(SIEVE_Q8, file);
+        setSieveInstalled(true);
+        setStatus('Verified Sieve model imported');
+      } else {
+        if (selectedAiImageModel(prefs.filters) === 'sieve-q8' &&
+            !await commit({ ...prefs, filters: { ...prefs.filters, aiImageModel: 'legacy' } })) return;
+        await removeWeight(SIEVE_Q8);
+        setSieveInstalled(false);
+        setStatus('Sieve model removed');
+      }
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not update the Sieve model');
+    } finally {
+      setSieveBusy(false);
+    }
   };
 
   const setRagebaitSensitivity = (value: number) => {
@@ -696,6 +724,29 @@ function PopupApp() {
 
         {section === 'advanced' ? (
           <div class="xa-section">
+            <label class="xa-select-row">
+              Image detector
+              <select value={selectedAiImageModel(prefs.filters)} disabled={sieveBusy} onChange={(event) => {
+                const aiImageModel = event.currentTarget.value === 'sieve-q8' ? 'sieve-q8' : 'legacy';
+                void commit({ ...prefs, filters: { ...prefs.filters, aiImageModel } });
+              }}>
+                <option value="legacy">Tamarillo (default)</option>
+                <option value="sieve-q8" disabled={!sieveInstalled}>Sieve QUInt8 (experimental)</option>
+              </select>
+            </label>
+            <label class="xa-select-row">
+              Import Sieve model
+              <input type="file" accept=".onnx" disabled={sieveBusy} onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = '';
+                if (file) void updateSieveWeight(file);
+              }} />
+            </label>
+            {sieveInstalled && (
+              <button type="button" class="xa-action" disabled={sieveBusy} onClick={() => void updateSieveWeight()}>
+                Remove Sieve model
+              </button>
+            )}
             <label class="xa-select-row">
               Performance
               <select

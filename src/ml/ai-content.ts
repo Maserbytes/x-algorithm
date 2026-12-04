@@ -4,10 +4,16 @@ export const AI_TEXT_WORD_MINIMUM = 35;
 export const AI_TEXT_THRESHOLD = 0.98;
 export const AI_IMAGE_THRESHOLD = 0.96;
 
+export type AiImageModel = 'legacy' | 'sieve-q8';
+
+export function selectedAiImageModel(filters: { aiImageModel?: AiImageModel }): AiImageModel {
+  return filters.aiImageModel === 'sieve-q8' ? 'sieve-q8' : 'legacy';
+}
+
 export type AiDetectorKind = 'text' | 'image';
 export type AiModelLoadReason = 'empty worker' | 'idle release' | 'detector switch' | 'ranking switch';
 export type AiInput = { id: string; values: string[] };
-export type AiOutcome = 'likely' | 'ambiguous' | 'no_evidence' | 'failed' | 'deferred';
+export type AiOutcome = 'likely' | 'ambiguous' | 'no_evidence' | 'failed' | 'deferred' | 'abstained';
 export type AiDetectionResult = {
   outcomes: Array<{ id: string; outcome: AiOutcome }>;
   cacheHits: number;
@@ -67,10 +73,16 @@ export const AI_MODELS_META = {
   },
 } as const;
 
-export async function aiInputKey(kind: AiDetectorKind, value: string): Promise<string> {
+export function aiModelMeta(kind: AiDetectorKind, imageModel: AiImageModel = 'legacy') {
+  return kind === 'image' && imageModel === 'sieve-q8'
+    ? { ...AI_MODELS_META.image, revision: 'sieve-w5810-e43ea7da', dtype: 'uint8-pixels-v1', threshold: 0.95 }
+    : AI_MODELS_META[kind];
+}
+
+export async function aiInputKey(kind: AiDetectorKind, value: string, imageModel?: AiImageModel): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-  const model = AI_MODELS_META[kind];
+  const model = aiModelMeta(kind, imageModel);
   return ['v1', kind, model.revision, model.dtype, hash].join(':');
 }
 
@@ -79,12 +91,13 @@ export function resolveCachedAiOutcomes(
   items: AiInput[],
   keys: Map<string, string>,
   cached: Map<string, number>,
+  imageModel?: AiImageModel,
 ): {
   resolvedOutcomes: Map<string, AiOutcome>;
   uncachedItems: AiInput[];
   cacheHits: number;
 } {
-  const threshold = AI_MODELS_META[kind].threshold;
+  const threshold = aiModelMeta(kind, imageModel).threshold;
   const resolvedOutcomes = new Map<string, AiOutcome>();
   const uncachedItems: AiInput[] = [];
   let cacheHits = 0;
@@ -152,7 +165,7 @@ export function textForAiDetection(post: PostCandidate): string | null {
   return (words?.length ?? 0) >= AI_TEXT_WORD_MINIMUM ? text : null;
 }
 
-export function photosForAiDetection(post: PostCandidate): string[] {
+export function photosForAiDetection(post: PostCandidate, imageModel: AiImageModel = 'legacy'): string[] {
   const urls = new Set<string>();
   for (const media of post.media) {
     if (media.type !== 'photo') continue;
@@ -163,10 +176,11 @@ export function photosForAiDetection(post: PostCandidate): string[] {
       url.username = '';
       url.password = '';
       const format = url.searchParams.get('format');
+      const variant = url.searchParams.get('name');
       url.search = '';
       url.hash = '';
       if (format && /^(?:jpg|jpeg|png|webp)$/i.test(format)) url.searchParams.set('format', format.toLowerCase());
-      url.searchParams.set('name', 'small');
+      url.searchParams.set('name', imageModel === 'sieve-q8' && variant && /^(?:thumb|small|medium|large|orig|[0-9]{2,4}x[0-9]{2,4})$/.test(variant) ? variant : 'small');
       urls.add(url.href);
     } catch {
       // Ignore malformed or unsupported media.

@@ -43,10 +43,22 @@ export async function installWeight(asset: Asset, file: Blob) {
   }
 }
 
-export async function readWeight(asset: Asset) {
+async function storedWeight(asset: Asset) {
   const root = await directory();
-  const file = root ? await (await root.getFileHandle(asset.sha)).getFile() :
-    await (await (await caches.open(cacheName)).match(url(asset)))?.blob();
+  if (!root) return (await (await caches.open(cacheName)).match(url(asset)))?.blob();
+  try {
+    return await (await root.getFileHandle(asset.sha)).getFile();
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error;
+  }
+}
+
+export async function hasWeight(asset: Asset) {
+  return (await storedWeight(asset))?.size === asset.size;
+}
+
+export async function readWeight(asset: Asset) {
+  const file = await storedWeight(asset);
   if (!file) throw new Error('Import ' + asset.name + ' in Advanced settings.');
   return verify(asset, file);
 }
