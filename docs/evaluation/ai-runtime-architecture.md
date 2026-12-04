@@ -47,3 +47,11 @@ Ran the exact FP32 image weights under both `all` and `extended` WASM graph opti
 | Human photographs | 36 | 0 | 0 | 687 / 1,532 ms | 617 / 641 ms |
 
 The fixed inputs support parity, not broader detection accuracy. Setup ordering reversed between cohorts and medians were slower for extended on both cohorts (timing was exploratory, not replicated per cohort). Do not change graph settings by default. Reproduce with `scripts/eval-image-pilot.mjs` using the chosen graph option, then `scripts/compare-image-runtime-parity.py`. The follow-up also keeps other models loaded while a failed detector is in backoff; 89 tests, typecheck, builds and package checks passed.
+
+## Offline-optimized ORT format
+
+Converted the pinned FP32 image model locally with ONNX Runtime 1.24.4 and ONNX 1.20.1 using the [official ORT format converter](https://onnxruntime.ai/docs/performance/model-optimizations/ort-format-models.html) at Fixed optimization. The resulting 88,622,384-byte artifact (SHA-256 `cbdd1a2923ad1cc784e072c98e777f880de763a61cdfe52807e2b82220825841`) is slightly larger than the original 88,527,361-byte model; neither weights nor artifact are committed.
+
+`node scripts/bench-image-startup.mjs <pinned-image.onnx> compare-ort <converted.ort>` ran three fresh single-threaded processes per format. Medians ONNX vs. ORT: setup **779 vs. 634 ms**, warm inference **606 vs. 616 ms**, whole-process peak **714 vs. 668 MiB**. The synthetic logits matched. All 84 real-image encodings above also matched exactly. Exploratory real-cohort runs again disagreed on faster setup: 1,652 vs. 1,253 ms on PAMELA and 687 vs. 932 ms on human photos. This doesn't reduce download size and doesn't justify a second artifact or loader yet.
+
+The preview's optional diagnostics now label why a model had to load: empty worker, idle release, switching detectors, or switching to a neural ranking model. Warm reuse counts as zero startup. The label doesn't infer network cache state. This is local aggregate timing only, to help the next laptop check distinguish the cause of the repeat load.

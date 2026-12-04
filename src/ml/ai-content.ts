@@ -5,6 +5,7 @@ export const AI_TEXT_THRESHOLD = 0.98;
 export const AI_IMAGE_THRESHOLD = 0.96;
 
 export type AiDetectorKind = 'text' | 'image';
+export type AiModelLoadReason = 'empty worker' | 'idle release' | 'detector switch' | 'ranking switch';
 export type AiInput = { id: string; values: string[] };
 export type AiOutcome = 'likely' | 'ambiguous' | 'no_evidence' | 'failed' | 'deferred';
 export type AiDetectionResult = {
@@ -12,6 +13,7 @@ export type AiDetectionResult = {
   cacheHits: number;
   inferences: number;
   modelLoadMs: number;
+  modelLoadReason?: AiModelLoadReason;
   inferenceMs: number;
   imageLoadMs: number;
 };
@@ -19,6 +21,7 @@ export type AiDetectionResult = {
 export type AiBatchTiming = {
   queueWaitMs: number;
   modelLoadMs: number;
+  modelLoadReason?: AiModelLoadReason;
   imageLoadMs: number;
   inferenceMs: number;
 };
@@ -26,15 +29,19 @@ export type AiBatchTiming = {
 export function retainLastAiTiming(
   previous: AiBatchTiming | undefined, result: AiDetectionResult, queueWaitMs: number,
 ): AiBatchTiming | undefined {
-  if (!result.inferences && !result.modelLoadMs && !result.inferenceMs && !queueWaitMs) return previous;
-  return { queueWaitMs, modelLoadMs: result.modelLoadMs, imageLoadMs: result.imageLoadMs, inferenceMs: result.inferenceMs };
+  // A queued cache-only reply should not erase the last measured run.
+  if (!result.inferences && !result.modelLoadMs && !result.inferenceMs) return previous;
+  return {
+    queueWaitMs, modelLoadMs: result.modelLoadMs, imageLoadMs: result.imageLoadMs, inferenceMs: result.inferenceMs,
+    ...(result.modelLoadReason ? { modelLoadReason: result.modelLoadReason } : {}),
+  };
 }
 
 export function describeAiTiming(kind: AiDetectorKind, timing: AiBatchTiming): string {
   const duration = (ms: number) => ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : Math.round(ms) + ' ms';
   const steps = [
     'queue ' + duration(timing.queueWaitMs),
-    'model load ' + duration(timing.modelLoadMs),
+    'model load ' + duration(timing.modelLoadMs) + (timing.modelLoadReason ? ' (' + timing.modelLoadReason + ')' : ''),
   ];
   if (kind === 'image') steps.push('fetch & decode ' + duration(timing.imageLoadMs));
   steps.push('preprocess & run ' + duration(Math.max(0, timing.inferenceMs - timing.imageLoadMs)));

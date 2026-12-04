@@ -79,7 +79,7 @@ async function ensureModel(
     return { backend: activeBackend, modelId: modelChoice };
   }
 
-  await releaseAiModel();
+  await releaseAiModel('ranking switch');
   await releaseExtractor();
   const { pipeline, env } = await getTransformers();
   if (wasmBaseUrl && env.backends.onnx.wasm) {
@@ -162,7 +162,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   }
   try {
     if (req.type === 'release_ai') {
-      await releaseAiModel();
+      await releaseAiModel('idle release');
       await releaseExtractor();
       reply({ id: req.id, ok: true });
       return;

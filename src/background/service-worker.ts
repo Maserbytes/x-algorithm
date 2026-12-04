@@ -1766,6 +1766,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           cacheHits: swCacheHits + workerRes.cacheHits,
           inferences: workerRes.inferences,
           modelLoadMs: workerRes.modelLoadMs,
+          modelLoadReason: workerRes.modelLoadReason,
           inferenceMs: workerRes.inferenceMs,
           imageLoadMs: workerRes.imageLoadMs ?? 0,
         };

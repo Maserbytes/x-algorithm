@@ -5,6 +5,7 @@ import {
   type AiDetectionResult,
   type AiDetectorKind,
   type AiInput,
+  type AiModelLoadReason,
 } from './ai-content';
 
 export type { AiDetectionResult, AiDetectorKind, AiInput, AiOutcome } from './ai-content';
@@ -15,11 +16,13 @@ type Detector = {
   dispose(): Promise<unknown>;
 };
 let active: { kind: AiDetectorKind; detector: Detector } | undefined;
+let lastEviction: Exclude<AiModelLoadReason, 'empty worker'> | undefined;
 const failures = new Map<AiDetectorKind, number>();
 
-export async function releaseAiModel(): Promise<void> {
+export async function releaseAiModel(reason: Exclude<AiModelLoadReason, 'empty worker'>): Promise<void> {
   const previous = active;
   active = undefined;
+  if (previous) lastEviction = reason;
   await previous?.detector.dispose();
 }
 
@@ -29,7 +32,7 @@ export function residentAiDetector(): AiDetectorKind | undefined {
 
 async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise<Detector> {
   if (active?.kind === kind) return active.detector;
-  await releaseAiModel();
+  await releaseAiModel('detector switch');
   const model = AI_MODELS_META[kind];
   try {
     const { env, pipeline, RawImage } = await import('@huggingface/transformers');
@@ -131,6 +134,7 @@ export async function detectAiBatch(
               incomplete ??= 'deferred';
               continue;
             }
+            if (!isResident) result.modelLoadReason = active ? 'detector switch' : lastEviction ?? 'empty worker';
             detector = await loadDetector(kind, wasmBaseUrl);
           } catch {
             loadFailed = true;

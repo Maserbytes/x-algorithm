@@ -1,4 +1,5 @@
 """Compare paired runs of one exact model and one fixed classification policy."""
+import argparse
 import json
 import math
 import statistics
@@ -16,11 +17,14 @@ def read_run(filename):
     return run, rows
 
 
-def main(files):
-    reference, a = read_run(files[0])
-    candidate, b = read_run(files[1])
-    if any(reference[k] != candidate[k] for k in ("sha256", "threshold", "profile")) or a.keys() != b.keys():
-        raise ValueError("Model, policy or inputs differ")
+def main(args):
+    reference, a = read_run(args.reference)
+    candidate, b = read_run(args.candidate)
+    if any(reference[k] != candidate[k] for k in ("threshold", "profile")) or a.keys() != b.keys():
+        raise ValueError("Policy or matching inputs differ")
+    if reference["sha256"] != candidate["sha256"]:
+        if not args.converted_sha or candidate["sha256"] != args.converted_sha:
+            raise ValueError("Weights differ without a verified converted artifact")
     for k in a:
         if (a[k]["label"], a[k]["group"]) != (b[k]["label"], b[k]["group"]):
             raise ValueError(f"Inconsistent input label/group: {k}")
@@ -42,6 +46,8 @@ def main(files):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("Usage: compare-image-runtime-parity.py <reference.json> <candidate.json>")
-    sys.exit(main(sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference")
+    parser.add_argument("candidate")
+    parser.add_argument("--converted-sha", help="Expected hash of a converted artifact from the reference model")
+    sys.exit(main(parser.parse_args()))

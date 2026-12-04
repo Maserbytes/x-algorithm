@@ -158,6 +158,7 @@ it('keeps the last measured batch visible when a later request is entirely cache
   const cacheOnly = { outcomes: [], cacheHits: 1, inferences: 0, modelLoadMs: 0, inferenceMs: 0, imageLoadMs: 0 };
   expect(retainLastAiTiming(undefined, cacheOnly, 0)).toBeUndefined();
   expect(retainLastAiTiming(previous, cacheOnly, 0)).toBe(previous);
+  expect(retainLastAiTiming(previous, cacheOnly, 500)).toBe(previous);
   expect(describeAiTiming('image', previous)).toBe('queue 10 ms · model load 1.20 s · fetch & decode 350 ms · preprocess & run 350 ms');
   expect(describeAiTiming('text', { ...previous, imageLoadMs: 0 })).not.toContain('fetch & decode');
 });
@@ -221,4 +222,32 @@ it('leaves other models alone while the requested detector is in failure backoff
   expect(retry.modelLoadMs).toBe(0);
   expect(releaseOther).toHaveBeenCalledOnce();
   expect(f.pipeline).toHaveBeenCalledOnce();
+});
+
+it('distinguishes a true model load, warm reuse, and a reload after idle release', async () => {
+  const { detectAiBatch, releaseAiModel } = await fixture();
+  const { describeAiTiming, retainLastAiTiming } = await import('../src/ml/ai-content');
+  f.decode.mockResolvedValue({});
+  const infer = (id: string) => detectAiBatch('image', [{ id, values: [url + '&' + id] }], () => false);
+  const cold = await infer('cold');
+  expect(cold).toMatchObject({ modelLoadReason: 'empty worker', modelLoadMs: 23 });
+  const warm = await infer('warm');
+  expect(warm.modelLoadMs).toBe(0);
+  expect(warm.modelLoadReason).toBeUndefined();
+  await releaseAiModel('idle release');
+  const reloaded = await infer('reloaded');
+  expect(reloaded.modelLoadReason).toBe('idle release');
+  expect(describeAiTiming('image', retainLastAiTiming(undefined, reloaded, 0)!)).toContain('model load 23 ms (idle release)');
+});
+
+it('reports an actual detector or ranking switch without changing scores', async () => {
+  const { detectAiBatch, releaseAiModel } = await fixture();
+  f.decode.mockResolvedValue({});
+  await detectAiBatch('image', [{ id: '1', values: [url] }], () => false);
+  f.classify.mockResolvedValueOnce([{ label: 'AI', score: 0.99 }]);
+  const switched = await detectAiBatch('text', [{ id: '2', values: ['different text'] }], () => false);
+  expect(switched).toMatchObject({ modelLoadReason: 'detector switch', outcomes: [{ id: '2', outcome: 'likely' }] });
+  await releaseAiModel('ranking switch');
+  const afterRanking = await detectAiBatch('image', [{ id: '3', values: [url + '&new'] }], () => false);
+  expect(afterRanking).toMatchObject({ modelLoadReason: 'ranking switch', outcomes: [{ id: '3', outcome: 'likely' }] });
 });
