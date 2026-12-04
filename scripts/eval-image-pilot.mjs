@@ -1,5 +1,5 @@
 // Local, labeled, paired image evaluation. Never fetches assets or runs on a live feed.
-// Usage: node scripts/eval-image-pilot.mjs MODEL.onnx PROCESSOR_DIR MANIFEST.json IMAGE_DIR [tamarillo|pe-core|gpttrace]
+// Usage: node scripts/eval-image-pilot.mjs MODEL.onnx PROCESSOR_DIR MANIFEST.json IMAGE_DIR [tamarillo|pe-core|gpttrace] [default|all|extended|disabled]
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -7,10 +7,11 @@ import { AutoProcessor, RawImage, env as transformersEnv } from '@huggingface/tr
 import { InferenceSession, Tensor, env } from 'onnxruntime-web/wasm';
 import sharp from 'sharp';
 
-const [modelPath, processorDir, manifestPath, imageDir, profile = 'tamarillo'] = process.argv.slice(2);
+const [modelPath, processorDir, manifestPath, imageDir, profile = 'tamarillo', graphOptimizationLevel = 'default'] = process.argv.slice(2);
+if (!['default', 'all', 'extended', 'disabled'].includes(graphOptimizationLevel)) throw Error('Unknown graph optimization level');
 if (!['tamarillo', 'pe-core', 'gpttrace'].includes(profile)) throw Error('Unknown detector profile');
 if (![modelPath, processorDir, manifestPath, imageDir].every(Boolean)) {
-  throw Error('Usage: node scripts/eval-image-pilot.mjs MODEL.onnx PROCESSOR_DIR MANIFEST.json IMAGE_DIR [tamarillo|pe-core|gpttrace]');
+  throw Error('Usage: node scripts/eval-image-pilot.mjs MODEL.onnx PROCESSOR_DIR MANIFEST.json IMAGE_DIR [tamarillo|pe-core|gpttrace] [default|all|extended|disabled]');
 }
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
@@ -31,7 +32,10 @@ const beforeProcessor = performance.now();
 const processor = profile === 'tamarillo' ? await AutoProcessor.from_pretrained(resolve(processorDir)) : null;
 const processorLoadMs = performance.now() - beforeProcessor;
 const beforeSession = performance.now();
-const session = await InferenceSession.create(model, { executionProviders: ['wasm'] });
+const session = await InferenceSession.create(model, {
+  executionProviders: ['wasm'],
+  ...(graphOptimizationLevel === 'default' ? {} : { graphOptimizationLevel }),
+});
 const sessionMs = performance.now() - beforeSession;
 const threshold = 0.96;
 const rows = [];
@@ -106,6 +110,6 @@ try {
 }
 console.log(JSON.stringify({
   environment: 'Node WASM single thread; Transformers.js/Sharp Node image preprocessing',
-  profile, sha256: hash(model), modelBytes: model.length, processorLoadMs, sessionMs, threshold,
+  profile, graphOptimizationLevel, sha256: hash(model), modelBytes: model.length, processorLoadMs, sessionMs, threshold,
   processPeakRssKiB: process.resourceUsage().maxRSS, rows,
 }, null, 2));

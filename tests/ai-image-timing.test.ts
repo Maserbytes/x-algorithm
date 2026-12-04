@@ -208,3 +208,17 @@ it('does not evict a neural ranking model to serve an AI result already in the s
     vi.unstubAllGlobals();
   }
 });
+
+it('leaves other models alone while the requested detector is in failure backoff', async () => {
+  const { detectAiBatch } = await fixture();
+  f.pipeline.mockRejectedValueOnce(new Error('Fixture could not load image detector'));
+  const releaseOther = vi.fn().mockResolvedValue(undefined);
+  const items = [{ id: '1', values: [url] }];
+  const first = await detectAiBatch('image', items, () => false, undefined, undefined, releaseOther);
+  const retry = await detectAiBatch('image', items, () => false, undefined, undefined, releaseOther);
+  expect(first.outcomes).toEqual([{ id: '1', outcome: 'failed' }]);
+  expect(retry.outcomes).toEqual(first.outcomes);
+  expect(retry.modelLoadMs).toBe(0);
+  expect(releaseOther).toHaveBeenCalledOnce();
+  expect(f.pipeline).toHaveBeenCalledOnce();
+});

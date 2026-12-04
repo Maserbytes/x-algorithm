@@ -29,7 +29,6 @@ export function residentAiDetector(): AiDetectorKind | undefined {
 
 async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise<Detector> {
   if (active?.kind === kind) return active.detector;
-  if ((failures.get(kind) ?? 0) > Date.now()) throw new Error('AI model temporarily unavailable');
   await releaseAiModel();
   const model = AI_MODELS_META[kind];
   try {
@@ -119,7 +118,13 @@ export async function detectAiBatch(
         continue;
       } else {
         if (!detector) {
-          const started = residentAiDetector() === kind ? undefined : performance.now();
+          const isResident = residentAiDetector() === kind;
+          if (!isResident && (failures.get(kind) ?? 0) > Date.now()) {
+            loadFailed = true;
+            incomplete = 'failed';
+            continue;
+          }
+          const started = isResident ? undefined : performance.now();
           try {
             if (started !== undefined && beforeModelLoad) await beforeModelLoad();
             if (signal?.aborted || isObsolete()) {

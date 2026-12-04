@@ -36,3 +36,14 @@ Relevant primary sources: [Chrome offscreen API](https://developer.chrome.com/do
 All logits matched. Dual residency saved 30% elapsed time here but added 58 MiB at peak and 116 MiB in the highest after-job sample. These are whole Node process numbers, not browser incremental memory. Keep a single resident model on memory-constrained hardware. A bounded two-session candidate is worth testing on devices that have measured headroom, not as the default. Separate workers would add overhead and neither this result nor the observed laptop workload justifies them.
 
 Next: test shorter cold starts with the same pinned weights against real-image score parity and controlled browser captures. Compare cache-hit and empty-cache runs, record whether an image-only reload follows idle eviction rather than switching, and gather frame pacing plus browser working-set deltas before changing memory budgets. Do not prefetch models or schedule keepalive just to hide setup costs.
+
+## Real-image parity follow-up
+
+Ran the exact FP32 image weights under both `all` and `extended` WASM graph optimization on 24 modern PAMELA examples and 18 Wikimedia photos, using both the source and a resized quality-45 JPEG of each. All 42 source hashes matched the existing pinned manifests; the same pinned processor config was used. Each cohort had its own fresh process per mode; order was all/extended for PAMELA and extended/all for Wikimedia.
+
+| Cohort | Inputs | Largest paired score difference | Decision changes | Session setup all / extended | Inference median all / extended |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Modern generated/photo-style and art | 48 | 0 | 0 | 1,652 / 1,137 ms | 592 / 646 ms |
+| Human photographs | 36 | 0 | 0 | 687 / 1,532 ms | 617 / 641 ms |
+
+The fixed inputs support parity, not broader detection accuracy. Setup ordering reversed between cohorts and medians were slower for extended on both cohorts (timing was exploratory, not replicated per cohort). Do not change graph settings by default. Reproduce with `scripts/eval-image-pilot.mjs` using the chosen graph option, then `scripts/compare-image-runtime-parity.py`. The follow-up also keeps other models loaded while a failed detector is in backoff; 89 tests, typecheck, builds and package checks passed.
