@@ -1,0 +1,1229 @@
+# X Algorithm engineering handoff · 4 December 2026
+
+## Resume here
+
+The checkout at `D:/x-algorithm` is on local branch `feat/next-gen-local-inference`. Development paused at the user's request to conserve usage. This is a resumable engineering checkpoint. Release acceptance, package installation, and signed-in validation are pending. No push, merge, publication or change to the installed extension occurred in this assignment.
+
+**Next implementation step.** Add a worker-side experimental QUInt8 adapter at `src/ml/sieve/detector.ts`, first exercising it directly against the supplied model and an upstream reference image. Use the pinned local ORT Web WASM assets and one thread. Call `readWeight(SIEVE_Q8)`, create a single session, check its I/O contract, and run `selftestInput(384)` before accepting it. Use a fresh single-threaded WASM run to establish the reference on this machine. Dispose of a rejected or superseded session. The existing verifier measured native CPU execution. Worker execution and decoded-pixel parity are the next unknowns.
+
+In that adapter, validate encoded length and decoded dimensions before allocating large buffers, check cancellation around fetch, decode, each model pass and result delivery, and consume the existing pixel helpers. Use the upstream TTA decision band on the calibrated first logit. Average raw logits before final calibration. Flat, noisy, tiny, degraded or invalid input needs an explicit abstain/failure path. The current detector result type has no distinct quality-abstention score: do not encode abstention as zero, cache it as a normal score, or fabricate a human verdict. Start with a reference fixture covering each branch. Then connect the adapter through the serialized worker and opt-in setting, propagating model selection into both service-worker and worker cache keys. Keep the existing image detector as the default until the remaining gates pass. This preserves one resident heavyweight session and keeps geographical decisions upstream of neural admission.
+
+**Cheap verification first on resume.** Use `npm run typecheck` and targeted Vitest runs with `--maxWorkers=1` for the changed files. The changed branch has not passed these gates yet. Run the full suite after wiring. Check package scripts before invoking browser suites: the existing local Playwright harness starts a browser/profile and conflicts with the user's Chrome rule. Use an authorized hosted fixture environment for launch-based suites and the already-open Chrome for authentic local testing.
+
+## Branches and decisions
+
+- Protected baseline and last fetched remote stable branch: `2e7630e682d4be3f5f2e5698a648e50d7b54661d`. The integration branch starts here. Other branches and worktrees are preserved.
+- Dot reviewed through `71fe85ccc3dfcbbc9679a5a2075892a69e5a7687`. After Gemini's audited `f7ab93d`, only the hosted memory/reload comparison changed. Keep the existing 45-second release and 90-second worker termination while testing. The shorter post-disposal grace is a candidate, not a locally validated policy.
+- Local commit `4c7811b68a12aaae58008b7c21fa74d2c510a205` brings in the selected runtime, product and test changes. Includes serialized disposal, residency-aware scheduling and cache recovery, owner/request cancellation and stale fetch aborts, timing diagnostics, audit evidence attribution, standalone media disclosures, promotion safeguards, and package verification. Dot's evaluation corpus, ancillary benchmark programs, and documentation history remain available in its remote-tracking branch. See `research/results/dot.patch` for its source delta.
+- Local commit `5f908561ddb0157cc378e85ba08ecdb2aad679c3` preserves the new draft source. The native-ad fix handles a later placement wrapper containing the impression pixel. Its regression test and the increased 5,120-post burst **per mode** have been written, not run. Neither the Sieve pixel module nor the model store is reachable from the extension's inference path yet.
+- A direct dependency on the existing installed ORT Web revision was recorded to match the packaged WASM assets. Do not substitute a different runtime's loaders. Existing text processing and rollback still depend on Transformers.js.
+- Private local import is the starting strategy for experimental weights. The store checks size and digest before installation and again on read, uses OPFS writable close for commit, and offers Cache Storage where OPFS directory access is unavailable. Installation UI, corruption recovery UX, quota/error handling tests and interrupted-write tests are pending. The upstream Sieve code notice is included. Redistribution permission for weights and derivatives is unresolved. Neither archive nor model weights are tracked.
+- Preserve priority for account/country exclusions, exact identity with resolution/encoding-aware keys, and independently versioned model/preprocessing scores. No perceptual-hash verdict reuse. No production thresholds, new sensitivity modes, GPU acceleration or semantic auto-hide were enabled.
+
+## Verification and results
+
+The stable Antigravity unit suite passed **55/55 tests in 12 files** in 146.06 seconds. The stable content benchmark ran and its JSON is in `research/results/stable-content.json`. This is the pre-change baseline only. No comparable final browser/frame/memory/throughput measurements exist yet.
+
+The last operation completed both native CPU runs with exit code zero. Hardware was an Intel Core i3-4005U at 1.70 GHz, Intel HD Graphics Family, Windows, approximately 4 GB RAM. The Python environment is 3.11.17 with ONNX 1.23.2, ORT 1.31.1, NumPy 2.1.3 and Pillow 11.1.0. A missing MSVC DLL initially prevented ORT import. A local-only `research/venv/Lib/site-packages/local-runtime.pth` points at the existing Codex bundled runtime DLL directory. If moving machines, install an appropriate MSVC runtime or update this environment-local path. Each precision ran separately with one CPU thread, six executions of the same deterministic tensor (first plus five warm), then a single-view Pillow comparison against upstream reference images. Init is sampled once and excludes download. These are native kernel observations, not WASM, end-to-end latency, accuracy estimates or a laptop soak.
+
+| Precision | Session init ms | First ms | Warm median ms | Warm max ms | Probe logit | Reference images | Mean / max absolute score difference vs FP16 reference |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| uint8 | 1490.8 | 1228.9 | 1050.6 | 1516.8 | -0.186451 | 17 | 0.0748 / 0.5025 |
+| fp16 | 2489.1 | 1139.7 | 1238.5 | 1525.3 | 0.570122 | 17 | 0.0002 / 0.0022 |
+
+The supplied QUInt8 graph matched 23,820,955 bytes and SHA-256 `e43ea7da0e1d08620062d00152094ab0c670fbdc971918ef7c3307c427a55cd3`. The downloaded FP16 graph matched 43,772,286 bytes and SHA-256 `8392faaf0191c339ed76cf68861b1f4fac15da67e8669fa222e3181c59b2d748`. Both passed ONNX checking and executed. Both take float `input[batch,3,384,384]` and return float `logit[batch,1]`. QUInt8 has 1,072 nodes including 49 each of MatMulInteger and DynamicQuantizeLinear. External tensors were checked. QUInt8's reference-image differences illustrate the need for separate calibration. Only the FP16 verifier enforces the upstream PIL reference-score error bounds.
+
+Tamarillo English text Q8 at revision `8d8113c4f95f37bc90dbfffab564bba2fc1ed5d4` was downloaded with its config/tokenizer. Its 70,426,604-byte file matched the requested SHA-256. The graph passed checking and exposes int64 `input_ids` and `attention_mask` and float `logits[batch,2]`. The model config maps index 1 to `ai_generated`; the tokenizer config advertises 8,192 tokens, whereas the supplied evaluation used a 512-token cap. Local text execution, actual tokenization/probability parity and comparative measurements remain pending.
+
+Chrome's extension automation backend was unavailable, and the existing signed-in Chrome window was located. The user explicitly permits visible screen control as fallback. No new Chrome process, window or profile was launched. No authenticated feed test, DevTools trace, actual offscreen lifecycle run, browser restart, release build or Android device run was completed during this assignment.
+
+## Evidence and reproducibility
+
+The expected `research` directory was absent. Seven supplied files were located in chat attachments, preserved under `research/originals/`, and both ZIPs passed CRC checks. Their recorded SHA-256 values are in `research/results/inputs.sha256.json`. No separately attached copy of “Build Sieve Uint8 Dyn.py” was located; the archive includes the original builder. The supplied report, original scores, and results JSON from Gemini are external evidence until independently reproduced.
+
+- `research/sieve_w5810_uint8_dyn_onnx/` — original verified model, sums and builder.
+- `research/x_algorithm_validation_artifacts/` — extracted scripts, results and manifests. The full original evaluation image corpus is not included in the archive.
+- `research/sieve-upstream/` — pinned v0.14.0 checkout at `e7ed6842c597c180e6512e4cd1941b5fb978da95`, including MIT notice, reference JPEGs and scores.
+- `research/w5810_best_fp16.onnx`, `research/text-model/`, `research/text-model.json`, `research/venv/` — pinned development-only inputs and runtime.
+- `research/results/{native-uint8.json,native-fp16.json,checked-graphs.txt,stable-tests.txt,stable-content.json,dot.patch,inputs.sha256.json}` — local evidence. Some folders are ignored by design and must be transferred privately if resuming on another machine. A Git clone alone does not contain these files.
+- The improved builder refuses an existing output filename and checks expected output digest, size and quantized node counts. It has **not** been used to regenerate and compare a candidate binary. Use a fresh destination and unique intermediate path if rebuilding. Archive originals stay untouched.
+
+From the repository root, the already-completed native runs can be reproduced independently if needed:
+
+```powershell
+research/venv/Scripts/python.exe scripts/verify-sieve.py uint8 research/sieve_w5810_uint8_dyn_onnx/sieve_w5810_uint8_dyn.onnx research/sieve-upstream
+research/venv/Scripts/python.exe scripts/verify-sieve.py fp16 research/w5810_best_fp16.onnx research/sieve-upstream
+```
+
+## Modified files
+
+### Reviewed Dot changes and research exclusions
+
+- `.gitignore`
+- `scripts/package.mjs`
+- `scripts/verify-package.mjs`
+- `src/background/service-worker.ts`
+- `src/content/timeline-app.tsx`
+- `src/dashboard/dashboard.tsx`
+- `src/filters/promotion.ts`
+- `src/geo/blocked-log-utils.ts`
+- `src/ml/ai-content-worker.ts`
+- `src/ml/ai-content.ts`
+- `src/ml/ml.worker.ts`
+- `src/ml/ragebait-detector.ts`
+- `src/offscreen/offscreen.ts`
+- `src/popup/popup.tsx`
+- `src/ranking/ranker.ts`
+- `src/storage/db.ts`
+- `src/types/domain.ts`
+- `tests/ai-disclosure-live.test.ts`
+- `tests/ai-image-timing.test.ts`
+- `tests/browser/model-cache-lifecycle.ts`
+- `tests/country-audit-evidence.test.ts`
+- `tests/live-filter-signals.test.ts`
+- `tests/offscreen-scheduler.test.ts`
+- `tests/package-contract.test.mjs`
+- `tests/semantic-and-ragebait.test.ts`
+- `tests/transformer-burst.test.ts`
+
+### Experimental groundwork and regression fixes
+
+- `package-lock.json`
+- `package.json`
+- `public/licenses/Sieve-MIT.txt`
+- `scripts/build-sieve-uint8.py`
+- `scripts/verify-sieve.py`
+- `src/content/native-ads.ts`
+- `src/ml/model-store.ts`
+- `src/ml/sieve/pixels.d.ts`
+- `src/ml/sieve/pixels.js`
+- `tests/integration-audit-regressions.test.ts`
+- `tests/transformer-burst.test.ts`
+
+## Remaining work and release gates
+
+1. Finish and test the isolated Sieve adapter, model installation/removal, explicit abstention, precision-specific identifiers, conditional TTA, degradation safeguards and reference-image parity through real decoded browser pixels. Bound decode/resample buffers, including extreme aspect ratios. Keep structural metadata declarations distinct from authenticated provenance and disclosure.
+2. Connect optional model selection across popup, service worker, offscreen scheduler, worker residency, score cache and result invalidation. Validate fallback on platforms without offscreen documents. Verify interrupted downloads/imports, quota, offline reuse, corruption and concurrent requests. Check numerical GPU/CPU decision parity, software-adapter rejection and device loss before allowing hardware acceleration. Test one versus two threads in separate fresh runtimes. Preserve legacy models and settings.
+3. Evaluate ModernBERT at the specified threshold against TMR with the actual tokenizer and masks. Preserve the 35-word minimum and language/script guards. Recalculate exported score metrics by split, word count and domain. Evaluate unseen independent images and text, including altered/recompressed real images and genuine non-native/social writing. Record denominators, uncertainty, precision-specific recall and false positives. Do not promote experimental defaults using the threshold-selection samples.
+4. Run all deterministic, integration, stress and model lifecycle regressions. Require zero known-country fixture leaks, including under neural saturation. Exercise 50,000-entry index persistence, evictions, handle changes, preference revisions, recycled DOM, cancellations, cross-tab/offscreen and restart scenarios. Include the native-ad regression.
+5. Measure matched stable, Dot, FP16, QUInt8, final and extension-disabled configurations, with isolated filter toggles, multiple repetitions and the original timing/memory metric list below. Separate extension-context memory from whole-browser totals. Perform the 15–30 minute low-end soak with active and idle periods.
+6. Use the user's existing signed-in Chrome window and DevTools. Never kill or launch Chrome or a new profile/window. If minimized restore it; use Chrome extension control or the authorized visible `desktop_touch` screen controls. Never use `desktop_touch.browser_*`. Preserve original extension/settings, avoid two active builds simultaneously, verify actual rendered X posts and restore the original state. No X account mutations. Coordinate browser restart coverage through an allowed separate test environment if a local restart conflicts with this rule.
+7. Only after image/text stability, investigate opt-in Potion semantic candidate scoring. Require corroboration for actions. Review model/dataset licensing before any redistribution. Build, verify, package and distinguish installed/executed targets from build-only targets. Disclose physical Edge Android limitations. Update the engineering journal, raw evidence and comparison report. Push the isolated branch only when ready. Do not publish a release or merge into main.
+
+## Original implementation requirements, verbatim as received
+
+The following preserves the complete available assignment text, including repeated language. The recorded user message ends mid-word in section 29.C at “End-to-end filte”. Earlier sections specify the performance metrics, acceptance criteria and distribution restrictions. No missing closing text has been reconstructed.
+
+X Algorithm — Next-Generation AI Filtering Implementation
+
+1. Mission
+
+Act as the principal engineer responsible for delivering the next generation of X Algorithm.
+
+We have completed extensive architectural research, competitor analysis, real model benchmarks, quantization experiments and Chromium runtime validation.
+
+Your task is now to independently verify the supplied research, implement the strongest validated solutions, test them on our actual hardware and deliver a thoroughly tested release candidate.
+
+Do not merely produce another research report.
+
+Continue through implementation, testing, debugging, optimization and regression verification. Treat intermediate milestones as progress checkpoints rather than task completion.
+
+2. Repository and protected baseline
+
+Local repository:
+"D:\x-algorithm"
+
+GitHub:
+https://github.com/Maserbytes/x-algorithm
+
+Stable development branch:
+"feat/v1.3.0-architecture-rebuild"
+
+Protected stable checkpoint:
+"2e7630e682d4be3f5f2e5698a648e50d7b54661d"
+
+Experimental branch:
+"dot/autonomous-optimization"
+
+Inspect the latest remote state and review the experimental branch, including changes made after Gemini's audited commit:
+
+"f7ab93dfff00da8975ee2ac8e573788f846d33e5"
+
+Create a separate integration branch, such as:
+
+"feat/next-gen-local-inference"
+
+Preserve the verified baseline. Do not overwrite existing branches, merge into main or publish a release.
+
+Review Dot's changes individually rather than blindly merging everything.
+
+3. Supplied research artifacts
+
+Locate and inspect the following files supplied alongside this prompt:
+
+- "X Algorithm Experimental Validation Report.md"
+- "x_algorithm_validation_artifacts.zip"
+- "sieve_w5810_uint8_dyn_onnx.zip"
+- "Build Sieve Uint8 Dyn.py"
+- "per_image_quantized_scores.csv"
+- "per_image_quantized_scores.json"
+- "per_text_prediction_scores.csv"
+- "per_text_prediction_scores.json"
+
+The model archive contains:
+
+- "sieve_w5810_uint8_dyn.onnx"
+- "SHA256SUMS.txt"
+- "build_sieve_uint8_dyn.py"
+
+Use these actual artifacts instead of unnecessarily repeating the entire cloud research assignment.
+
+4. Mandatory preservation requirements
+
+Preserve all existing user-facing functionality, including:
+
+- Country and regional filtering.
+- Numeric account identity.
+- Pre-render geographical filtering.
+- L0/L1/L2 persistent caching.
+- Existing 50,000-entry blocked-account index.
+- Rate-limited geographical verification.
+- Smooth and Strict filtering modes.
+- Quote and repost inheritance.
+- Native advertisement filtering.
+- Organic promotion detection.
+- Ragebait detection.
+- AI-generated image and text detection.
+- Custom topic and account filtering.
+- Existing user settings, feedback and reversible decisions.
+- Chrome, Edge desktop and Edge Android compatibility.
+
+Deterministic geographical and account filtering must always retain hard priority over probabilistic content classification.
+
+No AI workload may delay or override a known geographical exclusion.
+
+Do not reduce feature coverage merely to obtain impressive performance numbers.
+
+5. Integrate verified Dot improvements
+
+Inspect the experimental branch and selectively retain validated improvements involving:
+
+- Model-affinity scheduling.
+- Worker lifecycle synchronization.
+- Model unloading races.
+- Stale image-download cancellation.
+- Owner-based cancellation.
+- Standalone AI image disclosure detection.
+- Country audit logging.
+- Affiliate promotion false-positive fixes.
+- Queue and inference timing diagnostics.
+- Cache lifecycle handling.
+- Existing regression tests.
+
+Verify that each integrated change preserves the stable country's filtering guarantees.
+
+Avoid duplicate implementations of functionality that already exists.
+
+6. Primary AI image engine: Sieve
+
+Upstream repository:
+https://github.com/Phineas1500/sieve-ai-image-detector
+
+Pinned upstream release:
+https://github.com/Phineas1500/sieve-ai-image-detector/releases/tag/v0.14.0
+
+Source revision inspected during research:
+"e7ed6842c597c180e6512e4cd1941b5fb978da95"
+
+Original model:
+"w5810_best_fp16.onnx"
+
+Size:
+"43,772,286 bytes"
+
+SHA-256:
+"8392faaf0191c339ed76cf68861b1f4fac15da67e8669fa222e3181c59b2d748"
+
+Download:
+https://github.com/Phineas1500/sieve-ai-image-detector/releases/download/v0.14.0/w5810_best_fp16.onnx
+
+Primary CPU model
+
+Use the supplied experimental model:
+
+"sieve_w5810_uint8_dyn.onnx"
+
+Size:
+"23,820,955 bytes"
+
+SHA-256:
+"e43ea7da0e1d08620062d00152094ab0c670fbdc971918ef7c3307c427a55cd3"
+
+ChatGPT independently verified that the supplied archive contains a model with exactly this size and checksum.
+
+Before integration:
+
+- Verify the archive.
+- Verify the extracted artifact.
+- Validate the ONNX graph.
+- Execute the actual model.
+- Verify input/output names, shapes and types.
+- Check numerical outputs against reference samples.
+- Validate runtime compatibility.
+- Confirm there are no unexpected external tensor dependencies.
+
+Do not treat checksum verification alone as proof of model correctness.
+
+Quantization specification
+
+Convert original FP16 graph tensors and applicable types to FP32, then use:
+
+quantize_dynamic(
+    model_input=fp32_path,
+    model_output=output_path,
+    per_channel=False,
+    weight_type=QuantType.QUInt8,
+    op_types_to_quantize=["MatMul", "Gemm"],
+)
+
+Expected graph statistics:
+
+- Total nodes: 1,072.
+- MatMulInteger: 49.
+- DynamicQuantizeLinear: 49.
+
+Keep convolution, dynamic-activation attention operations, normalization, softmax and other excluded operations in FP32.
+
+The supplied builder uses:
+
+- Python 3.11.2
+- ONNX 1.23.2
+- ONNX Runtime 1.31.1
+- NumPy 2.1.3
+- Pillow 11.1.0
+
+Use compatible, verified dependency versions.
+
+Improve the builder to enforce expected output integrity rather than simply printing its checksum.
+
+If rebuilding produces a different binary, investigate whether this is serialization nondeterminism or an actual graph/weight difference. Do not silently replace the verified artifact.
+
+7. Preserve Sieve's preprocessing and forensic behavior
+
+Do not import the entire Sieve browser extension.
+
+Adapt its relevant MIT-licensed inference components into X Algorithm's existing architecture.
+
+Preserve:
+
+- Resize shorter side to 440 pixels.
+- Center crop to 384 × 384.
+- PIL-compatible bilinear resampling.
+- RGB channel ordering.
+- ImageNet normalization.
+- Raw output logit interpretation.
+- Calibration using sigmoid(logit + 0.20).
+- Conditional second-pass TTA.
+- Native-resolution crop for the second pass where appropriate.
+- Small-image alternative second view.
+- Degenerate-image handling.
+- Compression/degradation assessment.
+- Numerical backend self-testing.
+
+Conditional TTA should follow upstream behavior, initially using the first-pass score band 0.25–0.85.
+
+Average the appropriate raw logits before final calibration.
+
+Preserve the degradation abstention guard:
+
+"block >= 1.8 || d12 < 0.528"
+
+Such inputs should not receive an unsupported hard-hide verdict.
+
+Do not silently classify failed or skipped inference as human-generated.
+
+Validate preprocessing parity against Sieve's reference images and outputs.
+
+8. Provenance and metadata
+
+Review Sieve's structural PNG/JPEG metadata parser.
+
+Integrate useful high-confidence evidence where appropriate, but distinguish:
+
+- Cryptographically verified provenance.
+- Unsigned metadata declarations.
+- Explicit author disclosures.
+- Probabilistic neural classification.
+
+Unsigned C2PA strings or structural metadata alone must not be treated as cryptographically authenticated provenance.
+
+Avoid loading the expensive vision model unnecessarily when an independently sufficient deterministic filtering decision already exists.
+
+Absence of metadata must never be interpreted as proof of human authorship.
+
+9. Image confidence calibration
+
+Previous research found:
+
+- Sieve FP16 AUROC: 0.9698 on 599 held-out images.
+- Current Tamarillo Tiny AUROC: 0.6505 on the same dataset.
+- Sieve QUInt8 AUROC: 0.9854 on a separate 240-image subset.
+- Sieve FP16 AUROC: 0.9847 on that same subset.
+
+ChatGPT independently recalculated the QUInt8 results from the exported raw scores:
+
+Threshold| Recall| False-positive rate
+0.90| 81.7%| 0.83%
+0.95| 77.5%| 0/120
+0.96| 75.8%| 0/120
+0.98| 68.3%| 0/120
+
+Use 0.95 as the initial conservative experimental QUInt8 auto-hide threshold.
+
+Investigate configurable sensitivity modes and an ambiguous/no-hide range.
+
+Calibrate FP16 and QUInt8 independently. Their individual scores differ even though aggregate AUROC is nearly identical.
+
+Do not use the supplied held-out dataset for both final threshold selection and final unbiased evaluation.
+
+Validate on additional diverse, independently labeled images, especially:
+
+- Smartphone portraits.
+- Genuine photography.
+- Screenshots.
+- Memes.
+- Human artwork.
+- CGI and gaming images.
+- AI-edited genuine photos.
+- Modern previously unseen generators.
+- JPEG/WebP recompression.
+- Multiple X delivery resolutions.
+
+Prioritize approximately 1% or lower false-positive rates for default automatic hiding, subject to meaningful recall and statistical uncertainty.
+
+Do not claim a zero false-positive rate from a small evaluation sample.
+
+Keep the original Tamarillo image detector available during development for A/B comparison and rollback, without requiring ordinary users to download both models.
+
+10. Hardware-adaptive inference architecture
+
+Implement a unified inference interface with runtime backend selection.
+
+GPU path
+
+Use the original Sieve FP16 model with WebGPU where supported.
+
+Requirements:
+
+- Detect actual hardware adapters.
+- Reject software fallback adapters when unsuitable.
+- Verify supported operators.
+- Perform numerical self-tests.
+- Benchmark actual performance.
+- Handle device loss and initialization failures.
+- Automatically fall back to WASM.
+
+Sieve's existing self-test compares GPU and WASM logits with a tolerance of 0.5.
+
+Preserve compatibility with the upstream test but strengthen it using multiple representative reference tensors and real-image decision parity.
+
+Do not accept a GPU backend simply because session creation succeeds.
+
+CPU path
+
+Use the verified Sieve dynamic QUInt8 model.
+
+Default to single-threaded WASM on constrained devices.
+
+Experimentally evaluate one and two threads in separate fresh runtime instances.
+
+Only enable multithreading automatically where measured performance and resource consumption justify it.
+
+Do not rely solely on rounded browser device-memory values to select hardware tiers.
+
+Use runtime capability detection, measured inference performance and conservative resource budgets.
+
+Edge Android
+
+Feature-detect offscreen documents, workers, WASM, OPFS and WebGPU.
+
+Retain a compatible fallback architecture.
+
+Do not remove Android support because a desktop-only inference mechanism is easier to implement.
+
+If physical Android testing is unavailable, explicitly report that limitation.
+
+11. Model loading and lifecycle
+
+Investigate direct ONNX Runtime Web inference rather than relying on Transformers.js pipelines for every operation.
+
+Do not unnecessarily remove Transformers.js components still required for tokenization, existing text processing or compatibility.
+
+Implement verified, persistent model storage through OPFS where available, with a compatible fallback.
+
+Requirements:
+
+- Pinned model versions and URLs.
+- SHA-256 verification.
+- Atomic installation.
+- Corruption recovery.
+- Interrupted-download recovery.
+- Download progress reporting.
+- Storage quota handling.
+- Explicit model removal.
+- Offline inference after installation.
+
+Retain a single heavyweight model slot on weak hardware unless testing justifies another arrangement.
+
+Preserve or improve the existing 45-second idle release and 90-second worker termination behavior.
+
+Investigate whether these durations remain optimal with smaller models and faster session creation.
+
+Measure the entire cold-start sequence separately from cached session recreation.
+
+Previous cloud results of approximately 240 ms session reload do not establish that the same result is achievable on our laptop.
+
+Avoid repeated model switching, unnecessary downloads and stale queue processing.
+
+12. AI text model upgrade
+
+Primary replacement candidate:
+https://huggingface.co/Tamarillo/ai-text-forensics-guard-tiny-en
+
+Artifact:
+"onnx/model_quantized.onnx"
+
+Expected size:
+"70,426,604 bytes"
+
+Expected SHA-256:
+"8d340b157e6d04f55b50571fbb80b0d83124bc3b9ec2c3a60427ce899d1c7485"
+
+Compare against the existing pinned TMR Q8 model.
+
+Preserve:
+
+- "AI_TEXT_WORD_MINIMUM = 35".
+- Existing English and Latin-script eligibility guards.
+- Explicit disclosure detection.
+- Existing user controls.
+
+Use 0.95 as the initial experimental auto-hide threshold.
+
+Independently verify the actual model's tokenizer configuration, label mapping, attention masks, input names, truncation and output probability calculation.
+
+Evaluate particularly:
+
+- 35–75-word posts.
+- 75–150-word posts.
+- Longer posts.
+- Casual social-media writing.
+- Human-edited AI text.
+- Non-native English writing.
+
+Research found a substantial short/medium-text improvement but weaker performance on some long and human-edited content.
+
+Do not assume ModernBERT universally dominates the existing model.
+
+Retain the best validated behavior without imposing two-model inference on every post.
+
+13. Content cache safety
+
+Improve exact content caching without unsafe perceptual verdict sharing.
+
+Use:
+
+- Canonical X media identifiers where identity is reliable.
+- Exact content hashes.
+- In-flight request deduplication.
+- Versioned model, precision and preprocessing cache keys.
+- Appropriate invalidation on model changes.
+
+Account for different resolution and compression variants of the same media because the detector may produce different scores on them.
+
+Do not blindly reuse a verdict derived from a low-resolution image for a higher-resolution version.
+
+Never transfer a hard-hide verdict between distinct images solely because their perceptual hashes match.
+
+Gemini's actual experiments found 40–48% false-merge rates between genuine photos and AI-edited versions using common perceptual hashes.
+
+Do not implement this unsafe optimization.
+
+Preserve user overrides and prevent old model scores from contaminating new model classifications.
+
+14. Semantic filtering — second implementation phase
+
+After the vision and text inference paths are stable, investigate:
+
+https://huggingface.co/minishlab/potion-base-8M
+
+Actual tested ONNX artifact size:
+30,240,854 bytes.
+
+Research reported extremely fast embedding inference, but its classification validation was too small for production auto-hide decisions.
+
+Use it initially for:
+
+- Improved custom topic matching.
+- Semantic candidate selection.
+- Ragebait candidate scoring.
+- Organic promotion candidate scoring.
+- Engagement bait recognition.
+
+Preserve existing deterministic and contextual safeguards.
+
+Do not automatically hide content based on embedding similarity alone.
+
+Require larger evaluation datasets and corroborating evidence before enabling new semantic classifiers by default.
+
+Protect satire, friendly banter, political disagreement, legitimate criticism, news, independent project launches and genuine recommendations.
+
+Only load the semantic model when its features are enabled and resource constraints permit.
+
+15. Browser and extension integration
+
+Use the existing project architecture wherever practical.
+
+Integrate Sieve's inference engine, not its independent background worker, all-sites permissions, content scripts, popup or settings interface.
+
+Review the existing offscreen document and worker lifecycle before making changes.
+
+Test the complete real MV3 offscreen lifecycle using the supported browser APIs, not merely an extension HTML page opened as a tab.
+
+Verify:
+
+- Offscreen creation.
+- Messaging.
+- Worker initialization.
+- Session release.
+- Worker termination.
+- Model installation.
+- Cancellation.
+- Cross-origin image retrieval.
+- CSP compatibility.
+- Runtime asset packaging.
+- Browser restart recovery.
+
+Only request permissions necessary for X Algorithm's actual operation.
+
+No broad all-sites permission should be introduced merely because Sieve uses it.
+
+Keep all inference local.
+
+Do not introduce mandatory external inference APIs or recurring server costs.
+
+16. Licensing and distribution
+
+Preserve appropriate MIT and Apache-2.0 notices and attribution.
+
+Independently review the license governing Sieve's released weights and derivative quantized artifacts.
+
+Sieve's source-code license does not, by itself, settle every model-weight or upstream dataset issue.
+
+Resolve distribution terms before bundling, hosting or publishing derived weights.
+
+Downloading directly from upstream is not automatically a solution to licensing restrictions.
+
+If derivative distribution remains unresolved, keep the quantized artifact in development testing and identify a compliant
+Sieve's source-code license does not, by itself, settle every model-weight or upstream dataset licensing issue.
+
+Resolve distribution terms before bundling, hosting or publishing derivative weights.
+
+Downloading directly from upstream is not automatically a solution to licensing restrictions.
+
+If derivative distribution remains unresolved, keep the quantized artifact in development testing and identify a compliant distribution strategy.
+
+Do not introduce any mandatory paid infrastructure, inference APIs or recurring server expenses.
+
+17. Local research artifacts
+
+All supplied Gemini research artifacts are located in:
+
+"D:\x-algorithm\research"
+
+Inspect this directory before beginning implementation.
+
+Extract the archives into organized subdirectories and verify their checksums.
+
+Preserve the original research artifacts so that experiments remain reproducible.
+
+Add appropriate exclusions to ".gitignore" to prevent accidentally committing:
+
+- Downloaded model weights.
+- Quantized ONNX binaries.
+- Large evaluation datasets.
+- Research archives.
+- Temporary benchmark outputs.
+- Browser profiles.
+- Authentication data.
+- Machine-specific temporary files.
+
+Small reproducible scripts, integrity manifests, engineering documentation and relevant regression fixtures may be committed when licensing permits.
+
+Do not publish model weights or restricted evaluation data without resolving redistribution requirements.
+
+18. Full-system performance optimization
+
+Model inference latency alone is not our ultimate performance metric.
+
+The extension must feel genuinely lightweight and responsive during normal X usage.
+
+Investigate and optimize the entire processing path:
+
+- Network response interception.
+- Timeline transformation.
+- DOM observation.
+- Candidate extraction.
+- Country cache lookups.
+- Cross-context messaging.
+- Image fetching.
+- Image decoding.
+- Image preprocessing.
+- Text tokenization.
+- Neural model initialization.
+- Neural inference.
+- Classification cache writes.
+- Filtering decisions.
+- UI updates.
+- Garbage collection.
+- Worker termination.
+
+Identify actual bottlenecks through profiling rather than assumptions.
+
+Pay particular attention to:
+
+- Repeated model initialization.
+- Excessive message passing.
+- Duplicate inference requests.
+- Unnecessary DOM traversal.
+- Large temporary image buffers.
+- Repeated image decoding.
+- Excessive storage writes.
+- Memory duplication between workers and offscreen documents.
+- WASM linear-memory retention.
+- CPU contention with Chromium's renderer and compositor.
+
+Investigate whether transferable ArrayBuffers, bounded image decoding, reusable preprocessing buffers and improved worker scheduling offer measurable benefits.
+
+Do not introduce unsafe optimizations or reduce detection coverage to improve benchmark numbers.
+
+19. Real performance targets
+
+The following are desired engineering outcomes, not results you may claim without measurement.
+
+Low-end Windows hardware
+
+Our development laptop has approximately 4 GB RAM, an older Intel integrated GPU and limited CPU performance.
+
+Aim for:
+
+- Substantially faster model initialization.
+- Lower retained memory consumption.
+- Reduced model-switching delays.
+- Smooth scrolling with all filtering features enabled.
+- Responsive extension controls.
+- No browser crashes or resource exhaustion.
+- Reliable inference cancellation.
+- Approximately 1–2 seconds of warm image inference where achievable.
+- Meaningfully improved AI-image detection accuracy.
+- Significantly faster AI-text inference.
+
+The original Sieve QUInt8 cloud benchmark measured approximately 808 ms of warm inference, compared with 508 ms for the original Tamarillo image model.
+
+Therefore, do not assume that Sieve is inherently faster at every individual operation.
+
+Its primary advantages are significantly stronger detection accuracy, smaller weights and potentially faster initialization.
+
+Measure whether those advantages translate into a better overall browsing experience.
+
+Modern hardware
+
+On devices supporting reliable hardware WebGPU, aim for substantially faster inference without unnecessarily limiting capable hardware to low-end settings.
+
+Investigate sub-second and potentially sub-200 ms image detection where the available hardware permits.
+
+Do not invent measurements for hardware you cannot access.
+
+Universal requirements
+
+Regardless of hardware:
+
+- Known country exclusions must remain immediate.
+- Neural workloads must not block deterministic filtering.
+- No stale inference result may affect an unrelated or recycled DOM element.
+- User preferences must remain responsive.
+- Memory consumption must remain bounded.
+- Failed inference must not produce a fabricated classification.
+- Model downloads must not repeatedly occur during normal browsing.
+
+20. Benchmark methodology
+
+Establish a measured baseline before integrating major changes.
+
+Compare at least these configurations:
+
+A. Original stable Antigravity build at "2e7630e".
+
+B. Relevant validated Dot experimental build.
+
+C. New Sieve FP16 implementation.
+
+D. New Sieve QUInt8 implementation.
+
+E. Final integrated release candidate.
+
+Include an extension-disabled control to distinguish X's native browser jank from extension-induced regressions.
+
+Where relevant, compare:
+
+- Extension disabled.
+- Country filtering only.
+- All deterministic filters enabled.
+- AI image filtering enabled.
+- AI text filtering enabled.
+- All features enabled simultaneously.
+
+Use comparable hardware, browser settings, timeline fixtures and experimental conditions.
+
+For live X measurements, disclose feed variability and avoid presenting unmatched sessions as controlled comparisons.
+
+Run multiple repetitions rather than relying on a single measurement.
+
+Record:
+
+- Cold-start initialization time.
+- Cached model initialization time.
+- First inference latency.
+- Warm inference median, p95 and maximum.
+- Image fetch and decode time.
+- Queue waiting time.
+- Complete time from post discovery to filtering decision.
+- Frames exceeding 16.7 ms, 33.3 ms and 50 ms.
+- Frame-time p50, p95 and p99.
+- Main-thread long tasks.
+- Total CPU time.
+- Peak and retained memory.
+- Private committed memory where measurable.
+- Model download size.
+- Cache hit rates.
+- Inference cancellation rates.
+- Duplicate inference avoidance.
+- Browser crashes and worker failures.
+
+Distinguish page JavaScript heap, extension-context memory, worker memory and whole-browser process memory.
+
+Do not represent whole-Chromium RSS as the extension's isolated memory usage.
+
+Document the actual environment and limitations of every benchmark.
+
+21. Automated correctness and regression testing
+
+Run all existing repository tests and inspect the existing package scripts.
+
+Extend the test suite where necessary.
+
+Cover at least:
+
+Country filtering
+
+- Numeric account identity.
+- Handle changes.
+- Country and region inheritance.
+- Cold cache initialization.
+- L0/L1/L2 consistency.
+- Cache eviction and recovery.
+- Large blocked-account populations.
+- Deep scrolling.
+- Quote tweets.
+- Reposts.
+- Nested timeline structures.
+- Unknown account handling.
+- Smooth and Strict modes.
+- Preference changes during active filtering.
+- Rate-limited verification.
+- Browser restart persistence.
+- Neural inference saturation.
+
+Retain the existing stress-test guarantees and run at least 5,000 representative fixture posts where practical.
+
+Require zero known-country exclusion leaks in deterministic regression fixtures.
+
+Do not describe unknown or unverified account locations as confirmed leaks.
+
+Neural inference
+
+- Correct model input/output handling.
+- FP16 and QUInt8 compatibility.
+- Backend initialization failure.
+- WebGPU device loss.
+- WASM fallback.
+- Numerical self-test failure.
+- Model corruption.
+- Interrupted downloads.
+- Invalid model checksums.
+- Unsupported operators.
+- Invalid or oversized images.
+- Unsupported image formats.
+- Failed image downloads.
+- Image decoding errors.
+- Conditional second-pass inference.
+- Degradation abstention.
+- Confidence threshold handling.
+- Cache invalidation after model changes.
+
+Scheduling and concurrency
+
+- Rapid scrolling.
+- Recycled timeline DOM elements.
+- Switching tabs.
+- Closing X tabs.
+- Changing filtering preferences.
+- Disabling AI features during inference.
+- Model switching.
+- Concurrent model initialization requests.
+- Cancelling queued inference.
+- Cancelling stale downloads.
+- Worker termination during inference.
+- Offscreen document recreation.
+- Browser restart.
+- Multiple X tabs requesting inference simultaneously.
+
+Ensure all race conditions are handled correctly.
+
+Content filtering
+
+- Explicit AI disclosures.
+- Genuine AI-related news.
+- Quoted AI disclosures.
+- Human-created artwork.
+- AI-generated images.
+- Screenshots and memes.
+- Organic promotions.
+- Native advertisements.
+- Affiliate spam.
+- Independent project announcements.
+- Sarcasm.
+- Satire.
+- Friendly banter.
+- Legitimate criticism.
+- Political disagreement.
+- Quoted inflammatory statements.
+
+Existing safeguards must not regress.
+
+Packaging
+
+Verify successful builds and appropriate runtime assets for:
+
+- Chrome desktop.
+- Microsoft Edge desktop.
+- Edge Android.
+
+Verify that packaged builds contain all necessary WASM and JavaScript runtime assets.
+
+Check manifest permissions, CSP, extension service-worker behavior, model asset resolution and runtime compatibility.
+
+Do not count successful Android packaging as physical Android runtime verification.
+
+22. Live authenticated X testing
+
+After automated tests pass, use the locally installed Chrome or Edge browser and the existing authenticated X session to perform real-world testing.
+
+Use supported browser automation tools where available.
+
+Do not request account credentials unnecessarily.
+
+Do not post, reply, like, repost, follow, unfollow or otherwise modify the user's X account.
+
+Load the development extension separately and preserve the original installed extension and its settings.
+
+Avoid running two competing X Algorithm builds simultaneously during measurements.
+
+Test:
+
+- Home timeline.
+- Following timeline.
+- Search results.
+- User profiles.
+- Replies and conversations.
+- Quote tweets.
+- Reposts.
+- Media-heavy timelines.
+- Continuous deep scrolling.
+- Rapid scrolling.
+- Multiple browser tabs.
+- Settings changes during active browsing.
+
+Specifically investigate whether any known excluded-country posts remain visible.
+
+Verify actual rendered content rather than relying exclusively on internal audit logs.
+
+Check native advertisement filtering, organic promotions, explicit AI disclosures and neural classifications.
+
+For AI-image accuracy, use independently labeled samples or reliably disclosed generated images. Do not treat the model's own prediction as ground truth.
+
+If a leak, incorrect classification or performance regression is discovered:
+
+1. Reproduce the problem.
+2. Identify the root cause.
+3. Fix the underlying implementation.
+4. Add a regression test.
+5. Repeat the relevant live verification.
+
+Do not simply document reproducible problems and stop.
+
+Restore the original extension state when testing concludes.
+
+23. Low-end hardware and extended soak testing
+
+Perform sustained testing on the actual 4 GB RAM Windows laptop.
+
+Run approximately 15–30 minutes of representative scrolling and browsing where practical.
+
+Monitor:
+
+- Total browser memory.
+- Extension-context memory where measurable.
+- Worker lifecycle.
+- Private committed memory.
+- System paging where observable.
+- CPU saturation.
+- Frame pacing.
+- Queue accumulation.
+- Cache growth.
+- Model reload frequency.
+- Browser responsiveness.
+- Extension settings responsiveness.
+
+Verify that resource consumption stabilizes rather than increasing indefinitely.
+
+Investigate memory leaks, growing queues and repeated model reinitialization.
+
+Test both continuously active scrolling and periods of inactivity followed by resumed browsing.
+
+Test recovery after idle model release and full worker termination.
+
+The implementation must remain usable on the weakest supported hardware without unnecessarily restricting stronger hardware.
+
+Avoid running several memory-intensive benchmark processes simultaneously on the 4 GB machine.
+
+Use sequential testing where necessary.
+
+24. User experience and interface
+
+Preserve the existing extension's identity, settings and core interface.
+
+Improve the neural filtering experience where useful.
+
+Consider:
+
+- Clear model installation progress.
+- Model readiness indicators.
+- Automatic hardware backend selection.
+- Transparent CPU/GPU fallback status.
+- Optional manual backend override for troubleshooting.
+- Conservative, Balanced and Aggressive sensitivity modes if validated.
+- Explicit classification reasons.
+- Reversible user overrides.
+- Clear distinction between deterministic and probabilistic filtering.
+- Meaningful handling of uncertain results.
+- Model storage management.
+- Useful performance diagnostics.
+
+Do not overwhelm ordinary users with technical settings.
+
+Choose sensible automatic defaults.
+
+Expose advanced controls only where they provide meaningful value.
+
+Avoid unnecessary visual changes or complete UI redesigns unrelated to the engineering objectives.
+
+Do not describe probabilistic AI classifications as guaranteed proof of AI authorship.
+
+25. Independent architectural judgment
+
+The supplied research is a starting point, not an instruction to blindly implement every recommendation.
+
+You are expected to independently challenge it.
+
+If you discover a better solution, investigate and test it.
+
+If an existing implementation is superior to a proposed replacement, retain the existing implementation.
+
+If a new technique fails accuracy, compatibility or performance validation, reject it and identify a better alternative.
+
+Investigate promising improvements beyond the supplied research when justified, including:
+
+- More efficient inference operators.
+- Better model initialization strategies.
+- Improved model serialization.
+- More reliable hardware capability detection.
+- Better resource-aware scheduling.
+- Improved model-specific preprocessing.
+- Stronger classifier calibration.
+- Safe cache optimization.
+- More accurate contextual content classification.
+
+However, do not perform a speculative full-system rewrite simply because a newer architecture appears theoretically attractive.
+
+Prioritize measurable product improvements.
+
+Do not introduce unnecessary dependencies, architectural complexity or maintenance burdens.
+
+26. Autonomous engineering workflow
+
+You are authorized to perform routine development work required to accomplish this assignment, including:
+
+- Reading and modifying project files.
+- Creating an isolated development branch.
+- Installing necessary development dependencies.
+- Running local commands.
+- Downloading publicly available model artifacts.
+- Running tests and benchmarks.
+- Building development packages.
+- Using supported browser automation for read-only testing.
+- Debugging failures.
+- Reverting unsuccessful experimental changes.
+- Creating commits.
+- Pushing the isolated integration branch to GitHub.
+
+Use the available tools to complete the work directly.
+
+Do not unnecessarily delegate routine engineering decisions back to me.
+
+Do not stop after completing an individual benchmark, experiment, model integration or bug fix.
+
+After each milestone:
+
+1. Record the results.
+2. Evaluate whether the result satisfies our objectives.
+3. Identify the highest-value remaining improvement.
+4. Implement or investigate that improvement.
+5. Run relevant verification.
+6. Continue until the release candidate meets the acceptance criteria or a genuine blocker prevents further progress.
+
+Progress updates are informational checkpoints, not requests for permission to continue.
+
+If an approach fails, investigate alternatives rather than abandoning the entire objective.
+
+Respect actual tool permissions and approval requirements. Do not attempt to bypass sandbox protections, browser security mechanisms or platform restrictions.
+
+Do not perform destructive operations, introduce paid services, expose private credentials, publish a release or merge into protected branches without explicit authorization.
+
+If a genuine system limitation prevents further work, document the exact blocker, preserve the working state and provide reproducible continuation instructions.
+
+27. Engineering journal and evidence
+
+Maintain a concise but comprehensive engineering journal throughout development.
+
+For every significant experiment or implementation change, record:
+
+- Hypothesis.
+- Relevant source files.
+- Implementation details.
+- Test methodology.
+- Measured results.
+- Accuracy impact.
+- Performance impact.
+- Regression risks.
+- Decision to retain, revise or reject.
+- Associated commit.
+
+Preserve relevant benchmark scripts and raw results.
+
+Where possible, create machine-readable benchmark output to simplify future comparisons.
+
+Distinguish clearly between:
+
+- Independently reproduced results.
+- Supplied Gemini experimental results.
+- Published upstream results.
+- Local hardware measurements.
+- Synthetic benchmark results.
+- Engineering deductions.
+- Untested hypotheses.
+
+Do not fabricate evidence or claim tests were executed when they were not.
+
+28. Release acceptance criteria
+
+The final release candidate should satisfy the following requirements.
+
+Correctness
+
+- Existing automated tests pass.
+- New regression tests pass.
+- Known-country deterministic fixtures exhibit zero exclusion leaks.
+- Existing filtering functionality remains operational.
+- User settings and overrides remain intact.
+- No newly introduced serious false-positive regressions.
+- Correct handling of inference failures and uncertainty.
+
+Accuracy
+
+- The proposed image detector demonstrates a substantial improvement over Tamarillo Tiny on comparable labeled datasets.
+- Default thresholds are calibrated using independent validation data.
+- QUInt8 and FP16 are evaluated separately.
+- The default auto-hide false-positive rate is conservatively controlled.
+- Modern generated images and recompressed images receive meaningful coverage.
+- Text detection improvements are supported by appropriate social-media-length evaluation.
+
+Performance
+
+- Improved or acceptably bounded end-to-end filtering latency.
+- Reduced model initialization overhead where achievable.
+- Improved model download size.
+- Bounded memory usage.
+- No significant scrolling regression relative to the stable build.
+- Correct inference cancellation and model lifecycle behavior.
+- Reliable CPU fallback.
+- Validated GPU acceleration wherever testable.
+
+Compatibility
+
+- Chrome desktop builds and runs successfully.
+- Edge desktop builds and runs successfully where testable.
+- Edge Android packaging succeeds.
+- Physical Android runtime limitations are disclosed if untested.
+- No unnecessary extension permissions.
+- No mandatory cloud inference.
+- Appropriate licensing and attribution.
+
+If a proposed feature cannot satisfy these criteria, do not enable it by default simply to claim completion.
+
+Keep experimental features isolated behind appropriate controls when necessary.
+
+29. Final deliverables
+
+At the end of the assignment, provide:
+
+A. Source code
+
+A clean integration branch containing all accepted implementation changes.
+
+Push the branch to GitHub when ready, without merging into main or publishing a release.
+
+Provide the exact branch name and final commit SHA.
+
+B. Installable development builds
+
+Produce tested development packages for desktop and Edge Android using the existing project packaging mechanisms.
+
+Provide exact local file paths.
+
+State which packages were actually installed and executed versus only successfully built.
+
+C. Before-and-after benchmark report
+
+Compare the original stable build, relevant experimental builds and the final release candidate.
+
+Include:
+
+- Image detection accuracy.
+- Text detection accuracy.
+- False-positive rates.
+- False-negative rates.
+- Model sizes.
+- Cold initialization latency.
+- Warm inference latency.
+- End-to-end filte
