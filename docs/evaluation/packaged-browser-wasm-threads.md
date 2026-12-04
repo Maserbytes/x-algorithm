@@ -35,3 +35,14 @@ Observed aggregate Chromium CPU per trial (seconds): one thread 9.55 / 26.22 / 2
 Reopening the model from cache succeeded in each case with its model hosts blocked. Text setup was 1,036 and 779 ms; product diagnostics recorded an empty worker. The browser's root CDP target enumeration did not expose a dedicated-worker count in this probe and is not used as evidence. The timing checkpoints, known scheduler deadlines, and resumed inference are the evidence. Snapshots are not peak memory, and summed working sets can count shared pages more than once.
 
 Model disposal helped, but ending the worker recovered an additional 415–524 MiB in these hosted-browser trials. The next test should keep the current 45-second active-model grace and compare only the retention period of an already released worker, measuring both memory and cache reload time before altering defaults. For context, WebAssembly linear-memory growth and browser offscreen lifecycles are distinct from ONNX session disposal ([WebAssembly Memory](https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/JavaScript_interface/Memory), [Chrome offscreen API](https://developer.chrome.com/docs/extensions/reference/api/offscreen)).
+
+## Post-disposal grace: 45 seconds versus 5 seconds
+
+[Matched Windows fixture experiment](https://github.com/Maserbytes/x-algorithm/actions/runs/47299173974), verification-only commit `b0d1f13`. The active model grace remained 45 seconds in both conditions. The existing policy keeps the released worker for another 45 seconds; the experiment keeps it for just five. Two profiles per condition (order counterbalanced by final detector) used the same weights and fixed inputs. At +58 seconds, reopened a distinct text input from local model cache with model hosts blocked.
+
+| Final detector before idle | Chrome private committed at +58 s, current / shorter | Cached text setup when returning, current / shorter |
+| --- | ---: | ---: |
+| Image | 622 / 208 MiB | 493 / 726 ms |
+| Text | 723 / 223 MiB | 482 / 737 ms |
+
+The shorter grace reclaimed approximately 414–500 MiB earlier, at the cost of about 233–255 ms to recreate the worker when the next input arrived in that idle gap. Both resumed successfully with the same filters and no model download; nothing changes about the initial 45 seconds, during which the model can stay resident. Working-set sums showed the same direction (889 / 520 and 991 / 528 MiB). These are two hosted samples per condition, not peak or laptop benchmarks. This is a stronger low-memory candidate than increasing the default thread count. Keep the existing preview unchanged until tested on the actual laptop and through the normal regression gate. Neither this experiment nor the thread instrumentation is in any release package.
