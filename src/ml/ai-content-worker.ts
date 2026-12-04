@@ -35,25 +35,41 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
   await releaseAiModel('detector switch');
   const model = AI_MODELS_META[kind];
   try {
-    const { env, pipeline, RawImage } = await import('@huggingface/transformers');
+    const { env, pipeline, RawImage, AutoProcessor, AutoModelForImageClassification, ImageClassificationPipeline } =
+      await import('@huggingface/transformers');
     env.allowLocalModels = false;
     env.useBrowserCache = true;
     if (env.backends.onnx.wasm) {
       env.backends.onnx.wasm.numThreads = 1;
       if (wasmBaseUrl) env.backends.onnx.wasm.wasmPaths = wasmBaseUrl;
     }
+    // Transformers.js's startup preflight omits the requested revision when
+    // discovering config/tokenizer/processor files. While the serial worker
+    // initializes a detector, have discovery and loading share pinned keys.
+    const initializePinned = async <T>(load: () => Promise<T>): Promise<T> => {
+      const previous = env.remotePathTemplate;
+      env.remotePathTemplate = `{model}/resolve/${encodeURIComponent(model.revision)}/`;
+      try { return await load(); }
+      finally { env.remotePathTemplate = previous; }
+    };
     let detector: Detector;
     if (kind === 'text') {
-      const classifier = await pipeline('text-classification', model.id, {
+      const classifier = await initializePinned(() => pipeline('text-classification', model.id, {
         revision: model.revision, dtype: model.dtype, device: 'wasm',
-      });
+      }));
       detector = {
         classify: async (value) => await classifier(value, { top_k: 2, truncation: true }) as Score[],
         dispose: () => classifier.dispose(),
       };
     } else {
-      const classifier = await pipeline('image-classification', model.id, {
-        revision: model.revision, dtype: model.dtype, device: 'wasm',
+      // The generic image pipeline probes for a tokenizer this model does
+      // not have. The unsuccessful lookup isn't cached and fails offline.
+      // Instantiate the same vision classifier with its required components.
+      const classifier = await initializePinned(async () => {
+        const options = { revision: model.revision, dtype: model.dtype, device: 'wasm' as const };
+        const processor = await AutoProcessor.from_pretrained(model.id, options);
+        const imageModel = await AutoModelForImageClassification.from_pretrained(model.id, options);
+        return new ImageClassificationPipeline({ task: 'image-classification', model: imageModel, processor });
       });
       detector = {
         classify: async (value, isObsolete, onImageLoad, signal) => {

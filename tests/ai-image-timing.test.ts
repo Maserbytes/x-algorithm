@@ -2,16 +2,24 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({
   clock: 0,
+  hub: { remotePathTemplate: '{model}/resolve/{revision}/' },
   fetch: vi.fn(),
   decode: vi.fn(),
   classify: Object.assign(vi.fn(), { dispose: vi.fn() }),
   pipeline: vi.fn(),
+  processor: vi.fn(),
+  imagePipeline: vi.fn(),
   write: vi.fn(),
   read: vi.fn(),
 }));
 vi.mock('@huggingface/transformers', () => ({
-  env: { fetch: f.fetch, backends: { onnx: { wasm: {} } } },
+  env: Object.assign(f.hub, { fetch: f.fetch, backends: { onnx: { wasm: {} } } }),
   pipeline: f.pipeline,
+  AutoProcessor: { from_pretrained: f.processor },
+  AutoModelForImageClassification: { from_pretrained: (id: string, opts: unknown) => f.pipeline('image-classification', id, opts) },
+  ImageClassificationPipeline: class {
+    constructor(components: unknown) { return f.imagePipeline(components); }
+  },
   RawImage: { fromBlob: f.decode },
 }));
 vi.mock('../src/storage/db', () => ({
@@ -34,6 +42,8 @@ async function fixture() {
     f.clock += 31;
     return [{ label: 'artificial', score: 0.99 }];
   });
+  f.processor.mockResolvedValue({ fixture: 'image processor' });
+  f.imagePipeline.mockImplementation(({model}) => model);
   f.write.mockResolvedValue(undefined);
   f.read.mockResolvedValue(new Map());
   f.fetch.mockImplementation(async () => new Response(new Blob()));
@@ -250,4 +260,43 @@ it('reports an actual detector or ranking switch without changing scores', async
   await releaseAiModel('ranking switch');
   const afterRanking = await detectAiBatch('image', [{ id: '3', values: [url + '&new'] }], () => false);
   expect(afterRanking).toMatchObject({ modelLoadReason: 'ranking switch', outcomes: [{ id: '3', outcome: 'likely' }] });
+});
+
+it('pins pipeline discovery to the model revision and restores the library settings after setup', async () => {
+  const { detectAiBatch } = await fixture();
+  const { AI_MODELS_META } = await import('../src/ml/ai-content');
+  f.decode.mockResolvedValue({});
+  const seen: string[] = [];
+  f.pipeline.mockImplementationOnce(async () => {
+    seen.push(f.hub.remotePathTemplate);
+    return f.classify;
+  });
+  const image = await detectAiBatch('image', [{ id: 'a', values: [url] }], () => false);
+  expect(image.outcomes).toEqual([{ id: 'a', outcome: 'likely' }]);
+  expect(f.hub.remotePathTemplate).toBe('{model}/resolve/{revision}/');
+  f.pipeline.mockImplementationOnce(async () => {
+    seen.push(f.hub.remotePathTemplate);
+    throw Error('fixture startup failure');
+  });
+  const text = await detectAiBatch('text', [{ id: 'b', values: ['another fixture'] }], () => false);
+  expect(text.outcomes).toEqual([{ id: 'b', outcome: 'failed' }]);
+  expect(f.hub.remotePathTemplate).toBe('{model}/resolve/{revision}/');
+  expect(seen).toEqual([
+    `{model}/resolve/${AI_MODELS_META.image.revision}/`,
+    `{model}/resolve/${AI_MODELS_META.text.revision}/`,
+  ]);
+});
+
+it('builds the image pipeline from its pinned processor and model without requiring a tokenizer', async () => {
+  const { detectAiBatch } = await fixture();
+  const { AI_MODELS_META } = await import('../src/ml/ai-content');
+  const image = AI_MODELS_META.image;
+  f.decode.mockResolvedValue({});
+  await detectAiBatch('image', [{ id: '1', values: [url] }], () => false);
+  expect(f.processor).toHaveBeenCalledExactlyOnceWith(image.id, {
+    revision: image.revision, dtype: image.dtype, device: 'wasm',
+  });
+  expect(f.imagePipeline).toHaveBeenCalledExactlyOnceWith({
+    task: 'image-classification', model: f.classify, processor: { fixture: 'image processor' },
+  });
 });
