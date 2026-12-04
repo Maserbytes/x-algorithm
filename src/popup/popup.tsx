@@ -15,12 +15,13 @@ import {
   formatBlockedTimestamp,
 } from '../geo/blocked-log-utils';
 import type { AlgorithmPreset, AnalyticsSummary, FilteredPostRecord, ModelChoice, UserPreferences } from '../types/domain';
+import { describeAiTiming, type AiBatchTiming } from '../ml/ai-content';
 import { ORGANIC_PROMOTIONS, promotionEnabled, setNativeAds } from '../filters/promotion';
 import './popup.css';
 
 type SectionId = 'feed' | 'countries' | 'filters' | 'ranking' | 'advanced';
 type ReviewItem = FilteredPostRecord & { feedback?: 'allow' | 'confirm' | 'less' };
-type AiStatus = { available: boolean; detectors: Partial<Record<'text' | 'image', { state: string }>> };
+type AiStatus = { available: boolean; detectors: Partial<Record<'text' | 'image', { state: string; lastTiming?: AiBatchTiming }>> };
 
 const SECTIONS: Array<{ id: SectionId; label: string }> = [
   { id: 'feed', label: 'Feed' },
@@ -597,6 +598,16 @@ function PopupApp() {
                     }).join(' ')}
                   </p>
                 )}
+                {prefs.filters.aiGeneratedEvidence !== 'disclosed_only' && aiStatus?.available && (
+                  <p class="xa-row-desc">Model checks cover eligible English text and photos. No AI flag does not mean the content is human-made.</p>
+                )}
+                {prefs.engine.diagnosticsEnabled && prefs.filters.aiGeneratedEvidence !== 'disclosed_only' &&
+                  (['text', 'image'] as const).map((kind) => {
+                    const timing = aiStatus?.detectors[kind]?.lastTiming;
+                    return timing ? <p class="xa-row-desc" key={kind}>
+                      Last {kind} model batch: {describeAiTiming(kind, timing)}
+                    </p> : null;
+                  })}
               </>
             )}
             <details onToggle={(event) => { if (event.currentTarget.open) void loadContentReview(); }}>
@@ -615,7 +626,7 @@ function PopupApp() {
                     ) : (
                       <>
                         <button type="button" class="xa-chip" onClick={() => void saveContentFeedback(row, 'allow')}>
-                          {row.detector === 'ai' ? 'Not AI-generated · Restore' : 'Not ragebait · Restore'}
+                          {row.detector === 'ai' ? 'Restore · AI flag was wrong' : 'Not ragebait · Restore'}
                         </button>
                         <button type="button" class="xa-chip" onClick={() => void saveContentFeedback(row, 'confirm')}>Correctly filtered</button>
                         {row.detector === 'ragebait' && (

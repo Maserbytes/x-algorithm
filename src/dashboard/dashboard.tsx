@@ -106,7 +106,7 @@ function DashboardApp() {
   const [countryBlockedTotal, setCountryBlockedTotal] = useState(0);
   const [countryBlockedLoading, setCountryBlockedLoading] = useState(false);
   const [countryBlockedQuery, setCountryBlockedQuery] = useState('');
-  const [countryBlockedStage, setCountryBlockedStage] = useState<'all' | 'pre_render' | 'dom_live' | 'fallback'>('all');
+  const [countryBlockedStage, setCountryBlockedStage] = useState<'all' | 'unrecorded' | NonNullable<FilteredPostRecord['blockedStage']>>('all');
 
   const loadCountryBlockedPosts = async () => {
     setCountryBlockedLoading(true);
@@ -797,7 +797,7 @@ function DashboardApp() {
                 <div>
                   <h2 class="xa-card-title">Blocked posts by country or region filtering</h2>
                   <p class="xa-card-desc" style={{ marginBottom: 0 }}>
-                    Audit recent posts removed or hidden by country/region rules, including detected location, provenance source, and direct verification links on X.
+                    Review recent country and region decisions. Ranked preview entries do not show that a post was removed from the live X timeline.
                   </p>
                 </div>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -851,6 +851,8 @@ function DashboardApp() {
                           ['pre_render', 'Pre-render stripped'],
                           ['dom_live', 'Live DOM hidden'],
                           ['fallback', 'Fallback hidden'],
+                          ['ranked_preview', 'Ranked preview only'],
+                          ['unrecorded', 'Stage not recorded'],
                         ] as const
                       ).map(([id, label]) => (
                         <button
@@ -868,7 +870,7 @@ function DashboardApp() {
                   {(() => {
                     const q = countryBlockedQuery.trim().toLowerCase();
                     const filtered = countryBlockedPosts.filter((rec) => {
-                      if (countryBlockedStage !== 'all' && (rec.blockedStage || 'pre_render') !== countryBlockedStage) {
+                      if (countryBlockedStage !== 'all' && (rec.blockedStage ?? 'unrecorded') !== countryBlockedStage) {
                         return false;
                       }
                       if (!q) return true;

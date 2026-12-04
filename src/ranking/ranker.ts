@@ -107,6 +107,7 @@ export function rankCandidatePool(params: {
         authorHandle: post.authorHandle,
         reasons: filterEval.reasons,
         category: filterEval.primaryCategory || 'format',
+        ...(filterEval.primaryCategory === 'country' ? { blockedStage: 'ranked_preview' as const } : {}),
         sources: post.sources,
         timestamp: now,
       });

@@ -5,3 +5,17 @@ release/
 .DS_Store
 Thumbs.db
 *.log
+
+# Local evaluation inputs, runtimes and machine-specific state
+/research/
+/.bench-local/
+/.benchmark-cache/
+/.transformers-cache/
+*.onnx
+*.onnx_data
+*.onnx.data
+*.safetensors
+.env
+.env.*
+/browser-profile*/
+/playwright/.auth/

@@ -465,7 +465,9 @@ export interface FilteredPostRecord {
   matchedLocationCode?: string | null;
   matchedLocationLabel?: string | null;
   matchedProvenance?: GeoProvenance;
-  blockedStage?: 'pre_render' | 'dom_live' | 'fallback';
+  /** Viewer-only enrichment for legacy rows; never written as audit evidence. */
+  locationFromCurrentCache?: boolean;
+  blockedStage?: 'pre_render' | 'dom_live' | 'fallback' | 'ranked_preview';
 }
 
 export interface EmergingTopicCluster {

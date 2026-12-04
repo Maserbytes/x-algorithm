@@ -5,6 +5,7 @@ export const AI_TEXT_THRESHOLD = 0.98;
 export const AI_IMAGE_THRESHOLD = 0.96;
 
 export type AiDetectorKind = 'text' | 'image';
+export type AiModelLoadReason = 'empty worker' | 'idle release' | 'detector switch' | 'ranking switch';
 export type AiInput = { id: string; values: string[] };
 export type AiOutcome = 'likely' | 'ambiguous' | 'no_evidence' | 'failed' | 'deferred';
 export type AiDetectionResult = {
@@ -12,8 +13,40 @@ export type AiDetectionResult = {
   cacheHits: number;
   inferences: number;
   modelLoadMs: number;
+  modelLoadReason?: AiModelLoadReason;
+  inferenceMs: number;
+  imageLoadMs: number;
+};
+
+export type AiBatchTiming = {
+  queueWaitMs: number;
+  modelLoadMs: number;
+  modelLoadReason?: AiModelLoadReason;
+  imageLoadMs: number;
   inferenceMs: number;
 };
+
+export function retainLastAiTiming(
+  previous: AiBatchTiming | undefined, result: AiDetectionResult, queueWaitMs: number,
+): AiBatchTiming | undefined {
+  // A queued cache-only reply should not erase the last measured run.
+  if (!result.inferences && !result.modelLoadMs && !result.inferenceMs) return previous;
+  return {
+    queueWaitMs, modelLoadMs: result.modelLoadMs, imageLoadMs: result.imageLoadMs, inferenceMs: result.inferenceMs,
+    ...(result.modelLoadReason ? { modelLoadReason: result.modelLoadReason } : {}),
+  };
+}
+
+export function describeAiTiming(kind: AiDetectorKind, timing: AiBatchTiming): string {
+  const duration = (ms: number) => ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : Math.round(ms) + ' ms';
+  const steps = [
+    'queue ' + duration(timing.queueWaitMs),
+    'model load ' + duration(timing.modelLoadMs) + (timing.modelLoadReason ? ' (' + timing.modelLoadReason + ')' : ''),
+  ];
+  if (kind === 'image') steps.push('fetch & decode ' + duration(timing.imageLoadMs));
+  steps.push('preprocess & run ' + duration(Math.max(0, timing.inferenceMs - timing.imageLoadMs)));
+  return steps.join(' · ');
+}
 
 export const AI_MODELS_META = {
   text: {
@@ -84,15 +117,24 @@ export function resolveCachedAiOutcomes(
   return { resolvedOutcomes, uncachedItems, cacheHits };
 }
 
+const aiMediaCredit = /(?:^|\n)[ \t]*(?:generated|created|made) (?:with|by|using) (?:generative ai|chatgpt|midjourney|sora|veo|stable diffusion)[ \t]*[.!]?$/i;
+
+export function hasStandaloneAiMediaCredit(text: string): boolean {
+  // GraphQL can append the short link for an attached image, unlike the rendered caption.
+  // Only remove trailing X short links; arbitrary links or qualifying prose are not ignored.
+  const trimmed = text.trimEnd();
+  const shortLinkTail = /(?:\s+https:\/\/t\.co\/[a-z0-9]+){1,4}$/i.exec(trimmed.slice(-256));
+  return aiMediaCredit.test(shortLinkTail ? trimmed.slice(0, -shortLinkTail[0].length).trimEnd() : trimmed);
+}
+
 export function disclosedAiReason(post: PostCandidate): string | null {
   if (post.aiMediaDisclosed) return 'Made with AI label on X';
   const text = post.text.replace(/“[^”]*”|"[^"]*"/g, ' ').trim();
   const disclosure = /(?:^|[.!?\n]\s*)(?:(?:this|my|the attached) (?:post|text|image|photo|artwork|video|gif) (?:was |is )?(?:fully |entirely )?(?:generated|created|written|made)|i (?:fully |entirely )?(?:generated|created|wrote|made) (?:this|the attached)(?: (?:post|text|image|photo|artwork|video|gif))?) (?:with|by|using) (?:an? )?(?:generative ai|ai|chatgpt|midjourney|sora|veo|stable diffusion)\b(?!\s+(?:to|for)\s+(?:discuss|compare|detect|check|illustrate how))/i;
-  const caption = /(?:^|\n)\s*(?:generated|created|made) (?:with|by|using) (?:generative ai|chatgpt|midjourney|sora|veo|stable diffusion)\s*[.!]?\s*$/i;
   const match = disclosure.exec(text);
   const qualification = match ? text.slice(match.index + match[0].length).split(/[.!\n]/, 1)[0] ?? '' : '';
   const explicit = match && !/\?|\b(?:touch[- ]?ups?|retouching|noise reduction|color correction|editing only)\b/i.test(qualification);
-  return explicit || (post.media.length > 0 && caption.test(text))
+  return explicit || (post.media.length > 0 && hasStandaloneAiMediaCredit(text))
     ? 'Author disclosed AI-generated content' : null;
 }
 
