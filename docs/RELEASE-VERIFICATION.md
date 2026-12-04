@@ -18,7 +18,7 @@ npm run test:models
 
 Packaging first checks both unpacked builds: expected X-only host permissions, correct offscreen permission for desktop versus Android, script CSP, required files, identical desktop/Android timeline assets, and absence of packaged model weights. An intact ZIP or artifact check does not prove an extension installs in a browser.
 
-The cloud runner has passed typecheck, unit/integration tests, package contract, both builds and packages, the content benchmark, offline GraphQL burst, and labeled Node/WASM model comparisons. Its browser process was denied a required local socket, so browser E2E, browser stress and browser model suite are not signed off. The separate cloud browser's X origin approval was denied before sign-in. Do not work around either restriction. Re-run Chromium fixture suites in an authorized cloud browser runner when it is available; do not move automation to the owner's PC.
+The Dot cloud computer passed the offline checks but could not launch its packaged Chromium because the local socket was restricted. [GitHub's standard hosted Windows runner](https://github.com/Maserbytes/x-algorithm/actions/runs/47292911486) independently passed typecheck, 91 unit/integration tests, builds, content benchmark, all 15 Chromium E2E scenarios, all six stress scenarios, both package contracts, and the real local text/image WASM model suite. The run used preview `1037593` plus only a verification workflow (`ec7b4f1`). Its browser tests use fixtures, not a signed-in session or physical Android. The separate cloud browser's X origin was denied before sign-in; do not work around either restriction. Do not move automated suites to the owner's PC.
 
 ## Authenticated live verification only
 
