@@ -28,6 +28,8 @@ The 13 original Search entries had zero visible DOM hide markers during collecti
 
 The inspected Media tab showed 10 loaded image elements and zero tweet articles. The grid is outside the article scanner, and this change does not add a grid-specific scanner. Reposts were present in the profile or feed snapshots where marked by X's social context. A matched per-repost hide and audit record has yet to be captured. The 40-photo result verifies the explicit disclosure path. The requested 30–50 *complete live neural traces* were not obtained. Chrome DevTools detached during the longer Search follow-up. Local records preserve the individual stages observed so far.
 
+The expanded artist Search sampled 12 photo entries. 10 reached a terminal neural result and 10 were hidden with a confirmed audit write. The per-image scores came from {'service-cache': 10}.  Raw records are preserved in `research/results/sieve-live-neural-expanded.json`. This expanded capture still fell short of 30–50 completed live neural traces.
+
 ## Same-byte Chrome and native replay
 
 The Chrome dedicated worker and native ONNX Runtime consumed the same saved X CDN file for each row. Browser decoding used Chrome's bitmap/canvas path. Native decoding used Pillow and ran the same JS resizing, crop and normalization before inference. Some logits differed, and all 13 decisions at 0.95 agreed. No paired Search image abstained. These numbers are an inference replay and do not prove that the extension queued and hid those particular cards.
