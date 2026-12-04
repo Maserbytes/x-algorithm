@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,6 +24,20 @@ const makePosts = (kind: Detector) => [0, 1].map((i) => ({
   media: kind === 'image' ? [{ type: 'photo', id: photo[i], url: `https://pbs.twimg.com/media/${photo[i]}?format=jpg` }] : [],
 }));
 
+function processMemory(ids: number[]) {
+  const pids = [...new Set(ids)].filter(id => Number.isSafeInteger(id) && id > 0);
+  if (process.platform !== 'win32' || !pids.length) return null;
+  const probe = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    `$p=@(Get-Process -Id ${pids.join(',')} -ErrorAction SilentlyContinue); ` +
+    `[pscustomobject]@{count=$p.Count;workingSet=($p | Measure-Object WorkingSet64 -Sum).Sum;privateCommit=($p | Measure-Object PrivateMemorySize64 -Sum).Sum} | ConvertTo-Json -Compress`],
+  { encoding: 'utf8', timeout: 10_000, windowsHide: true });
+  if (probe.status !== 0) return null;
+  try {
+    const out = JSON.parse(probe.stdout);
+    return { count: out.count, expected: pids.length, workingSetMiB: out.workingSet / 2 ** 20, privateCommitMiB: out.privateCommit / 2 ** 20 };
+  } catch { return null; }
+}
+
 async function run(extension: string, profile: string, asked: 1 | 2, mode: string, trial: number, prime = false) {
   const h = await launchExtensionHarness(extension, { batchesByOp: {}, aboutResponses: {}, userDataDir: profile, blockModelDownloads: !prime });
   try {
@@ -34,6 +49,7 @@ async function run(extension: string, profile: string, asked: 1 | 2, mode: strin
       await h.page.bringToFront();
       const cdp = await h.context.browser()?.newBrowserCDPSession().catch(() => null);
       const processStats = async () => cdp?.send('SystemInfo.getProcessInfo').then(x => x.processInfo).catch(() => undefined);
+      const idleMemory = processMemory((await processStats())?.map(x => x.id) ?? []);
       await h.page.evaluate(() => {
         // Lightweight foreground page timer, not a physical/laptop scroll test.
         const state = { active: true, frames: [] as number[] };
@@ -96,7 +112,8 @@ async function run(extension: string, profile: string, asked: 1 | 2, mode: strin
       console.log('PACKAGED_WASM_TRIAL', JSON.stringify({
         mode, asked, trial, prime, samples,
         frameTimer: { count: frames.length, p95Ms: sorted[Math.floor(sorted.length * 0.95)] ?? null, over50: frames.filter(t => t > 50).length },
-        observedChromeCpuSeconds: cpuSeconds, browserWorkingSet: null,
+        observedChromeCpuSeconds: cpuSeconds, idleMemory,
+        finalMemory: processMemory(after?.map(x => x.id) ?? []),
       }));
       return samples;
     } finally { await p.close(); }
@@ -117,7 +134,7 @@ try {
     }
     await run(extension, profile, 1, mode, -1, true);
     const trials: Result[][] = [];
-    for (const [i, asked] of ([1, 2, 2, 1] as const).entries()) {
+    for (const [i, asked] of ([1, 2, 2, 1, 2, 1, 1, 2] as const).entries()) {
       trials.push(await run(extension, profile, asked, mode, i));
       const anchor = trials[0]!;
       for (const sample of trials[i]!) {
