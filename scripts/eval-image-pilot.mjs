@@ -1,17 +1,16 @@
 // Local, labeled, paired image evaluation. Never fetches assets or runs on a live feed.
-// Usage: node scripts/eval-image-pilot.mjs MODEL.onnx PROCESSOR_DIR MANIFEST.json IMAGE_DIR [tamarillo|pe-core|gpttrace|detectra] [default|all|extended|disabled|ort]
+// Usage: node scripts/eval-image-pilot.mjs MODEL.onnx PROCESSOR_DIR MANIFEST.json IMAGE_DIR [tamarillo|pe-core|gpttrace|detectra] [default|all|extended|disabled|ort] [NODE_THREADS]
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { AutoProcessor, RawImage, env as transformersEnv } from '@huggingface/transformers';
-import { InferenceSession, Tensor, env } from 'onnxruntime-web/wasm';
 import sharp from 'sharp';
 
-const [modelPath, processorDir, manifestPath, imageDir, profile = 'tamarillo', graphOptimizationLevel = 'default'] = process.argv.slice(2);
+const [modelPath, processorDir, manifestPath, imageDir, profile = 'tamarillo', graphOptimizationLevel = 'default', nodeThreads] = process.argv.slice(2);
 if (!['default', 'all', 'extended', 'disabled', 'ort'].includes(graphOptimizationLevel)) throw Error('Unknown graph optimization level');
 if (!['tamarillo', 'pe-core', 'gpttrace', 'detectra'].includes(profile)) throw Error('Unknown detector profile');
 if (![modelPath, processorDir, manifestPath, imageDir].every(Boolean)) {
-  throw Error('Usage: node scripts/eval-image-pilot.mjs MODEL.onnx PROCESSOR_DIR MANIFEST.json IMAGE_DIR [tamarillo|pe-core|gpttrace|detectra] [default|all|extended|disabled|ort]');
+  throw Error('Usage: node scripts/eval-image-pilot.mjs MODEL.onnx PROCESSOR_DIR MANIFEST.json IMAGE_DIR [tamarillo|pe-core|gpttrace|detectra] [default|all|extended|disabled|ort] [NODE_THREADS]');
 }
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
@@ -30,7 +29,12 @@ if (profile === 'tamarillo') {
     throw Error('Unexpected label order');
   }
 }
-env.wasm.numThreads = 1;
+const threads = nodeThreads === undefined ? 1 : Number(nodeThreads);
+if (![1, 2, 4].includes(threads)) throw Error('Choose 1, 2, or 4 threads');
+// The /wasm export is browser-targeted and does not launch Node worker threads.
+const { InferenceSession, Tensor, env } = nodeThreads === undefined
+  ? await import('onnxruntime-web/wasm') : await import('onnxruntime-web');
+env.wasm.numThreads = threads;
 transformersEnv.allowRemoteModels = false;
 transformersEnv.useFSCache = false;
 const beforeProcessor = performance.now();
@@ -118,6 +122,6 @@ try {
 }
 console.log(JSON.stringify({
   environment: 'Node WASM single thread; Transformers.js/Sharp Node image preprocessing',
-  profile, graphOptimizationLevel, sha256: modelSha, modelBytes: model.length, processorLoadMs, sessionMs, threshold,
+  profile, graphOptimizationLevel, requestedThreads: threads, effectiveThreads: env.wasm.numThreads, sha256: modelSha, modelBytes: model.length, processorLoadMs, sessionMs, threshold,
   processPeakRssKiB: process.resourceUsage().maxRSS, rows,
 }, null, 2));

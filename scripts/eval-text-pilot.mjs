@@ -1,14 +1,17 @@
 // Offline Node/WASM comparison using the same eligibility gate as the extension.
-// Usage: node scripts/eval-text-pilot.mjs TOKENIZER_DIR MODEL.onnx CORPUS_DIR [MAX_TOKENS]
+// Usage: node scripts/eval-text-pilot.mjs TOKENIZER_DIR MODEL.onnx CORPUS_DIR [MAX_TOKENS|default] [NODE_THREADS] [LIMIT_PER_GROUP]
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { AutoTokenizer, env as transformers } from '@huggingface/transformers';
-import { InferenceSession, Tensor, env } from 'onnxruntime-web/wasm';
 import { AI_TEXT_THRESHOLD, textForAiDetection } from '../src/ml/ai-content.ts';
 
-const [tokenizerDir, modelPath, corpusDir, cap] = process.argv.slice(2);
-const maxTokens = cap === undefined ? undefined : Number(cap);
+const [tokenizerDir, modelPath, corpusDir, cap, nodeThreads, sampleLimit] = process.argv.slice(2);
+const maxTokens = cap === undefined || cap === 'default' ? undefined : Number(cap);
+const threads = nodeThreads === undefined ? 1 : Number(nodeThreads);
+const limit = sampleLimit === undefined ? Infinity : Number(sampleLimit);
+if (![1, 2, 4].includes(threads)) throw Error('Choose 1, 2, or 4 threads');
+if (sampleLimit !== undefined && (!Number.isInteger(limit) || limit < 1)) throw Error('Invalid per-group limit');
 if (maxTokens !== undefined && (!Number.isInteger(maxTokens) || maxTokens < 2 || maxTokens > 1024)) {
   throw Error('Invalid experimental token cap');
 }
@@ -33,13 +36,15 @@ for (const [group, expectedLabel, count] of groups) {
     else groupRows.push({ id: row.id, group, label: row.label, input, inputHash: hash(input) });
   }
   groupRows.sort((a, b) => hash(a.id).localeCompare(hash(b.id)));
-  selected.push(...groupRows.slice(0, count));
+  selected.push(...groupRows.slice(0, Math.min(count, limit)));
 }
 if (new Set(selected.map((row) => row.id)).size !== selected.length) throw Error('Duplicate row IDs');
 if (new Set(selected.map((row) => row.inputHash)).size !== selected.length) throw Error('Duplicate text inputs');
 selected.sort((a, b) => hash(a.id).localeCompare(hash(b.id)));
 
-env.wasm.numThreads = 1;
+const { InferenceSession, Tensor, env } = nodeThreads === undefined
+  ? await import('onnxruntime-web/wasm') : await import('onnxruntime-web');
+env.wasm.numThreads = threads;
 transformers.allowRemoteModels = false;
 transformers.useFSCache = false;
 const bytes = await readFile(modelPath);
@@ -91,6 +96,6 @@ try {
 }
 console.log(JSON.stringify({
   sha256: hash(bytes), modelBytes: bytes.length, modelType: config.model_type,
-  sessionMs, tokenizerMs, maxTokens: maxTokens ?? null, threshold: AI_TEXT_THRESHOLD, ineligible: disallowed.size,
+  sessionMs, tokenizerMs, requestedThreads: threads, effectiveThreads: env.wasm.numThreads, maxTokens: maxTokens ?? null, threshold: AI_TEXT_THRESHOLD, ineligible: disallowed.size,
   processPeakRssKiB: process.resourceUsage().maxRSS, rows,
 }, null, 2));

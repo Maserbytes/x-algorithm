@@ -7,15 +7,16 @@ import { fileURLToPath } from 'node:url';
 
 const sha = '6e2d9fb000bcbd1552c7cdb719d8e5fdf378a589c7f56ad391808537c6aac832';
 const [path, mode, derivedPath] = process.argv.slice(2);
-if (!path) throw new Error('Usage: node scripts/bench-image-startup.mjs <pinned model.onnx> [compare-ort derived.ort]');
-if (mode && mode !== 'compare-ort') {
+if (!path) throw new Error('Usage: node scripts/bench-image-startup.mjs <pinned model.onnx> [compare-ort derived.ort | compare-static]');
+if (mode && !['compare-ort', 'compare-static'].includes(mode)) {
   const { InferenceSession, Tensor, env } = await import('onnxruntime-web/wasm');
   const modelBytes = await readFile(mode === 'ort' ? derivedPath : path);
   if (mode !== 'ort' && createHash('sha256').update(modelBytes).digest('hex') !== sha) throw new Error('Incorrect model bytes');
   env.wasm.numThreads = 1;
   const now = performance.now.bind(performance);
   const sessionOptions = mode === 'ort' ? { extra: { session: { load_model_format: 'ORT' } } } :
-    { graphOptimizationLevel: mode };
+    mode === 'static' ? { graphOptimizationLevel: 'all', freeDimensionOverrides: { batch_size: 1 } } :
+      { graphOptimizationLevel: mode };
   const began = now();
   const session = await InferenceSession.create(modelBytes, { executionProviders: ['wasm'], ...sessionOptions });
   const sessionMs = now() - began;
@@ -38,7 +39,8 @@ if (mode && mode !== 'compare-ort') {
   console.log(JSON.stringify({ mode, sessionMs, firstInferenceMs: durations[0], warmMs: durations.slice(1),
     peakRssMiB: process.resourceUsage().maxRSS / 1024, logits }));
 } else {
-  const modes = mode === 'compare-ort' ? ['all', 'ort'] : ['all', 'extended', 'disabled'];
+  const modes = mode === 'compare-ort' ? ['all', 'ort'] :
+    mode === 'compare-static' ? ['all', 'static'] : ['all', 'extended', 'disabled'];
   if (mode === 'compare-ort' && !derivedPath) throw new Error('Missing derived .ort file');
   const derivedSha256 = derivedPath ? createHash('sha256').update(await readFile(derivedPath)).digest('hex') : undefined;
   const samples = [];

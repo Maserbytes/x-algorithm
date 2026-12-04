@@ -1,0 +1,125 @@
+{
+  "environment": "Node WASM direct; fresh processes, synthetic tensors",
+  "cores": 9,
+  "hashes": {
+    "image": "6e2d9fb000bcbd1552c7cdb719d8e5fdf378a589c7f56ad391808537c6aac832",
+    "text": "a1ff8a917090467375ceaf47667459e431217d5691df463c57b7194624f3ff79"
+  },
+  "skipped": [],
+  "metrics": [
+    {
+      "kind": "image",
+      "requestedThreads": 1,
+      "effectiveThreads": [
+        1
+      ],
+      "nodeWorkersAtLoad": [
+        0
+      ],
+      "trials": 3,
+      "setupMedianMs": 1376.73697,
+      "setupMedianCpuMs": 2499.963,
+      "firstMedianMs": 664.90724,
+      "warmMedianMs": 584.48832,
+      "warmMedianCpuMs": 715.443,
+      "peakMedianRssMiB": 726.28125,
+      "maxLogitDelta": 0,
+      "decisionsMatchingSingleThread": true
+    },
+    {
+      "kind": "image",
+      "requestedThreads": 2,
+      "effectiveThreads": [
+        2
+      ],
+      "nodeWorkersAtLoad": [
+        1
+      ],
+      "trials": 3,
+      "setupMedianMs": 885.19082,
+      "setupMedianCpuMs": 2213.424,
+      "firstMedianMs": 406.14452,
+      "warmMedianMs": 452.75499,
+      "warmMedianCpuMs": 1304.264,
+      "peakMedianRssMiB": 746.87109,
+      "maxLogitDelta": 0,
+      "decisionsMatchingSingleThread": true
+    },
+    {
+      "kind": "image",
+      "requestedThreads": 4,
+      "effectiveThreads": [
+        4
+      ],
+      "nodeWorkersAtLoad": [
+        3
+      ],
+      "trials": 3,
+      "setupMedianMs": 858.15529,
+      "setupMedianCpuMs": 2309.766,
+      "firstMedianMs": 337.45607,
+      "warmMedianMs": 333.63263,
+      "warmMedianCpuMs": 1669.025,
+      "peakMedianRssMiB": 772.05859,
+      "maxLogitDelta": 0,
+      "decisionsMatchingSingleThread": true
+    },
+    {
+      "kind": "text",
+      "requestedThreads": 1,
+      "effectiveThreads": [
+        1
+      ],
+      "nodeWorkersAtLoad": [
+        0
+      ],
+      "trials": 3,
+      "setupMedianMs": 803.34978,
+      "setupMedianCpuMs": 1572.59,
+      "firstMedianMs": 635.45892,
+      "warmMedianMs": 553.74066,
+      "warmMedianCpuMs": 1029.82,
+      "peakMedianRssMiB": 807.03125,
+      "maxLogitDelta": 0,
+      "decisionsMatchingSingleThread": true
+    },
+    {
+      "kind": "text",
+      "requestedThreads": 2,
+      "effectiveThreads": [
+        2
+      ],
+      "nodeWorkersAtLoad": [
+        1
+      ],
+      "trials": 3,
+      "setupMedianMs": 674.18161,
+      "setupMedianCpuMs": 1485.92,
+      "firstMedianMs": 357.52397,
+      "warmMedianMs": 283.37365,
+      "warmMedianCpuMs": 829.105,
+      "peakMedianRssMiB": 820.59375,
+      "maxLogitDelta": 0,
+      "decisionsMatchingSingleThread": true
+    },
+    {
+      "kind": "text",
+      "requestedThreads": 4,
+      "effectiveThreads": [
+        4
+      ],
+      "nodeWorkersAtLoad": [
+        3
+      ],
+      "trials": 3,
+      "setupMedianMs": 1218.08762,
+      "setupMedianCpuMs": 2556.652,
+      "firstMedianMs": 266.11097,
+      "warmMedianMs": 253.72032,
+      "warmMedianCpuMs": 1235.729,
+      "peakMedianRssMiB": 859.80078,
+      "maxLogitDelta": 0,
+      "decisionsMatchingSingleThread": true
+    }
+  ]
+}
