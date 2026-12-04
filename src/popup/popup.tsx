@@ -30,6 +30,7 @@ const SECTIONS: Array<{ id: SectionId; label: string }> = [
   { id: 'feed', label: 'Feed' },
   { id: 'countries', label: 'Countries' },
   { id: 'filters', label: 'Filters' },
+  { id: 'blocked', label: 'Blocked posts' },
   { id: 'ranking', label: 'Ranking' },
   { id: 'advanced', label: 'More' },
 ];
@@ -126,6 +127,9 @@ function PopupApp() {
   const [countryQuery, setCountryQuery] = useState('');
   const [handleInput, setHandleInput] = useState('');
   const [status, setStatus] = useState('');
+  const [recentBlocks, setRecentBlocks] = useState<{ items: FilteredPostRecord[]; totalCount: number } | null>(null);
+  const [recentBlocksLoading, setRecentBlocksLoading] = useState(false);
+  const [recentBlocksError, setRecentBlocksError] = useState(false);
   const [showCountryBlocked, setShowCountryBlocked] = useState(false);
   const [blockedPosts, setBlockedPosts] = useState<FilteredPostRecord[]>([]);
   const [blockedTotal, setBlockedTotal] = useState(0);
@@ -151,6 +155,26 @@ function PopupApp() {
     setStatus(result.ok ? 'Feedback saved' : result.error || 'Could not save feedback');
     if (result.ok) await loadContentReview();
   };
+
+  const loadRecentBlocks = async () => {
+    setRecentBlocksLoading(true);
+    setRecentBlocksError(false);
+    try {
+      const result = await sendBg<{ ok: boolean; items: FilteredPostRecord[]; totalCount: number }>(
+        'xalg:get_blocked_posts', { limit: 60 },
+      );
+      if (result.ok) setRecentBlocks(result);
+      else setRecentBlocksError(true);
+    } catch {
+      setRecentBlocksError(true);
+    } finally {
+      setRecentBlocksLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (section === 'blocked') void loadRecentBlocks();
+  }, [section]);
 
   const loadCountryBlockedPosts = async () => {
     setBlockedLoading(true);
@@ -668,6 +692,42 @@ function PopupApp() {
             ) : null}
           </div>
         ) : null}
+
+        {section === 'blocked' && (
+          <div class="xa-section">
+            <div class="xa-blocked-toolbar">
+              <span>{recentBlocks ? `Showing ${recentBlocks.items.length} of ${recentBlocks.totalCount} logged` : 'AI and country filters'}</span>
+              <button type="button" class="xa-chip" disabled={recentBlocksLoading} onClick={() => void loadRecentBlocks()}>
+                {recentBlocksLoading ? 'Loading…' : 'Refresh'}
+              </button>
+            </div>
+            {recentBlocksError && <p role="alert" class="xa-note">Could not load blocked posts.</p>}
+            {recentBlocks?.items.length === 0 && !recentBlocksLoading && !recentBlocksError &&
+              <p class="xa-note">No AI or country blocks have been logged yet.</p>}
+            <div class="xa-blocked-list">
+              {recentBlocks?.items.map((post) => {
+                const geo = post.category === 'country' ? formatBlockedLocationSummary(post) : null;
+                return (
+                  <article key={`${post.postId}-${post.category}-${post.timestamp}`} class="xa-blocked-card">
+                    <div class="xa-blocked-head">
+                      <strong class="xa-blocked-author">@{post.authorHandle}</strong>
+                      <time class="xa-blocked-time">{formatBlockedTimestamp(post.timestamp)}</time>
+                    </div>
+                    <div class="xa-blocked-badges">
+                      <span class={`xa-blocked-pill${geo ? ' is-geo' : ''}`}>{geo ? 'Country / region' : 'AI'}</span>
+                      {geo && <span class="xa-blocked-pill">{geo.locationText}</span>}
+                    </div>
+                    <div class="xa-blocked-reason">{post.reasons.join(' · ')}</div>
+                    {post.textSnippet && <div class="xa-blocked-snippet">{post.textSnippet}</div>}
+                    <div class="xa-blocked-links">
+                      <a href={buildPostUrl(post.authorHandle, post.postId)} target="_blank" rel="noreferrer">View on X ↗</a>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {section === 'filters' ? (
           <div class="xa-section">

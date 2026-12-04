@@ -1972,15 +1972,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return { ok: true };
     }
 
-    if (type === 'xalg:get_country_blocked_posts') {
+    if (type === 'xalg:get_country_blocked_posts' || type === 'xalg:get_blocked_posts') {
+      const includeAi = type === 'xalg:get_blocked_posts';
       await ensureL1Hydrated();
       const limit = Math.max(1, Math.min(500, Number(message.payload?.limit) || 200));
       const allLog = await getFilteredLog().catch(() => [] as FilteredPostRecord[]);
-      const countryOnly = allLog
-        .filter((r) => r.category === 'country')
+      const matches = allLog
+        .filter((row) => row.category === 'country' || (includeAi && row.detector === 'ai'))
         .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-      const sliced = countryOnly.slice(0, limit);
-      const lookupIds = sliced.filter((rec) => !rec.textSnippet || !hasRecordedLocation(rec)).map((rec) => rec.postId);
+      const sliced = matches.slice(0, limit);
+      const lookupIds = sliced.filter((rec) => !rec.textSnippet || (rec.category === 'country' && !hasRecordedLocation(rec))).map((rec) => rec.postId);
       const postLookup = new Map<string, PostCandidate>();
       if (lookupIds.length) {
         const foundPosts = await getPostsById(lookupIds).catch(() => []);
@@ -1988,10 +1989,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (post) postLookup.set(post.id, post);
         }
       }
-      const enriched = sliced.map((rec) =>
-        enrichCountryAuditRecord(rec, postLookup.get(rec.postId), (id, handle) => swL1Cache.get(id, handle)),
-      );
-      return { ok: true, totalCount: countryOnly.length, items: enriched };
+      const enriched = sliced.map((rec) => {
+        const post = postLookup.get(rec.postId);
+        return rec.category === 'country'
+          ? enrichCountryAuditRecord(rec, post, (id, handle) => swL1Cache.get(id, handle))
+          : { ...rec, textSnippet: rec.textSnippet || post?.text.slice(0, 220) };
+      });
+      return { ok: true, totalCount: matches.length, items: enriched };
     }
 
     if (type === 'xalg:clear_country_blocked_posts') {

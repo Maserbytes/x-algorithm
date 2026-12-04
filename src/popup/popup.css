@@ -61,7 +61,7 @@ html[data-xa-theme='dim'] {
 
 .xa-tabs {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 2px;
   padding: 0 10px 8px;
   border-bottom: 1px solid var(--xa-border);
