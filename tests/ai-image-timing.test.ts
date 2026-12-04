@@ -307,7 +307,7 @@ it('builds the image pipeline from its pinned processor and model without requir
 
 it('switches image sessions, keeps experimental keys separate, and never persists abstentions', async () => {
   const { detectAiBatch } = await fixture();
-  const { aiInputKey } = await import('../src/ml/ai-content');
+  const { aiInputKey, describeAiTiming, retainLastAiTiming } = await import('../src/ml/ai-content');
   const items = [{ id: '1', values: [url] }];
   const legacyKey = await aiInputKey('image', url);
   const sieveKey = await aiInputKey('image', url, 'sieve-q8');
@@ -319,12 +319,16 @@ it('switches image sessions, keeps experimental keys separate, and never persist
   f.read.mockResolvedValue(new Map([[legacyKey, 0.99]]));
   const first = await detectAiBatch('image', items, () => false, 'local-ort/', undefined, undefined, 'sieve-q8');
   expect(first.outcomes).toEqual([{ id: '1', outcome: 'abstained' }]);
+  expect(first.executedImageModel).toBeUndefined();
   expect(f.classify.dispose).toHaveBeenCalledOnce();
   expect(f.loadSieve).toHaveBeenCalledExactlyOnceWith('local-ort/');
   expect(f.write).toHaveBeenLastCalledWith(new Map());
 
   const second = await detectAiBatch('image', items, () => false, 'local-ort/', undefined, undefined, 'sieve-q8');
   expect(second.outcomes).toEqual([{ id: '1', outcome: 'likely' }]);
+  const timing = retainLastAiTiming(undefined, second, 0);
+  expect(timing).toMatchObject({ executedImageModel: 'sieve-q8', completedInferences: 1 });
+  expect(describeAiTiming('image', timing!)).toContain('Sieve QUInt8');
   expect(f.write).toHaveBeenLastCalledWith(new Map([[sieveKey, 0.955]]));
   expect(f.loadSieve).toHaveBeenCalledOnce();
 });

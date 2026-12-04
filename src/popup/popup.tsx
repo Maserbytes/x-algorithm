@@ -15,7 +15,7 @@ import {
   formatBlockedTimestamp,
 } from '../geo/blocked-log-utils';
 import type { AlgorithmPreset, AnalyticsSummary, FilteredPostRecord, ModelChoice, UserPreferences } from '../types/domain';
-import { hasWeight, installWeight, removeWeight, SIEVE_Q8 } from '../ml/model-store';
+import { installWeight, removeWeight, SIEVE_Q8, verifyStoredWeight } from '../ml/model-store';
 import { describeAiTiming, selectedAiImageModel, type AiBatchTiming } from '../ml/ai-content';
 import { ORGANIC_PROMOTIONS, promotionEnabled, setNativeAds } from '../filters/promotion';
 import './popup.css';
@@ -118,7 +118,7 @@ function PopupApp() {
   const [blockedTotal, setBlockedTotal] = useState(0);
   const [blockedLoading, setBlockedLoading] = useState(false);
   const [contentReview, setContentReview] = useState<ReviewItem[] | null>(null);
-  const [sieveInstalled, setSieveInstalled] = useState(false);
+  const [sieveStatus, setSieveStatus] = useState<'checking' | 'missing' | 'verified' | 'error'>('checking');
   const [sieveBusy, setSieveBusy] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
 
@@ -185,7 +185,14 @@ function PopupApp() {
   useEffect(() => {
     if (section !== 'advanced') return;
     if (!analytics) void refreshAnalytics();
-    void hasWeight(SIEVE_Q8).then(setSieveInstalled).catch(() => setSieveInstalled(false));
+    let active = true;
+    setSieveStatus('checking');
+    void verifyStoredWeight(SIEVE_Q8).then((installed) => {
+      if (active) setSieveStatus(installed ? 'verified' : 'missing');
+    }).catch(() => {
+      if (active) setSieveStatus('error');
+    });
+    return () => { active = false; };
   }, [section]);
 
   useEffect(() => {
@@ -213,13 +220,15 @@ function PopupApp() {
     try {
       if (file) {
         await installWeight(SIEVE_Q8, file);
-        setSieveInstalled(true);
-        setStatus('Verified Sieve model imported');
+        setSieveStatus('checking');
+        const installed = await verifyStoredWeight(SIEVE_Q8).catch(() => false);
+        setSieveStatus(installed ? 'verified' : 'error');
+        setStatus(installed ? 'Verified Sieve model imported' : 'Could not verify Sieve in extension storage');
       } else {
         if (selectedAiImageModel(prefs.filters) === 'sieve-q8' &&
             !await commit({ ...prefs, filters: { ...prefs.filters, aiImageModel: 'legacy' } })) return;
         await removeWeight(SIEVE_Q8);
-        setSieveInstalled(false);
+        setSieveStatus('missing');
         setStatus('Sieve model removed');
       }
     } catch (error) {
@@ -731,7 +740,7 @@ function PopupApp() {
                 void commit({ ...prefs, filters: { ...prefs.filters, aiImageModel } });
               }}>
                 <option value="legacy">Tamarillo (default)</option>
-                <option value="sieve-q8" disabled={!sieveInstalled}>Sieve QUInt8 (experimental)</option>
+                <option value="sieve-q8" disabled={sieveStatus !== 'verified'}>Sieve QUInt8 (experimental)</option>
               </select>
             </label>
             <label class="xa-select-row">
@@ -742,7 +751,13 @@ function PopupApp() {
                 if (file) void updateSieveWeight(file);
               }} />
             </label>
-            {sieveInstalled && (
+            <p class="xa-row-desc" role="status">
+              {sieveStatus === 'verified' ? 'Sieve installed · SHA-256 verified · 23,820,955 bytes' :
+                sieveStatus === 'missing' ? 'Sieve model not installed' :
+                sieveStatus === 'error' ? 'Stored Sieve model could not be verified. Import the pinned model again.' :
+                'Checking Sieve in extension storage…'}
+            </p>
+            {(sieveStatus === 'verified' || sieveStatus === 'error') && (
               <button type="button" class="xa-action" disabled={sieveBusy} onClick={() => void updateSieveWeight()}>
                 Remove Sieve model
               </button>

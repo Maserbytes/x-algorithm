@@ -18,6 +18,7 @@ export type AiDetectionResult = {
   outcomes: Array<{ id: string; outcome: AiOutcome }>;
   cacheHits: number;
   inferences: number;
+  executedImageModel?: AiImageModel;
   modelLoadMs: number;
   modelLoadReason?: AiModelLoadReason;
   inferenceMs: number;
@@ -25,6 +26,8 @@ export type AiDetectionResult = {
 };
 
 export type AiBatchTiming = {
+  executedImageModel?: AiImageModel;
+  completedInferences?: number;
   queueWaitMs: number;
   modelLoadMs: number;
   modelLoadReason?: AiModelLoadReason;
@@ -39,6 +42,8 @@ export function retainLastAiTiming(
   if (!result.inferences && !result.modelLoadMs && !result.inferenceMs) return previous;
   return {
     queueWaitMs, modelLoadMs: result.modelLoadMs, imageLoadMs: result.imageLoadMs, inferenceMs: result.inferenceMs,
+    ...(result.inferences && result.executedImageModel
+      ? { executedImageModel: result.executedImageModel, completedInferences: result.inferences } : {}),
     ...(result.modelLoadReason ? { modelLoadReason: result.modelLoadReason } : {}),
   };
 }
@@ -46,6 +51,9 @@ export function retainLastAiTiming(
 export function describeAiTiming(kind: AiDetectorKind, timing: AiBatchTiming): string {
   const duration = (ms: number) => ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : Math.round(ms) + ' ms';
   const steps = [
+    ...(timing.executedImageModel
+      ? [(timing.executedImageModel === 'sieve-q8' ? 'Sieve QUInt8' : 'Tamarillo') +
+         ' · completed inferences ' + timing.completedInferences] : []),
     'queue ' + duration(timing.queueWaitMs),
     'model load ' + duration(timing.modelLoadMs) + (timing.modelLoadReason ? ' (' + timing.modelLoadReason + ')' : ''),
   ];

@@ -53,8 +53,11 @@ async function storedWeight(asset: Asset) {
   }
 }
 
-export async function hasWeight(asset: Asset) {
-  return (await storedWeight(asset))?.size === asset.size;
+export async function verifyStoredWeight(asset: Asset) {
+  const file = await storedWeight(asset);
+  if (!file) return false;
+  await verify(asset, file);
+  return true;
 }
 
 export async function readWeight(asset: Asset) {

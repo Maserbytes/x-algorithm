@@ -196,6 +196,7 @@ export async function detectAiBatch(
           }
           scored.set(key, score);
           result.inferences++;
+          if (kind === 'image') result.executedImageModel = imageModel;
         } catch {
           incomplete = 'failed';
           failed.add(key);

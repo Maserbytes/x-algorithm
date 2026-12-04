@@ -17,3 +17,12 @@ All 28 tests passed in three files. No critical Sieve integration defect was rep
 ```powershell
 npm test -- tests/ai-image-timing.test.ts tests/country-audit-evidence.test.ts tests/offscreen-scheduler.test.ts
 ```
+
+## Persistent installation and detector identity follow-up
+
+Before reimport, the rebuilt popup checked extension storage and reported that Sieve was not installed. This matched the cleanup above. The file input clears its value immediately after reading the selected file, and the detector menu expresses a separate saved preference.
+
+- The input ONNX file was 23,820,955 bytes. Its SHA-256 was `e43ea7da0e1d08620062d00152094ab0c670fbdc971918ef7c3307c427a55cd3`.
+- After import, selection, X refresh and reopening the popup, the extension re-read the stored blob, checked the exact size and recalculated SHA-256. It showed Sieve installed, SHA-256 verified, 23,820,955 bytes, and Sieve QUInt8 (experimental) selected even though the file picker showed No file chosen. This verified persistent extension-origin storage across popup lifetimes. The storage backend was not independently inspected.
+- The authenticated For You feed generated a runtime diagnostic naming Sieve QUInt8 and one completed inference. The worker supplies the model identifier after validating a new score. The Sieve loader independently checks the pinned stored weight before it opens the session. The batch showed a detector-switch load, about 3.01 s of fetch and decode, and about 4.12 s of preprocessing and inference.
+- Left Sieve installed and selected with AI-generated content, strong model signals and developer diagnostics enabled. Typecheck and desktop and Android directory builds passed. Targeted tests passed 28 with the opt-in native weight case skipped.
