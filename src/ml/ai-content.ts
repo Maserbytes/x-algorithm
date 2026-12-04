@@ -27,6 +27,15 @@ export type AiImageTrace = {
   first?: number;
   second?: number;
   imageMs?: number;
+  fetchMs?: number;
+  decodeMs?: number;
+  qualityMs?: number;
+  firstPreprocessMs?: number;
+  firstInferenceMs?: number;
+  secondPreprocessMs?: number;
+  secondInferenceMs?: number;
+  queueMs?: number;
+  encodedBytes?: number;
   modelMs?: number;
 };
 export type AiDetectionResult = {
@@ -212,7 +221,9 @@ export function photosForAiDetection(post: PostCandidate, imageModel: AiImageMod
           url.port || !/^\/media\/[\w.-]+$/.test(url.pathname)) continue;
       url.username = '';
       url.password = '';
-      const format = url.searchParams.get('format');
+      const extension = /^\/media\/[\w-]+\.(jpe?g|png|webp)$/i.exec(url.pathname)?.[1];
+      const format = url.searchParams.get('format') ?? extension;
+      if (extension) url.pathname = url.pathname.slice(0, -(extension.length + 1));
       const variant = url.searchParams.get('name');
       url.search = '';
       url.hash = '';

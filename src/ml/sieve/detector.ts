@@ -19,24 +19,35 @@ const maxPixels = 4_000_000;
 export async function scoreSievePixels(image: Pixels, logit: Logit, cancelled: () => boolean, trace?: AiImageTrace) {
   if (cancelled()) return null;
   if (trace) Object.assign(trace, { width: image.width, height: image.height });
+  const qualityStart = trace && performance.now();
   const degenerate = Math.min(image.width, image.height) < 32 ? 'too-small' : degenerateReason(image);
   if (degenerate) {
-    if (trace) trace.detail = degenerate;
+    if (trace) Object.assign(trace, { detail: degenerate, qualityMs: performance.now() - qualityStart! });
     return 'abstained';
   }
   const { block, d12 } = degradationStats(image);
-  if (trace) Object.assign(trace, { block, d12 });
+  if (trace) Object.assign(trace, { block, d12, qualityMs: performance.now() - qualityStart! });
   if (block >= 1.8 || d12 < 0.528) {
     if (trace) trace.detail = 'degraded';
     return 'abstained';
   }
-  const first = await logit(preprocess(image, meta));
+  let started = trace && performance.now();
+  const firstInput = preprocess(image, meta);
+  if (trace) trace.firstPreprocessMs = performance.now() - started!;
+  started = trace && performance.now();
+  const first = await logit(firstInput);
+  if (trace) trace.firstInferenceMs = performance.now() - started!;
   if (trace) trace.first = first;
   if (cancelled()) return null;
   const score = calibrate(first, meta);
   if (score < 0.25 || score > 0.85) return score;
   const secondView = Math.min(image.width, image.height) >= size ? preprocessNative : preprocessFit;
-  const second = await logit(secondView(image, meta));
+  started = trace && performance.now();
+  const secondInput = secondView(image, meta);
+  if (trace) trace.secondPreprocessMs = performance.now() - started!;
+  started = trace && performance.now();
+  const second = await logit(secondInput);
+  if (trace) trace.secondInferenceMs = performance.now() - started!;
   if (trace) trace.second = second;
   return cancelled() ? null : calibrate((first + second) / 2, meta);
 }
@@ -70,7 +81,8 @@ export async function openSieveSession(weights: ArrayBuffer, wasmBaseUrl?: strin
   }
 }
 
-async function fetchPixels(url: string, cancelled: () => boolean, signal?: AbortSignal): Promise<Pixels | null> {
+async function fetchPixels(url: string, cancelled: () => boolean, signal?: AbortSignal, trace?: AiImageTrace): Promise<Pixels | null> {
+  const fetchStart = trace && performance.now();
   const response = await fetch(url, { credentials: 'omit', redirect: 'error', signal });
   if (!response.ok || !response.body || Number(response.headers.get('content-length')) > maxBytes) {
     throw new Error('Sieve image download failed or exceeded the byte limit');
@@ -91,11 +103,24 @@ async function fetchPixels(url: string, cancelled: () => boolean, signal?: Abort
   }
   if (cancelled()) return null;
   const blob = new Blob(chunks);
-  const { width, height, type } = imageDimensions(new Uint8Array(await blob.arrayBuffer()));
+  if (trace) Object.assign(trace, { fetchMs: performance.now() - fetchStart!, encodedBytes: blob.size });
+  const decodeStart = trace && performance.now();
+  // Most files expose dimensions near the start. Fall back for JPEGs with
+  // large metadata instead of making an unconditional full compressed copy.
+  const prefix = new Uint8Array(await blob.slice(0, 64 * 1024).arrayBuffer());
+  let dimensions: ReturnType<typeof imageDimensions>;
+  try {
+    dimensions = imageDimensions(prefix);
+  } catch (error) {
+    if (prefix.byteLength === blob.size) throw error;
+    dimensions = imageDimensions(new Uint8Array(await blob.arrayBuffer()));
+  }
+  const { width, height, type } = dimensions;
   if (cancelled()) return null;
   if (width * height > maxPixels || Math.max(width, height) / Math.min(width, height) > 8) {
     throw new Error('Sieve image exceeded the pixel or aspect ratio limit');
   }
+  if (!width || !height) throw new Error('Invalid Sieve image dimensions');
   const bitmap = await createImageBitmap(new Blob([blob], { type }), { imageOrientation: 'none' });
   try {
     if (cancelled()) return null;
@@ -104,7 +129,9 @@ async function fetchPixels(url: string, cancelled: () => boolean, signal?: Abort
     const context = canvas.getContext('2d');
     if (!context) throw new Error('Sieve image decoding is unavailable');
     context.drawImage(bitmap, 0, 0);
-    return context.getImageData(0, 0, width, height);
+    const pixels = context.getImageData(0, 0, width, height);
+    if (trace) trace.decodeMs = performance.now() - decodeStart!;
+    return pixels;
   } finally {
     bitmap.close();
   }
@@ -119,7 +146,7 @@ export async function loadSieveDetector(wasmBaseUrl?: string) {
       const started = performance.now();
       let image: Pixels | null;
       try {
-        image = await fetchPixels(url, cancelled, signal);
+        image = await fetchPixels(url, cancelled, signal, trace);
       } catch (error) {
         if (cancelled()) return null;
         throw error;

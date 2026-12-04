@@ -1,3 +1,4 @@
+import { matchMediaTile, type MediaTileIdentity } from '../ml/search-media';
 import { enrichCountryAuditRecord, hasRecordedLocation } from '../geo/blocked-log-utils';
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
 import {
@@ -1689,15 +1690,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'xalg:evaluate_ai_content') {
       await ensureL1Hydrated();
-      if (!prefs.filterEnabled || !neuralAiEnabled(prefs.filters)) return { ok: true, matches: [] };
+      const gridTiles = Array.isArray(message.payload?.mediaTiles)
+        ? (message.payload.mediaTiles as MediaTileIdentity[]).slice(0, 8)
+          .filter((tile) => tile && typeof tile.id === 'string' && /^\d{1,25}$/.test(tile.id) &&
+            typeof tile.handle === 'string' && typeof tile.url === 'string')
+        : null;
+      if (!prefs.filterEnabled || (!gridTiles && !neuralAiEnabled(prefs.filters))) return { ok: true, matches: [] };
       const kind = message.payload?.detector as AiDetectorKind;
       if (kind !== 'text' && kind !== 'image') return { ok: false };
       const owner = `${tabId}:${String(message.payload?.scope ?? '').slice(0, 100)}`;
       if (cancelledAiOwners.has(owner)) return { ok: true, matches: [] };
       const incoming = ((message.payload?.posts ?? []) as PostCandidate[]).slice(0, 8);
-      if (!incoming.length) return { ok: true, matches: [] };
-      const stored = await getPostsById(incoming.map((post) => post.id)).catch(() => []);
-      const candidates = incoming.map((post, index) => mergeLiveContent(post, stored[index]));
+      if (!(gridTiles?.length ?? incoming.length)) return { ok: true, matches: [] };
+      const stored = await getPostsById(gridTiles?.map((tile) => tile.id) ?? incoming.map((post) => post.id)).catch(() => []);
+      const candidates = gridTiles
+        ? [...new Map(gridTiles.flatMap((tile, index) => {
+          const post = matchMediaTile(stored[index], tile);
+          return post ? [[post.id, post] as const] : [];
+        })).values()]
+        : incoming.map((post, index) => mergeLiveContent(post, stored[index]));
       const allowed = await postCorrections(candidates, 'ai');
       const preRenderCfg = extractPreRenderConfig(prefs, swPrefsRevision);
       const now = Date.now();
@@ -1705,9 +1716,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const diagnostics = kind === 'image' && Boolean(prefs.engine.diagnosticsEnabled);
       const imageTrace: AiImageTrace[] | undefined = diagnostics ? [] : undefined;
       const reason = kind === 'text' ? 'Likely AI-generated text' : 'Likely AI-generated image';
+      const gridMatches: Array<{ id: string; reason: string }> = [];
+      const gridLogs: FilteredPostRecord[] = [];
       const items = candidates.flatMap((candidate) => {
-        if (allowed.has(candidate.id) || prefs.accountOverrides[candidate.authorHandle]?.mode === 'whitelist_bypass' ||
-            disclosedAiReason(candidate) || evaluateDeterministicContentRules(candidate, prefs).length) return [];
         const hard = evaluatePostPreRender(
           {
             id: candidate.id,
@@ -1720,16 +1731,44 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           swL0Blocked,
         );
         if (hard.verdict !== 'allow') {
+          if (gridTiles) {
+            const gridReason = hard.reason || 'Awaiting location verification';
+            gridMatches.push({ id: candidate.id, reason: gridReason });
+            if (hard.verdict === 'block_country') gridLogs.push({
+              postId: candidate.id, authorHandle: candidate.authorHandle, authorName: candidate.authorName,
+              textSnippet: candidate.text.slice(0, 220), category: 'country', reasons: [gridReason],
+              sources: candidate.sources, timestamp: now, blockedStage: 'dom_live',
+              matchedHandle: hard.matchedAuthor?.handle, matchedLocationCode: hard.matchedAuthor?.code,
+              matchedLocationLabel: hard.matchedAuthor?.label, matchedProvenance: hard.matchedAuthor?.provenance,
+            });
+          }
           if (imageTrace) for (const url of photosForAiDetection(candidate, imageModel)) {
             imageTrace.push({ id: candidate.id, url, stage: 'skipped', detail: hard.verdict });
           }
           return [];
         }
+        if (allowed.has(candidate.id) || prefs.accountOverrides[candidate.authorHandle]?.mode === 'whitelist_bypass') return [];
+        const disclosure = prefs.filters.hideAiGeneratedContent && disclosedAiReason(candidate);
+        if (gridTiles && disclosure) {
+          gridMatches.push({ id: candidate.id, reason: disclosure });
+          gridLogs.push({
+            postId: candidate.id, authorHandle: candidate.authorHandle, reasons: [disclosure], category: 'spam_safety',
+            detector: 'ai', contentFingerprint: contentFingerprint(candidate, 'ai'), textSnippet: candidate.text.slice(0, 220),
+            sources: candidate.sources, timestamp: now,
+          });
+        }
+        if (disclosure || !neuralAiEnabled(prefs.filters) || evaluateDeterministicContentRules(candidate, prefs).length) return [];
         const text = kind === 'text' ? textForAiDetection(candidate) : null;
         const values = kind === 'image' ? photosForAiDetection(candidate, imageModel) : text ? [text] : [];
         return values.length ? [{ id: candidate.id, values }] : [];
       });
-      if (cancelledAiOwners.has(owner) || !items.length) return { ok: true, matches: [], imageTrace, unsupported: incoming.length - items.length };
+      const gridChecked = gridTiles ? candidates.map((candidate) => candidate.id) : undefined;
+      if (cancelledAiOwners.has(owner)) return { ok: true, matches: [] };
+      if (gridLogs.length) await saveFilteredLog(gridLogs).catch(() => {});
+      if (!items.length || (gridTiles && message.payload?.gridHardOnly === true)) {
+        return { ok: true, matches: gridMatches, gridChecked, gridNeural: gridTiles ? items.map(({ id }) => id) : undefined,
+          imageTrace, unsupported: incoming.length - items.length };
+      }
 
       // Fast-path IDB ai_scores cache check in SW so 100% cached batches avoid waking offscreen/WASM
       const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
@@ -1767,11 +1806,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!result?.ok) {
           const state = result?.status === 'deferred' ? 'deferred' : 'failed';
           aiStatus[kind] = { ...aiStatus[kind], state };
-          return { ok: false, matches: [], status: state, error: result?.error, imageTrace };
+          return { ok: false, matches: gridMatches, gridChecked, status: state, error: result?.error, imageTrace };
         }
         const workerRes = result.result as AiDetectionResult;
-        if (workerRes.imageTrace) imageTrace?.push(...workerRes.imageTrace);
         queueWaitMs = typeof result.queueWaitMs === 'number' && Number.isFinite(result.queueWaitMs) ? result.queueWaitMs : 0;
+        if (workerRes.imageTrace) imageTrace?.push(...workerRes.imageTrace.map((row) => ({ ...row, queueMs: queueWaitMs })));
         const workerOutcomes = new Map(workerRes.outcomes.map((row) => [row.id, row.outcome]));
         raw = {
           outcomes: items.map((item) => ({
@@ -1825,7 +1864,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sources: post.sources, timestamp: Date.now(),
         }))).then(() => diagnostics ? matchedPosts.map(({ id }) => id) : undefined, () => undefined);
       }
-      return { ok: true, matches, outcomes: raw.outcomes, imageTrace, logged,
+      return { ok: true, matches: [...gridMatches, ...matches], gridChecked, outcomes: raw.outcomes, imageTrace, logged,
         ...(diagnostics ? { model: imageModel, threshold: aiModelMeta(kind, imageModel).threshold } : {}), unsupported: incoming.length - items.length };
     }
 

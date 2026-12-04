@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { preprocess, preprocessFit } from '../src/ml/sieve/pixels.js';
 import { readFile } from 'node:fs/promises';
 import { expect, it, vi } from 'vitest';
 import { aiInputKey, aiModelMeta, type AiImageTrace } from '../src/ml/ai-content';
@@ -80,3 +82,20 @@ it.runIf(process.env.XALG_LOCAL_SIEVE === '1')('executes the pinned WASM graph o
     await session.dispose();
   }
 }, 60000);
+
+
+it.each([
+  [61, 113, '82f1d1b3f16f25966784bc5cb6c46fc18679bb3c0a04d0a9009dd54432bb3067', 'ce7e758e082a9e3fd30374f411fb45a7f5f460c1c428df88a7db140b547be823'],
+  [2400, 350, 'ded53e40c094591bc28e020ad2424d8ee5e8eadfc5d15cedb898862fd2b68821', '4c969eb4d966b34606c82fae22159f781878c790fadc02e0d8ed9b8723bacbe9'],
+])('keeps the full-resize tensor bytes for %ix%i', (width, height, first, second) => {
+  let state = 34;
+  const data = Uint8ClampedArray.from({ length: width * height * 4 }, () =>
+    (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) >>> 24);
+  const image = { width, height, data };
+  const meta = { input_size: 384, resize_shorter_side: 440,
+    norm_mean: [0.485, 0.456, 0.406], norm_std: [0.229, 0.224, 0.225],
+    calibration: { bias: 0.2, temperature: 1 } };
+  const digest = (tensor: Float32Array) => createHash('sha256').update(new Uint8Array(tensor.buffer)).digest('hex');
+  expect(digest(preprocess(image, meta))).toBe(first);
+  expect(digest(preprocessFit(image, meta))).toBe(second);
+});

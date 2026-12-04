@@ -26,52 +26,69 @@ function imageDataToTensor(data, C, meta) {
   return out;
 }
 
-function resamplePIL(src, dw, dh) {
-  const pass = (data, sw, sh, dsize, horizontal) => {
-    const srcSize = horizontal ? sw : sh;
-    const scale = srcSize / dsize;
-    const filterscale = Math.max(scale, 1.0);
-    const support = filterscale; // triangle support = 1.0 * filterscale
-    const ow = horizontal ? dsize : sw;
-    const oh = horizontal ? sh : dsize;
-    const out = new Float32Array(ow * oh * 4);
-    const bounds = [];
-    for (let i = 0; i < dsize; i++) {
-      const center = (i + 0.5) * scale;
+function resampledCenterCrop(src, width, height, size) {
+  const weights = (sourceSize, targetSize) => {
+    const scale = sourceSize / targetSize;
+    const support = Math.max(scale, 1);
+    const start = Math.floor((targetSize - size) / 2);
+    return Array.from({ length: size }, (_, i) => {
+      const center = (start + i + 0.5) * scale;
       const lo = Math.max(0, Math.floor(center - support));
-      const hi = Math.min(srcSize, Math.ceil(center + support));
-      const w = new Float32Array(hi - lo);
+      const hi = Math.min(sourceSize, Math.ceil(center + support));
+      const coefficients = new Float32Array(hi - lo);
       let sum = 0;
       for (let k = lo; k < hi; k++) {
-        const t = Math.abs((k + 0.5 - center) / filterscale);
-        const v = t < 1 ? 1 - t : 0;
-        w[k - lo] = v;
-        sum += v;
+        const value = Math.max(0, 1 - Math.abs((k + 0.5 - center) / support));
+        coefficients[k - lo] = value;
+        sum += value;
       }
-      if (sum > 0) for (let k = 0; k < w.length; k++) w[k] /= sum;
-      bounds.push([lo, w]);
-    }
-    for (let y = 0; y < oh; y++) {
-      for (let x = 0; x < ow; x++) {
-        const [lo, w] = bounds[horizontal ? x : y];
-        let r = 0, g = 0, b = 0;
-        for (let k = 0; k < w.length; k++) {
-          const j = horizontal ? (y * sw + lo + k) * 4 : ((lo + k) * sw + x) * 4;
-          r += data[j] * w[k];
-          g += data[j + 1] * w[k];
-          b += data[j + 2] * w[k];
-        }
-        const o = (y * ow + x) * 4;
-        out[o] = r; out[o + 1] = g; out[o + 2] = b; out[o + 3] = 255;
-      }
-    }
-    return out;
+      if (sum > 0) for (let k = 0; k < coefficients.length; k++) coefficients[k] /= sum;
+      return { lo, coefficients };
+    });
   };
-  let d = pass(src.data, src.width, src.height, dw, true);
-  d = pass(d, dw, src.height, dh, false);
-  const clamped = new Uint8ClampedArray(dw * dh * 4);
-  for (let i = 0; i < d.length; i++) clamped[i] = Math.round(d[i]);
-  return { data: clamped, width: dw, height: dh };
+  const columns = weights(src.width, width);
+  const rows = weights(src.height, height);
+  const firstRow = rows[0].lo;
+  const last = rows[size - 1];
+  const sourceRows = last.lo + last.coefficients.length - firstRow;
+  // The two separable passes need only the columns and source rows that
+  // contribute to the center crop. Keep the original Float32 rounding.
+  const horizontal = new Float32Array(sourceRows * size * 3);
+  for (let y = 0; y < sourceRows; y++) {
+    for (let x = 0; x < size; x++) {
+      const { lo, coefficients } = columns[x];
+      let r = 0, g = 0, b = 0;
+      for (let k = 0; k < coefficients.length; k++) {
+        const pixel = ((y + firstRow) * src.width + lo + k) * 4;
+        r += src.data[pixel] * coefficients[k];
+        g += src.data[pixel + 1] * coefficients[k];
+        b += src.data[pixel + 2] * coefficients[k];
+      }
+      const output = (y * size + x) * 3;
+      horizontal[output] = r;
+      horizontal[output + 1] = g;
+      horizontal[output + 2] = b;
+    }
+  }
+  const data = new Uint8ClampedArray(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const { lo, coefficients } = rows[y];
+    for (let x = 0; x < size; x++) {
+      let r = 0, g = 0, b = 0;
+      for (let k = 0; k < coefficients.length; k++) {
+        const pixel = ((lo - firstRow + k) * size + x) * 3;
+        r += horizontal[pixel] * coefficients[k];
+        g += horizontal[pixel + 1] * coefficients[k];
+        b += horizontal[pixel + 2] * coefficients[k];
+      }
+      const output = (y * size + x) * 4;
+      data[output] = Math.round(Math.fround(r));
+      data[output + 1] = Math.round(Math.fround(g));
+      data[output + 2] = Math.round(Math.fround(b));
+      data[output + 3] = 255;
+    }
+  }
+  return data;
 }
 
 function cropRGBA(src, x0, y0, C) {
@@ -89,8 +106,7 @@ function preprocess(img, meta) {
   const scale = S / Math.min(img.width, img.height);
   const rw = Math.max(C, Math.round(img.width * scale));
   const rh = Math.max(C, Math.round(img.height * scale));
-  const resized = resamplePIL(img, rw, rh);
-  const data = cropRGBA(resized, Math.floor((rw - C) / 2), Math.floor((rh - C) / 2), C);
+  const data = resampledCenterCrop(img, rw, rh, C);
   return imageDataToTensor(data, C, meta);
 }
 
@@ -105,8 +121,7 @@ function preprocessFit(img, meta) {
   const scale = C / Math.min(img.width, img.height);
   const rw = Math.max(C, Math.round(img.width * scale));
   const rh = Math.max(C, Math.round(img.height * scale));
-  const resized = resamplePIL(img, rw, rh);
-  const data = cropRGBA(resized, Math.floor((rw - C) / 2), Math.floor((rh - C) / 2), C);
+  const data = resampledCenterCrop(img, rw, rh, C);
   return imageDataToTensor(data, C, meta);
 }
 

@@ -1,3 +1,4 @@
+import { createMediaGridController, isSearchMediaGrid } from './search-media-grid';
 /**
  * X Algorithm v1.3.0 — Lightweight DOM companion layer.
  *
@@ -242,7 +243,7 @@ interface Decision {
   detector?: 'ragebait' | 'ai';
 }
 
-type AiCard = { state: CardState; applies: (article: HTMLElement, state: CardState) => boolean };
+type AiCard = { state: CardState; applies: (article: HTMLElement, state: CardState) => boolean; enqueuedAt: number };
 const aiPending = { text: new Map<HTMLElement, AiCard>(), image: new Map<HTMLElement, AiCard>() };
 const aiInFlight = new Set<keyof typeof aiPending>();
 let aiScheduledTimer: number | null = null;
@@ -926,7 +927,7 @@ function checkAiContent(
         if (diagnostics.enabled) article.setAttribute('data-xa-ai-trace', JSON.stringify({ id: state.post.id, stage: 'queued', photos }));
       }
       pending.delete(article);
-      pending.set(article, { state, applies });
+      pending.set(article, { state, applies, enqueuedAt: performance.now() });
     }
     while (pending.size > 24) pending.delete(pending.keys().next().value!);
   }
@@ -971,6 +972,7 @@ function drainAiContent(preferred?: keyof typeof aiPending): void {
   const constrained = lowMem || navigator.hardwareConcurrency <= 4 || isAdaptiveOverloaded();
   const batch = ranked.slice(0, constrained ? 2 : 4);
   const scope = aiScope;
+  const dispatchedAt = performance.now();
   lastAiDetector = detector;
   for (const { article } of batch) pending.delete(article);
   aiInFlight.add(detector);
@@ -1001,6 +1003,7 @@ function drainAiContent(preferred?: keyof typeof aiPending): void {
       if (detector === 'image' && diagnostics.enabled && identityOf(article)?.id === id) {
         article.setAttribute('data-xa-ai-trace', JSON.stringify({
           id, stage: current ? 'result' : 'stale', model: result.model, threshold: result.threshold,
+          visibleQueueMs: Math.max(0, dispatchedAt - work.enqueuedAt),
           outcome: result.outcomes?.find((row) => row.id === id)?.outcome ?? result.status,
           hidden: article.hasAttribute(HIDDEN_ATTR), logged: result.logged?.includes(id), error: result.error,
           images: result.imageTrace?.filter((row) => row.id === id),
@@ -1363,8 +1366,11 @@ function unhideAll(): void {
   updateStatusControls();
 }
 
+const mediaGrid = createMediaGridController(PAGE_SESSION_ID, () => enabled && isSearchMediaGrid(location), () => diagnostics.enabled);
+
 function refreshCards(): void {
   cancelAiContent();
+  mediaGrid.reset();
   prefsRevision++;
   cardStates = new WeakMap();
   contentPending.clear();
@@ -1515,6 +1521,7 @@ function applyPreferences(next: UserPreferences): void {
   if (refilter) {
     if (!enabled) {
       cancelAiContent();
+      mediaGrid.reset();
       contentPending.clear();
       unhideAll();
     } else {
@@ -1584,6 +1591,7 @@ function scheduleScan(): void {
       dirtyCards.clear();
     }
 
+    mediaGrid.schedule();
     // Phase 2: Batched DOM Write pass (zero layout reads after mutations)
     for (const write of pendingWrites) write();
     ensureToggle();
@@ -1645,6 +1653,7 @@ function handleL1Updates(tuples: CompactL1Tuple[], incomingRev?: number): void {
     }
   }
   geoRevision++;
+  mediaGrid.refreshLocations();
 
   if (!enabled || !onFeed || !filterConfig) return;
   const source = activeSource();
@@ -1706,6 +1715,7 @@ function handleL0Sync(pairs: Array<[string, string]>, meta?: L0SyncMeta): void {
   l0Cache.hydratePairs(pairs, filterConfig.country, true);
   l0Cache.recompute(filterConfig.country, l1Cache);
   geoRevision++;
+  mediaGrid.refreshLocations();
   if (!enabled || !onFeed) return;
   for (const card of visibleTimelineArticles()) dirtyCards.add(card);
   scheduleScan();
@@ -2124,6 +2134,7 @@ function bootstrap(): void {
   window.addEventListener('pageshow', scheduleScan);
   window.addEventListener('scroll', () => {
     lastScrollAt = Date.now();
+    mediaGrid.scroll();
   }, { passive: true });
   document.addEventListener('load', (event) => {
     if (!enabled || !onFeed || !prefs || !neuralAiEnabled(prefs.filters)) return;
@@ -2139,6 +2150,7 @@ function bootstrap(): void {
   }, true);
   window.addEventListener('beforeunload', () => {
     cancelAiContent();
+    mediaGrid.reset();
     void sendBg('xalg:cancel_tab_lookups', {
       generation: lookupGeneration,
       reset: true,

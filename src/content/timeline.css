@@ -119,3 +119,6 @@ html:not([data-xa-ads-off]) article[data-testid="tweet"]:has([data-testid="promo
 html:not([data-xa-ads-off]) :is([data-testid="trend"], [data-testid="eventHero"], [data-testid="UserCell"]):has(path[d$="10H8.996V8h7v7z"]) {
   display: none !important;
 }
+
+/* Preserve gallery geometry so filtering does not move the scroll position. */
+a[data-xa-media-grid-hidden] { visibility: hidden !important; }
