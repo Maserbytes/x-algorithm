@@ -1,4 +1,5 @@
 import { env, InferenceSession, Tensor } from 'onnxruntime-web/wasm';
+import type { AiImageTrace } from '../ai-content';
 import { readWeight, SIEVE_Q8 } from '../model-store';
 import { imageDimensions } from './image-dimensions';
 import {
@@ -15,17 +16,28 @@ const meta = {
 const maxBytes = 8 * 1024 * 1024;
 const maxPixels = 4_000_000;
 
-export async function scoreSievePixels(image: Pixels, logit: Logit, cancelled: () => boolean) {
+export async function scoreSievePixels(image: Pixels, logit: Logit, cancelled: () => boolean, trace?: AiImageTrace) {
   if (cancelled()) return null;
-  if (Math.min(image.width, image.height) < 32 || degenerateReason(image)) return 'abstained';
+  if (trace) Object.assign(trace, { width: image.width, height: image.height });
+  const degenerate = Math.min(image.width, image.height) < 32 ? 'too-small' : degenerateReason(image);
+  if (degenerate) {
+    if (trace) trace.detail = degenerate;
+    return 'abstained';
+  }
   const { block, d12 } = degradationStats(image);
-  if (block >= 1.8 || d12 < 0.528) return 'abstained';
+  if (trace) Object.assign(trace, { block, d12 });
+  if (block >= 1.8 || d12 < 0.528) {
+    if (trace) trace.detail = 'degraded';
+    return 'abstained';
+  }
   const first = await logit(preprocess(image, meta));
+  if (trace) trace.first = first;
   if (cancelled()) return null;
   const score = calibrate(first, meta);
   if (score < 0.25 || score > 0.85) return score;
   const secondView = Math.min(image.width, image.height) >= size ? preprocessNative : preprocessFit;
   const second = await logit(secondView(image, meta));
+  if (trace) trace.second = second;
   return cancelled() ? null : calibrate((first + second) / 2, meta);
 }
 
@@ -101,7 +113,7 @@ async function fetchPixels(url: string, cancelled: () => boolean, signal?: Abort
 export async function loadSieveDetector(wasmBaseUrl?: string) {
   const session = await openSieveSession(await readWeight(SIEVE_Q8), wasmBaseUrl);
   return {
-    async classify(url: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal) {
+    async classify(url: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal, trace?: AiImageTrace) {
       const cancelled = () => Boolean(signal?.aborted) || isObsolete();
       if (cancelled()) return null;
       const started = performance.now();
@@ -115,7 +127,7 @@ export async function loadSieveDetector(wasmBaseUrl?: string) {
         onImageLoad(performance.now() - started);
       }
       if (!image) return null;
-      const score = await scoreSievePixels(image, session.logit, cancelled);
+      const score = await scoreSievePixels(image, session.logit, cancelled, trace);
       return typeof score === 'number' ? [{ label: 'artificial', score }] : score;
     },
     dispose: session.dispose,

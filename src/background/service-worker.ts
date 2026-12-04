@@ -1,7 +1,7 @@
 import { enrichCountryAuditRecord, hasRecordedLocation } from '../geo/blocked-log-utils';
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
 import {
-  aiInputKey, selectedAiImageModel,
+  aiInputKey, aiModelMeta, selectedAiImageModel, type AiImageTrace,
   disclosedAiReason,
   neuralAiEnabled,
   photosForAiDetection,
@@ -1702,6 +1702,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const preRenderCfg = extractPreRenderConfig(prefs, swPrefsRevision);
       const now = Date.now();
       const imageModel = kind === 'image' ? selectedAiImageModel(prefs.filters) : 'legacy';
+      const diagnostics = kind === 'image' && Boolean(prefs.engine.diagnosticsEnabled);
+      const imageTrace: AiImageTrace[] | undefined = diagnostics ? [] : undefined;
       const reason = kind === 'text' ? 'Likely AI-generated text' : 'Likely AI-generated image';
       const items = candidates.flatMap((candidate) => {
         if (allowed.has(candidate.id) || prefs.accountOverrides[candidate.authorHandle]?.mode === 'whitelist_bypass' ||
@@ -1717,18 +1719,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           now,
           swL0Blocked,
         );
-        if (hard.verdict !== 'allow') return [];
+        if (hard.verdict !== 'allow') {
+          if (imageTrace) for (const url of photosForAiDetection(candidate, imageModel)) {
+            imageTrace.push({ id: candidate.id, url, stage: 'skipped', detail: hard.verdict });
+          }
+          return [];
+        }
         const text = kind === 'text' ? textForAiDetection(candidate) : null;
         const values = kind === 'image' ? photosForAiDetection(candidate, imageModel) : text ? [text] : [];
         return values.length ? [{ id: candidate.id, values }] : [];
       });
-      if (cancelledAiOwners.has(owner) || !items.length) return { ok: true, matches: [], unsupported: incoming.length - items.length };
+      if (cancelledAiOwners.has(owner) || !items.length) return { ok: true, matches: [], imageTrace, unsupported: incoming.length - items.length };
 
       // Fast-path IDB ai_scores cache check in SW so 100% cached batches avoid waking offscreen/WASM
       const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
       const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, imageModel)] as const)));
       const cachedScores = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
       const { resolvedOutcomes, uncachedItems, cacheHits: swCacheHits } = resolveCachedAiOutcomes(kind, items, keys, cachedScores, imageModel);
+      if (imageTrace) for (const item of items) for (const url of item.values) {
+        const score = cachedScores.get(keys.get(url)!);
+        if (resolvedOutcomes.has(item.id)) imageTrace.push({ id: item.id, url, stage: score === undefined ? 'skipped' : 'service-cache', score });
+      }
       if (cancelledAiOwners.has(owner)) return { ok: true, matches: [] };
 
       let raw: AiDetectionResult;
@@ -1748,6 +1759,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           type: 'detect_ai',
           detector: kind,
           imageModel,
+          diagnostics,
           items: uncachedItems,
           owner,
           priority: sender.tab?.active ? 1 : 0,
@@ -1755,9 +1767,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!result?.ok) {
           const state = result?.status === 'deferred' ? 'deferred' : 'failed';
           aiStatus[kind] = { ...aiStatus[kind], state };
-          return { ok: false, matches: [], status: state, error: result?.error };
+          return { ok: false, matches: [], status: state, error: result?.error, imageTrace };
         }
         const workerRes = result.result as AiDetectionResult;
+        if (workerRes.imageTrace) imageTrace?.push(...workerRes.imageTrace);
         queueWaitMs = typeof result.queueWaitMs === 'number' && Number.isFinite(result.queueWaitMs) ? result.queueWaitMs : 0;
         const workerOutcomes = new Map(workerRes.outcomes.map((row) => [row.id, row.outcome]));
         raw = {
@@ -1793,16 +1806,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return { ok: true, matches: [] };
       }
       const corrected = await postCorrections(candidates, 'ai');
-      const matches = raw.outcomes.flatMap(({ id, outcome }) => outcome === 'likely' && !corrected.has(id) ? [{ id, reason }] : []);
-      if (matches.length) {
-        const matched = new Set(matches.map(({ id }) => id));
-        await saveFilteredLog(candidates.filter((post) => matched.has(post.id)).map((post) => ({
+      const latestConfig = extractPreRenderConfig(latestPrefs, swPrefsRevision);
+      const outcomes = new Map(raw.outcomes.map((row) => [row.id, row.outcome]));
+      if (cancelledAiOwners.has(owner)) return { ok: true, matches: [] };
+      const matchedPosts = candidates.filter((post) =>
+        outcomes.get(post.id) === 'likely' && !corrected.has(post.id) &&
+        evaluatePostPreRender({
+          id: post.id, isPromoted: post.isPromoted,
+          authors: [{ id: post.authorId, handle: post.authorHandle }, ...relatedLocationAuthors(post)],
+        }, latestConfig, swL1Cache, Date.now(), swL0Blocked).verdict === 'allow',
+      );
+      const matches = matchedPosts.map(({ id }) => ({ id, reason }));
+      let logged: string[] | undefined;
+      if (matchedPosts.length) {
+        logged = await saveFilteredLog(matchedPosts.map((post) => ({
           postId: post.id, authorHandle: post.authorHandle, reasons: [reason], category: 'spam_safety',
           detector: 'ai', contentFingerprint: contentFingerprint(post, 'ai'), textSnippet: post.text.slice(0, 220),
           sources: post.sources, timestamp: Date.now(),
-        }))).catch(() => {});
+        }))).then(() => diagnostics ? matchedPosts.map(({ id }) => id) : undefined, () => undefined);
       }
-      return { ok: true, matches, outcomes: raw.outcomes, unsupported: incoming.length - items.length };
+      return { ok: true, matches, outcomes: raw.outcomes, imageTrace, logged,
+        ...(diagnostics ? { model: imageModel, threshold: aiModelMeta(kind, imageModel).threshold } : {}), unsupported: incoming.length - items.length };
     }
 
     if (type === 'xalg:log_country_block') {

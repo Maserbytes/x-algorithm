@@ -38,6 +38,16 @@ it('treats AI disclosure and text about AI differently, and only scans approved 
   expect(disclosedAiReason({ ...post, media: [], text: 'Generated with Midjourney https://t.co/aB3XZ' })).toBeNull();
   expect(disclosedAiReason({ ...post, text: 'Generated with Midjourney for the discussion below' })).toBeNull();
   expect(disclosedAiReason({ ...post, text: 'Generated with Midjourney https://example.test' })).toBeNull();
+  expect(disclosedAiReason({ ...post, text: 'AI-generated artwork. https://t.co/AbC123' })).toBeTruthy();
+  expect(disclosedAiReason({ ...post, text: 'AI-generated artwork? This is a painting.' })).toBeNull();
+  const quoteOnly = { ...post, media: [], quotedPost: { id: '2', authorId: '3', authorHandle: 'artist', authorName: 'Artist', isVerified: false, createdAt: 0, text: '', media: post.media } };
+  expect(disclosedAiReason({ ...quoteOnly, text: 'AI-generated artwork' })).toBeNull();
+  expect(disclosedAiReason({ ...post, text: '#AIart' })).toBeTruthy();
+  expect(disclosedAiReason({ ...post, text: 'Original fan art.\n#fanart #AIイラスト' })).toBeTruthy();
+  expect(disclosedAiReason({ ...post, text: 'Made a little AI art gallery for a friend.' })).toBeTruthy();
+  expect(disclosedAiReason({ ...post, text: 'I dislike the noise about #AIart' })).toBeNull();
+  expect(disclosedAiReason({ ...quoteOnly, quotedPost: { ...quoteOnly.quotedPost, text: '#AIart' } })).toMatch(/Quoted author/);
+  expect(photosForAiDetection(quoteOnly, 'sieve-q8')).toEqual(['https://pbs.twimg.com/media/test?format=jpg&name=large']);
   expect(textForAiDetection(post)).toBeNull();
   expect(photosForAiDetection(post)).toEqual(['https://pbs.twimg.com/media/test?format=jpg&name=small']);
 });

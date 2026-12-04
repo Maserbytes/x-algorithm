@@ -22,6 +22,7 @@ export interface WorkerRequest {
   texts?: string[];
   detector?: AiDetectorKind;
   imageModel?: AiImageModel;
+  diagnostics?: boolean;
   items?: AiInput[];
 }
 
@@ -177,7 +178,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         const deadline = Date.now() + 115_000;
         deadlineTimer = setTimeout(() => request.controller.abort(), 115_000);
         const result = await detectAiBatch(
-          req.detector, req.items ?? [], () => Date.now() >= deadline, req.wasmBaseUrl, request.controller.signal, releaseExtractor, req.imageModel,
+          req.detector, req.items ?? [], () => Date.now() >= deadline, req.wasmBaseUrl, request.controller.signal, releaseExtractor, req.imageModel, req.diagnostics,
         );
         reply({ id: req.id, ok: true, result });
       } finally {

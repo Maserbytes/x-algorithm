@@ -4,6 +4,10 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Live image miss investigation
+
+See [SIEVE-LIVE-MISS-INVESTIGATION.md](SIEVE-LIVE-MISS-INVESTIGATION.md) for the confirmed fixes, signed-in observations, runtime pairings, threshold sweep and limitations. Chrome's popup showed installed/verified Sieve selected and developer diagnostics enabled. The new diagnostics live on mounted articles as `data-xa-ai-trace`. Keep the 0.95 threshold and degradation guard. Two matched Search posts now hide, including one Sieve cache hit, and a new worker result scored 0.99998 and was hidden and recorded. Forty author-disclosed photo entries were hidden in the targeted Search retest. Complete the requested 30–50 full neural traces, matched repost coverage and controlled profiling. Search Media uses a gallery outside the article scanner. The existing Blocked Posts UI work was kept separate from this investigation. Additional models remain deferred.
+
 ### Latest verified results
 
 - The rebuilt desktop extension re-read the stored 23,820,955-byte ONNX file after the popup was reopened and verified SHA-256 `e43ea7da0e1d08620062d00152094ab0c670fbdc971918ef7c3307c427a55cd3`. More shows the persistent installation status independently of the reset file picker.

@@ -1,7 +1,7 @@
 import { readAiScores, writeAiScores } from '../storage/db';
 import {
   AI_MODELS_META,
-  aiInputKey, aiModelMeta, type AiImageModel,
+  aiInputKey, aiModelMeta, type AiImageModel, type AiImageTrace,
   type AiDetectionResult,
   type AiDetectorKind,
   type AiInput,
@@ -12,7 +12,7 @@ export type { AiDetectionResult, AiDetectorKind, AiInput, AiOutcome } from './ai
 
 type Score = { label: string; score: number };
 type Detector = {
-  classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal): Promise<Score[] | 'abstained' | null>;
+  classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal, trace?: AiImageTrace): Promise<Score[] | 'abstained' | null>;
   dispose(): Promise<unknown>;
 };
 let active: { kind: AiDetectorKind; imageModel: AiImageModel; detector: Detector } | undefined;
@@ -113,10 +113,11 @@ async function loadDetector(kind: AiDetectorKind, imageModel: AiImageModel, wasm
 }
 
 export async function detectAiBatch(
-  kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string, signal?: AbortSignal, beforeModelLoad?: () => Promise<void>, imageModel: AiImageModel = 'legacy',
+  kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string, signal?: AbortSignal, beforeModelLoad?: () => Promise<void>, imageModel: AiImageModel = 'legacy', diagnostics = false,
 ): Promise<AiDetectionResult> {
   const model = aiModelMeta(kind, imageModel);
   const result: AiDetectionResult = { outcomes: [], cacheHits: 0, inferences: 0, modelLoadMs: 0, inferenceMs: 0, imageLoadMs: 0 };
+  const traces = diagnostics && kind === 'image' ? (result.imageTrace = [] as AiImageTrace[]) : undefined;
   const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
   const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, imageModel)] as const)));
   const cached = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
@@ -130,6 +131,10 @@ export async function detectAiBatch(
     // evict the resident model just to score a sibling photo unnecessarily.
     if (values.some((value) => (scored.get(keys.get(value)!) ?? cached.get(keys.get(value)!) ?? 0) >= model.threshold)) {
       result.cacheHits++;
+      if (traces) for (const url of values) {
+        const score = scored.get(keys.get(url)!) ?? cached.get(keys.get(url)!);
+        traces.push({ id, url, stage: score === undefined ? 'skipped' : 'worker-cache', score });
+      }
       result.outcomes.push({ id, outcome: 'likely' });
       continue;
     }
@@ -140,6 +145,7 @@ export async function detectAiBatch(
       let score = scored.get(key) ?? cached.get(key);
       if (score !== undefined) {
         result.cacheHits++;
+        traces?.push({ id, url: value, stage: 'worker-cache', score });
       } else if (signal?.aborted || isObsolete()) {
         incomplete ??= 'deferred';
         continue;
@@ -179,9 +185,12 @@ export async function detectAiBatch(
           continue;
         }
         const started = performance.now();
+        const trace: AiImageTrace | undefined = traces && { id, url: value, stage: 'worker' };
+        if (trace) traces?.push(trace);
         try {
-          const scores = await detector.classify(value, isObsolete, (ms) => { result.imageLoadMs += ms; }, signal);
+          const scores = await detector.classify(value, isObsolete, (ms) => { result.imageLoadMs += ms; if (trace) trace.imageMs = ms; }, signal, trace);
           if (scores === null || signal?.aborted || isObsolete()) {
+            if (trace) trace.detail = 'cancelled';
             incomplete ??= 'deferred';
             continue;
           }
@@ -194,15 +203,19 @@ export async function detectAiBatch(
           if (score === undefined || !Number.isFinite(score) || score < 0 || score > 1) {
             throw new Error('Missing expected AI classification score');
           }
+          if (trace) trace.score = score;
           scored.set(key, score);
           result.inferences++;
           if (kind === 'image') result.executedImageModel = imageModel;
-        } catch {
+        } catch (error) {
+          if (trace) trace.detail = error instanceof Error ? error.message : String(error);
           incomplete = 'failed';
           failed.add(key);
           continue;
         } finally {
-          result.inferenceMs += performance.now() - started;
+          const elapsed = performance.now() - started;
+          result.inferenceMs += elapsed;
+          if (trace) trace.modelMs = elapsed - (trace.imageMs ?? 0);
         }
       }
       bestScore = Math.max(bestScore, score);

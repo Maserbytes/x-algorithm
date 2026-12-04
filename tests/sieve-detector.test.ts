@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { expect, it, vi } from 'vitest';
-import { aiInputKey, aiModelMeta } from '../src/ml/ai-content';
+import { aiInputKey, aiModelMeta, type AiImageTrace } from '../src/ml/ai-content';
 import { openSieveSession, scoreSievePixels } from '../src/ml/sieve/detector';
 import { imageDimensions } from '../src/ml/sieve/image-dimensions';
 
@@ -32,7 +32,10 @@ it('abstains on tiny, flat and delivery-degraded inputs without producing a scor
 it.each([64, 400])('averages raw logits for the second view at width %i', async (width) => {
   const image = chart(width, width, (x, y) => Math.round(120 + 60 * Math.cos(x / 5) + 12 * ((x + y) % 2)));
   const logit = vi.fn(async (_data: Float32Array) => 0).mockResolvedValueOnce(-0.4).mockResolvedValueOnce(1.6);
-  expect(await scoreSievePixels(image, logit, () => false)).toBeCloseTo(1 / (1 + Math.exp(-0.8)));
+  const trace: AiImageTrace = { id: 'sample', url: 'photo', stage: 'worker' };
+  expect(await scoreSievePixels(image, logit, () => false, trace)).toBeCloseTo(1 / (1 + Math.exp(-0.8)));
+  expect(trace).toMatchObject({ first: -0.4, second: 1.6, width, height: width });
+  expect(trace.d12).toBeGreaterThanOrEqual(0.528);
   expect(logit).toHaveBeenCalledTimes(2);
   expect(logit.mock.calls[0]![0]).not.toEqual(logit.mock.calls[1]![0]);
 

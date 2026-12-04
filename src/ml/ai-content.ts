@@ -14,7 +14,23 @@ export type AiDetectorKind = 'text' | 'image';
 export type AiModelLoadReason = 'empty worker' | 'idle release' | 'detector switch' | 'ranking switch';
 export type AiInput = { id: string; values: string[] };
 export type AiOutcome = 'likely' | 'ambiguous' | 'no_evidence' | 'failed' | 'deferred' | 'abstained';
+export type AiImageTrace = {
+  id: string;
+  url: string;
+  stage: 'service-cache' | 'worker-cache' | 'worker' | 'skipped';
+  detail?: string;
+  score?: number;
+  width?: number;
+  height?: number;
+  block?: number;
+  d12?: number;
+  first?: number;
+  second?: number;
+  imageMs?: number;
+  modelMs?: number;
+};
 export type AiDetectionResult = {
+  imageTrace?: AiImageTrace[];
   outcomes: Array<{ id: string; outcome: AiOutcome }>;
   cacheHits: number;
   inferences: number;
@@ -138,6 +154,10 @@ export function resolveCachedAiOutcomes(
   return { resolvedOutcomes, uncachedItems, cacheHits };
 }
 
+const attachedAiCaption = /^(?:(?:my |an? )?AI[- ]generated (?:art(?:work)?|illustration|image|photo|portrait)s?|(?:artwork|illustration|image|photo|portrait) generated (?:with|by|using) (?:AI|Midjourney|Stable Diffusion|FLUX|DALL[·-]?E|Nano Banana))[.!]?$/i;
+const authorMadeAiArtwork = /^(?:I )?(?:made|created|generated) (?:an? )?(?:little )?AI art (?:gallery|collection|series)\b(?![^.!?]*\?)/i;
+const aiArtworkTags = /^(?:#[\p{L}\p{N}_-]+[ \t]*)+$/u;
+const explicitAiArtworkTag = /(?:^|\s)#(?:AIart|AIgeneratedart|AIイラスト)(?=\s|$)/iu;
 const aiMediaCredit = /(?:^|\n)[ \t]*(?:generated|created|made) (?:with|by|using) (?:generative ai|chatgpt|midjourney|sora|veo|stable diffusion)[ \t]*[.!]?$/i;
 
 export function hasStandaloneAiMediaCredit(text: string): boolean {
@@ -145,7 +165,10 @@ export function hasStandaloneAiMediaCredit(text: string): boolean {
   // Only remove trailing X short links; arbitrary links or qualifying prose are not ignored.
   const trimmed = text.trimEnd();
   const shortLinkTail = /(?:\s+https:\/\/t\.co\/[a-z0-9]+){1,4}$/i.exec(trimmed.slice(-256));
-  return aiMediaCredit.test(shortLinkTail ? trimmed.slice(0, -shortLinkTail[0].length).trimEnd() : trimmed);
+  const caption = shortLinkTail ? trimmed.slice(0, -shortLinkTail[0].length).trimEnd() : trimmed;
+  const lastLine = caption.slice(caption.lastIndexOf('\n') + 1).trim();
+  return aiMediaCredit.test(caption) || attachedAiCaption.test(caption.trim()) ||
+    authorMadeAiArtwork.test(caption) || (aiArtworkTags.test(lastLine) && explicitAiArtworkTag.test(lastLine));
 }
 
 export function disclosedAiReason(post: PostCandidate): string | null {
@@ -155,8 +178,14 @@ export function disclosedAiReason(post: PostCandidate): string | null {
   const match = disclosure.exec(text);
   const qualification = match ? text.slice(match.index + match[0].length).split(/[.!\n]/, 1)[0] ?? '' : '';
   const explicit = match && !/\?|\b(?:touch[- ]?ups?|retouching|noise reduction|color correction|editing only)\b/i.test(qualification);
-  return explicit || (post.media.length > 0 && hasStandaloneAiMediaCredit(text))
-    ? 'Author disclosed AI-generated content' : null;
+  if (explicit || (post.media.length > 0 && hasStandaloneAiMediaCredit(text))) {
+    return 'Author disclosed AI-generated content';
+  }
+  const quote = post.quotedPost;
+  if (quote?.media.some(({type}) => type === 'photo') && hasStandaloneAiMediaCredit(quote.text)) {
+    return 'Quoted author disclosed AI-generated content';
+  }
+  return null;
 }
 
 export function neuralAiEnabled(filters: { hideAiGeneratedContent: boolean; aiGeneratedEvidence?: string }): boolean {
@@ -175,7 +204,7 @@ export function textForAiDetection(post: PostCandidate): string | null {
 
 export function photosForAiDetection(post: PostCandidate, imageModel: AiImageModel = 'legacy'): string[] {
   const urls = new Set<string>();
-  for (const media of post.media) {
+  for (const media of [...post.media, ...(post.quotedPost?.media ?? [])]) {
     if (media.type !== 'photo') continue;
     try {
       const url = new URL(media.url);

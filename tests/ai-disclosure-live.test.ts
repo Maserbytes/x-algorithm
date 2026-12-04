@@ -56,7 +56,9 @@ it('filters genuine AI credits, ads, and excluded accounts on X Search without h
     card('104', 'Is it fair to call this “Generated with Midjourney”?', photo) +
     card('105', 'The catalogue lists designs <mark>generated with Midjourney</mark>; the photo shows the storefront.', photo) +
     card('106', 'A paid placement', '<span data-testid="promotedIndicator">Ad</span>') +
-    card('107', 'Generated with Midjourney', photo).replaceAll('/artist', '/excluded') + '</div>';
+    card('107', 'Generated with Midjourney', photo).replaceAll('/artist', '/excluded') +
+    card('109', 'A quoted art piece', '<div data-testid="quote"><div data-testid="User-Name"><a href="/source">Source</a>' +
+      '<a href="/source/status/110"><time></time></a></div><div data-testid="tweetText">#AIart</div>' + photo + '</div>') + '</div>';
 
   try {
     await import('../src/content/timeline-app');
@@ -66,6 +68,7 @@ it('filters genuine AI credits, ads, and excluded accounts on X Search without h
     await vi.waitFor(() => {
       expect(document.querySelector('#post-101')?.getAttribute('data-xa-hidden')).toBe('1');
       expect(document.querySelector('#post-102')?.getAttribute('data-xa-hidden')).toBe('1');
+      expect(document.querySelector('#post-109')?.getAttribute('data-xa-reason')).toMatch(/Quoted author/);
     }, { timeout: 3000 });
     expect(document.querySelector('#post-103')?.hasAttribute('data-xa-hidden')).toBe(false);
     expect(document.querySelector('#post-104')?.hasAttribute('data-xa-hidden')).toBe(false);

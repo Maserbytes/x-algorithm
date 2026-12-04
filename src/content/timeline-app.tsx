@@ -22,7 +22,7 @@ import {
   type PreRenderFilterConfig,
 } from '../geo/country-cache';
 import { liveFilterSettings } from '../geo/feed-country-plan';
-import { hasStandaloneAiMediaCredit, neuralAiEnabled, textForAiDetection } from '../ml/ai-content';
+import { hasStandaloneAiMediaCredit, neuralAiEnabled, textForAiDetection, photosForAiDetection, type AiDetectionResult } from '../ml/ai-content';
 import { L1_GEO_STORAGE_KEY, PREFS_KEY } from '../storage/db';
 import type { FeedSource, PostCandidate, PostFormat, PostMedia, UserPreferences } from '../types/domain';
 import { isNativeAd } from './native-ads';
@@ -348,7 +348,7 @@ function readAuthorText(node?: HTMLElement): string {
   const plain = node?.textContent || '';
   // textContent concatenates spans around actual <br> elements. Recover author
   // caption lines without reading innerText or forcing layout on the scroll path.
-  if (!node || !/(?:generated|created|made) (?:with|by|using) /i.test(plain) || !node.querySelector('br')) return plain;
+  if (!node || !/(?:generated|created|made) (?:with|by|using) |#AI(?:art|generatedart|イラスト)/i.test(plain) || !node.querySelector('br')) return plain;
   const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
   let text = '';
   for (let child = walker.nextNode(); child; child = walker.nextNode()) {
@@ -461,9 +461,11 @@ function parseArticle(
   const timeEl = article.querySelector<HTMLTimeElement>('time[datetime]');
   const createdAt = timeEl ? Date.parse(timeEl.getAttribute('datetime') || '') || Date.now() : Date.now();
 
-  const media: PostMedia[] = photos.map(
-    (image) => ({ id: image.src, type: 'photo' as const, url: image.currentSrc || image.src }),
+  const quoteContainer = quote ? quotedPostContainer(article) : null;
+  const mediaFrom = (images: HTMLImageElement[]): PostMedia[] => images.map(
+    (image) => ({ id: image.src, type: 'photo', url: image.currentSrc || image.src }),
   );
+  const media = mediaFrom(photos);
   const formats: PostFormat[] = [];
   if (article.querySelector('video, [data-testid="videoPlayer"]')) formats.push('video');
   else if (article.querySelector('[data-testid="gif"]')) formats.push('gif');
@@ -526,7 +528,7 @@ function parseArticle(
           isVerified: false,
           createdAt: 0,
           text: quoteText,
-          media: [],
+          media: quoteContainer ? mediaFrom(articlePhotos(quoteContainer, null)) : [],
         }
       : null,
     urls: [],
@@ -577,6 +579,7 @@ function restoreArticle(article: HTMLElement): void {
   article.removeAttribute('data-xa-reason');
   article.removeAttribute('data-xa-hard-decision');
   article.removeAttribute('data-xa-neural-decision');
+  article.removeAttribute('data-xa-ai-trace');
   article.removeAttribute('data-xa-user-revealed');
   const reveal = article.previousElementSibling;
   if (reveal?.matches('.xa-reveal')) reveal.remove();
@@ -849,9 +852,18 @@ async function flushContentPending(): Promise<void> {
   for (const [article] of batch) contentPending.delete(article);
   const posts = Array.from(new Map(batch.map(([, state]) => [state.post.id, state.post])).values());
 
+  const locationStillAllows = (state: CardState) => {
+    if (state.geoRev === geoRevision || !filterConfig) return true;
+    const post = state.post;
+    return evaluatePostPreRender({
+      id: post.id, isPromoted: post.isPromoted,
+      authors: [{ id: post.authorId, handle: post.authorHandle }, ...relatedLocationAuthors(post)],
+    }, filterConfig, l1Cache, Date.now(), l0Cache).verdict === 'allow';
+  };
+
   const applies = (article: HTMLElement, state: CardState) =>
     currentPrefsRev === prefsRevision &&
-    state.geoRev === geoRevision &&
+    locationStillAllows(state) &&
     enabled &&
     onFeed &&
     article.isConnected &&
@@ -901,14 +913,18 @@ function checkAiContent(
 ): void {
   if (!prefs || !neuralAiEnabled(prefs.filters) || !candidates.length) return;
   const eligible = new Set(candidates.map((post) => post.id));
-  const waitCountry = hasLocationRules(prefs.country) && prefs.country.lookupPlatformMetadata && !isLookupPaused();
+  const waitCountry = filterConfig?.country.filteringMode === 'strict' && hasLocationRules(prefs.country) && prefs.country.lookupPlatformMetadata && !isLookupPaused();
   for (const detector of ['text', 'image'] as const) {
     const pending = aiPending[detector];
     for (const [article, state] of batch) {
       if (!eligible.has(state.post.id) || !applies(article, state)) continue;
       if (waitCountry && state.unresolvedLocation) continue;
       if (detector === 'text' && !textForAiDetection(state.post)) continue;
-      if (detector === 'image' && !state.post.formats.includes('image') && !state.post.media.some((item) => item.type === 'photo')) continue;
+      if (detector === 'image') {
+        const photos = photosForAiDetection(state.post, prefs.filters.aiImageModel);
+        if (!photos.length) continue;
+        if (diagnostics.enabled) article.setAttribute('data-xa-ai-trace', JSON.stringify({ id: state.post.id, stage: 'queued', photos }));
+      }
       pending.delete(article);
       pending.set(article, { state, applies });
     }
@@ -958,7 +974,16 @@ function drainAiContent(preferred?: keyof typeof aiPending): void {
   lastAiDetector = detector;
   for (const { article } of batch) pending.delete(article);
   aiInFlight.add(detector);
-  void sendBg<{ matches?: Array<{ id: string; reason: string }> }>('xalg:evaluate_ai_content', {
+  void sendBg<{
+    matches?: Array<{ id: string; reason: string }>;
+    outcomes?: AiDetectionResult['outcomes'];
+    imageTrace?: AiDetectionResult['imageTrace'];
+    status?: string;
+    model?: string;
+    threshold?: number;
+    error?: string;
+    logged?: string[];
+  }>('xalg:evaluate_ai_content', {
     detector, scope: `${PAGE_SESSION_ID}:${scope}`,
     posts: [...new Map(batch.map(({ work }) => [work.state.post.id, work.state.post])).values()],
   }).then((result) => {
@@ -966,11 +991,20 @@ function drainAiContent(preferred?: keyof typeof aiPending): void {
     for (const { article, work } of batch) {
       const id = work.state.post.id;
       const reason = matches.get(id);
-      if (reason && scope === aiScope && work.applies(article, work.state) &&
+      const current = scope === aiScope && work.applies(article, work.state);
+      if (reason && current &&
           !article.hasAttribute(LOCATION_HIDDEN) &&
           !article.hasAttribute('data-xa-hard-decision') &&
           !(prefs?.filters.hideAdsPromotions && article.hasAttribute('data-xa-native-ad'))) {
         applyDecision(article, { id, keep: false, reasons: [reason], category: 'spam_safety', detector: 'ai', neural: true });
+      }
+      if (detector === 'image' && diagnostics.enabled && identityOf(article)?.id === id) {
+        article.setAttribute('data-xa-ai-trace', JSON.stringify({
+          id, stage: current ? 'result' : 'stale', model: result.model, threshold: result.threshold,
+          outcome: result.outcomes?.find((row) => row.id === id)?.outcome ?? result.status,
+          hidden: article.hasAttribute(HIDDEN_ATTR), logged: result.logged?.includes(id), error: result.error,
+          images: result.imageTrace?.filter((row) => row.id === id),
+        }));
       }
     }
     updateStatusControls();
@@ -1139,10 +1173,12 @@ function evaluateSingleArticle(
     const repostId = repostHandle ? resolveDomNumericAuthorId(repostHandle, id, 'repost') : '';
     const authorText = primaryTweetText(article, quoteCard);
     const textSample = readAuthorText(authorText);
-    const quoteText = quoteCard?.querySelector('[data-testid="tweetText"]')?.textContent?.trim() ?? '';
+    const quoteText = readAuthorText(quoteCard?.querySelector<HTMLElement>('[data-testid="tweetText"]') ?? undefined).trim();
     const photos = prefs && (neuralAiEnabled(prefs.filters) || (aiExtractNeeded &&
       hasStandaloneAiMediaCredit(textSample))) ? articlePhotos(article, quoteCard) : undefined;
-    mediaUrls = photos ? photos.map((image) => image.src) : [];
+    const quotePhotos = quoteCard && prefs && (neuralAiEnabled(prefs.filters) ||
+      (aiExtractNeeded && hasStandaloneAiMediaCredit(quoteText))) ? articlePhotos(quoteCard, null) : [];
+    mediaUrls = [...(photos ?? []), ...quotePhotos].map((image) => image.currentSrc || image.src);
     const mediaSignature = mediaUrls.join('|');
     sig = `${id}|${primaryId}|${handle}|${quote?.id ?? ''}|${quoteId}|${quote?.handle ?? ''}|${repostId}|${repostHandle ?? ''}|${source}|${hashText(textSample)}|${hashText(quoteText)}|${authorText?.lang ?? ''}|${mediaSignature}|${aiLabel ? 1 : 0}|${promoted ? 1 : 0}`;
 
@@ -1429,7 +1465,10 @@ async function setEnabled(next: boolean): Promise<void> {
 
 function isFeedRoute(): boolean {
   const path = window.location.pathname.toLowerCase();
-  return /^\/(?:home|search|explore|i\/lists\/\d+)(?:\/|$)/.test(path);
+  if (/^\/(?:home|search|explore|i\/lists\/\d+)(?:\/|$)/.test(path)) return true;
+  const handle = /^\/([a-z0-9_]{1,15})(?:\/(?:with_replies|media)(?:\/.*)?)?\/?$/.exec(path)?.[1];
+  return Boolean(handle && !RESERVED_X_PATHS.has(handle) && prefs?.filters.hideAiGeneratedContent);
+
 }
 
 function markNativeAd(card: HTMLElement, postId?: string): void {
@@ -2023,7 +2062,8 @@ function attachTimelineObserver(): void {
           const previous = card && cardStates.get(card);
           const attachedPhoto = /pbs\.twimg\.com\/media\//i.test(image.src);
           if (previous && (attachedPhoto || previous.mediaUrls.length) &&
-              (neuralAiEnabled(prefs.filters) || hasStandaloneAiMediaCredit(previous.post.text))) {
+              (neuralAiEnabled(prefs.filters) || hasStandaloneAiMediaCredit(previous.post.text) ||
+                hasStandaloneAiMediaCredit(previous.post.quotedPost?.text ?? ''))) {
             collect(image, false, true);
           }
         }
