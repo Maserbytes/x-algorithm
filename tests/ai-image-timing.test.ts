@@ -7,12 +7,19 @@ const f = vi.hoisted(() => ({
   decode: vi.fn(),
   classify: Object.assign(vi.fn(), { dispose: vi.fn() }),
   pipeline: vi.fn(),
+  processor: vi.fn(),
+  imagePipeline: vi.fn(),
   write: vi.fn(),
   read: vi.fn(),
 }));
 vi.mock('@huggingface/transformers', () => ({
   env: Object.assign(f.hub, { fetch: f.fetch, backends: { onnx: { wasm: {} } } }),
   pipeline: f.pipeline,
+  AutoProcessor: { from_pretrained: f.processor },
+  AutoModelForImageClassification: { from_pretrained: (id: string, opts: unknown) => f.pipeline('image-classification', id, opts) },
+  ImageClassificationPipeline: class {
+    constructor(components: unknown) { return f.imagePipeline(components); }
+  },
   RawImage: { fromBlob: f.decode },
 }));
 vi.mock('../src/storage/db', () => ({
@@ -35,6 +42,8 @@ async function fixture() {
     f.clock += 31;
     return [{ label: 'artificial', score: 0.99 }];
   });
+  f.processor.mockResolvedValue({ fixture: 'image processor' });
+  f.imagePipeline.mockImplementation(({model}) => model);
   f.write.mockResolvedValue(undefined);
   f.read.mockResolvedValue(new Map());
   f.fetch.mockImplementation(async () => new Response(new Blob()));
@@ -276,4 +285,18 @@ it('pins pipeline discovery to the model revision and restores the library setti
     `{model}/resolve/${AI_MODELS_META.image.revision}/`,
     `{model}/resolve/${AI_MODELS_META.text.revision}/`,
   ]);
+});
+
+it('builds the image pipeline from its pinned processor and model without requiring a tokenizer', async () => {
+  const { detectAiBatch } = await fixture();
+  const { AI_MODELS_META } = await import('../src/ml/ai-content');
+  const image = AI_MODELS_META.image;
+  f.decode.mockResolvedValue({});
+  await detectAiBatch('image', [{ id: '1', values: [url] }], () => false);
+  expect(f.processor).toHaveBeenCalledExactlyOnceWith(image.id, {
+    revision: image.revision, dtype: image.dtype, device: 'wasm',
+  });
+  expect(f.imagePipeline).toHaveBeenCalledExactlyOnceWith({
+    task: 'image-classification', model: f.classify, processor: { fixture: 'image processor' },
+  });
 });

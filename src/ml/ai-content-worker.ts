@@ -35,7 +35,8 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
   await releaseAiModel('detector switch');
   const model = AI_MODELS_META[kind];
   try {
-    const { env, pipeline, RawImage } = await import('@huggingface/transformers');
+    const { env, pipeline, RawImage, AutoProcessor, AutoModelForImageClassification, ImageClassificationPipeline } =
+      await import('@huggingface/transformers');
     env.allowLocalModels = false;
     env.useBrowserCache = true;
     if (env.backends.onnx.wasm) {
@@ -61,9 +62,15 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
         dispose: () => classifier.dispose(),
       };
     } else {
-      const classifier = await initializePinned(() => pipeline('image-classification', model.id, {
-        revision: model.revision, dtype: model.dtype, device: 'wasm',
-      }));
+      // The generic image pipeline probes for a tokenizer this model does
+      // not have. The unsuccessful lookup isn't cached and fails offline.
+      // Instantiate the same vision classifier with its required components.
+      const classifier = await initializePinned(async () => {
+        const options = { revision: model.revision, dtype: model.dtype, device: 'wasm' as const };
+        const processor = await AutoProcessor.from_pretrained(model.id, options);
+        const imageModel = await AutoModelForImageClassification.from_pretrained(model.id, options);
+        return new ImageClassificationPipeline({ task: 'image-classification', model: imageModel, processor });
+      });
       detector = {
         classify: async (value, isObsolete, onImageLoad, signal) => {
           const started = performance.now();
