@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { setTimeout as pause } from 'node:timers/promises';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import type { QaThreads } from '../../src/ml/ai-content.ts';
 
 type Detector = 'text' | 'image';
 type Result = { kind: Detector; qa: QaThreads; timing: Record<string, number>; totalMs: number; outcome: string[] };
+const lifecycle = process.argv.includes('--lifecycle');
 const base = path.resolve(import.meta.dirname, '../../dist');
 const root = mkdtempSync(path.join(os.tmpdir(), 'xalg-browser-thread-models-'));
 const textSamples = [
@@ -102,7 +104,6 @@ async function run(extension: string, profile: string, asked: 1 | 2, mode: strin
       const beforeCPU = new Map(before?.map((entry: {id: number; cpuTime: number}) => [entry.id, entry.cpuTime]));
       const cpuSeconds = after && before?.length ? after.reduce((sum: number, entry: {id: number; cpuTime: number}) =>
         sum + Math.max(0, entry.cpuTime - Number(beforeCPU.get(entry.id) ?? 0)), 0) : null;
-      await cdp?.detach().catch(() => {});
       const frames = await h.page.evaluate(() => {
         const state = (window as unknown as { __xalgQaFrameState: { active: boolean; frames: number[] } }).__xalgQaFrameState;
         state.active = false;
@@ -115,6 +116,31 @@ async function run(extension: string, profile: string, asked: 1 | 2, mode: strin
         observedChromeCpuSeconds: cpuSeconds, idleMemory,
         finalMemory: processMemory(after?.map(x => x.id) ?? []),
       }));
+      if (lifecycle && !prime) {
+        const sampleMemory = async (phase: string) => {
+          const ps = await processStats();
+          const targets = await cdp?.send('Target.getTargets').catch(() => undefined);
+          const workerCount = targets?.targetInfos.filter(t =>
+            t.type === 'worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/assets/ml.worker-`)).length ?? null;
+          console.log('BROWSER_IDLE_MEMORY', JSON.stringify({ phase, trial, lastDetector: samples.at(-1)?.kind,
+            workerCount, memory: processMemory(ps?.map(x => x.id) ?? []) }));
+        };
+        await sampleMemory('last model resident');
+        await pause(52_000);
+        await sampleMemory('after model release');
+        await pause(52_000);
+        await sampleMemory('after worker termination');
+        const post = makePosts('text')[0]!;
+        const resumed = await h.sendExtMessage('xalg:evaluate_ai_content', { detector: 'text', qaThreads: 1, posts: [{
+          ...post, id: '991900', canonicalId: '991900',
+          text: post.text + ' This final measurement uses a distinct input after the idle period ended.',
+        }] });
+        const diagnostics = (await h.sendExtMessage('xalg:get_ai_status')).detectors.text;
+        assert.ok(resumed?.ok && resumed.qaThreads?.scores.length === 1, JSON.stringify({ resumed, diagnostics }));
+        assert.equal(diagnostics.lastTiming?.modelLoadReason, 'empty worker', JSON.stringify(diagnostics));
+        console.log('BROWSER_IDLE_RESUMED', JSON.stringify({trial, timing: diagnostics.lastTiming}));
+      }
+      await cdp?.detach().catch(() => {});
       return samples;
     } finally { await p.close(); }
   } finally { await h.cleanup(); }
@@ -133,6 +159,11 @@ try {
       writeFileSync(manifestPath, JSON.stringify(manifest));
     }
     await run(extension, profile, 1, mode, -1, true);
+    if (lifecycle) {
+      await run(extension, profile, 1, mode, 0);
+      await run(extension, profile, 1, mode, 1);
+      break;
+    }
     const trials: Result[][] = [];
     for (const [i, asked] of ([1, 2, 2, 1, 2, 1, 1, 2] as const).entries()) {
       trials.push(await run(extension, profile, asked, mode, i));
