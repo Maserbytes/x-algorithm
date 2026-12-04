@@ -1,4 +1,4 @@
-import { detectAiBatch, releaseAiModel, type AiDetectorKind, type AiInput } from './ai-content-worker';
+import { detectAiBatch, releaseAiModel, residentAiDetector, type AiDetectorKind, type AiInput } from './ai-content-worker';
 import { encodeLocalSemanticVector, l2Normalize } from './local-encoder';
 import type { ModelChoice } from '../types/domain';
 
@@ -34,6 +34,12 @@ export interface WorkerCapabilities {
 let activeExtractor: any = null;
 let activeModelId: string | null = null;
 let activeBackend: WorkerCapabilities['activeBackend'] = 'local-js';
+// Report actual residency, never infer it from the requested detector: cache
+// hits, cancellations and load failures can leave a different/no session live.
+function reply(message: Record<string, unknown>) {
+  self.postMessage({ ...message, residentAiDetector: residentAiDetector() ?? null });
+}
+
 let activeAiRequest: { id: string; controller: AbortController } | undefined;
 
 async function releaseExtractor() {
@@ -158,7 +164,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     if (req.type === 'release_ai') {
       await releaseAiModel();
       await releaseExtractor();
-      self.postMessage({ id: req.id, ok: true });
+      reply({ id: req.id, ok: true });
       return;
     }
     if (req.type === 'detect_ai' && req.detector) {
@@ -166,13 +172,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       activeAiRequest = request;
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await releaseExtractor();
         const deadline = Date.now() + 115_000;
         deadlineTimer = setTimeout(() => request.controller.abort(), 115_000);
         const result = await detectAiBatch(
-          req.detector, req.items ?? [], () => Date.now() >= deadline, req.wasmBaseUrl, request.controller.signal,
+          req.detector, req.items ?? [], () => Date.now() >= deadline, req.wasmBaseUrl, request.controller.signal, releaseExtractor,
         );
-        self.postMessage({ id: req.id, ok: true, result });
+        reply({ id: req.id, ok: true, result });
       } finally {
         clearTimeout(deadlineTimer);
         if (activeAiRequest === request) activeAiRequest = undefined;
@@ -188,7 +193,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         req.modelChoice && req.modelChoice !== 'local-semantic-v1' && req.preferWebGPU !== false
           ? await detectWebGPU()
           : false;
-      self.postMessage({
+      reply({
         id: req.id,
         ok: true,
         result: {
@@ -208,7 +213,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         req.preferWebGPU !== false,
         req.wasmBaseUrl
       );
-      self.postMessage({ id: req.id, ok: true, result: info });
+      reply({ id: req.id, ok: true, result: info });
       return;
     }
 
@@ -219,7 +224,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         req.preferWebGPU !== false,
         req.wasmBaseUrl
       );
-      self.postMessage({ id: req.id, ok: true, result: res });
+      reply({ id: req.id, ok: true, result: res });
       return;
     }
 
@@ -236,7 +241,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         req.preferWebGPU !== false,
         req.wasmBaseUrl
       );
-      self.postMessage({
+      reply({
         id: req.id,
         ok: true,
         result: {
@@ -247,7 +252,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       });
     }
   } catch (err: any) {
-    self.postMessage({
+    reply({
       id: req.id,
       ok: false,
       error: err?.message || String(err),

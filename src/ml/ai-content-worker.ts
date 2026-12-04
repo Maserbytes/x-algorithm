@@ -23,6 +23,10 @@ export async function releaseAiModel(): Promise<void> {
   await previous?.detector.dispose();
 }
 
+export function residentAiDetector(): AiDetectorKind | undefined {
+  return active?.kind;
+}
+
 async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise<Detector> {
   if (active?.kind === kind) return active.detector;
   if ((failures.get(kind) ?? 0) > Date.now()) throw new Error('AI model temporarily unavailable');
@@ -81,7 +85,7 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
 }
 
 export async function detectAiBatch(
-  kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string, signal?: AbortSignal,
+  kind: AiDetectorKind, items: AiInput[], isObsolete: () => boolean, wasmBaseUrl?: string, signal?: AbortSignal, beforeModelLoad?: () => Promise<void>,
 ): Promise<AiDetectionResult> {
   const model = AI_MODELS_META[kind];
   const result: AiDetectionResult = { outcomes: [], cacheHits: 0, inferences: 0, modelLoadMs: 0, inferenceMs: 0, imageLoadMs: 0 };
@@ -93,6 +97,13 @@ export async function detectAiBatch(
   let detector: Detector | undefined;
   let loadFailed = false;
   for (const { id, values } of items) {
+    // A score completed by an earlier job can resolve the entire post. Do not
+    // evict the resident model just to score a sibling photo unnecessarily.
+    if (values.some((value) => (scored.get(keys.get(value)!) ?? cached.get(keys.get(value)!) ?? 0) >= model.threshold)) {
+      result.cacheHits++;
+      result.outcomes.push({ id, outcome: 'likely' });
+      continue;
+    }
     let bestScore = 0;
     let incomplete: 'failed' | 'deferred' | undefined;
     for (const value of values) {
@@ -108,15 +119,20 @@ export async function detectAiBatch(
         continue;
       } else {
         if (!detector) {
-          const started = performance.now();
+          const started = residentAiDetector() === kind ? undefined : performance.now();
           try {
+            if (started !== undefined && beforeModelLoad) await beforeModelLoad();
+            if (signal?.aborted || isObsolete()) {
+              incomplete ??= 'deferred';
+              continue;
+            }
             detector = await loadDetector(kind, wasmBaseUrl);
           } catch {
             loadFailed = true;
             incomplete = 'failed';
             continue;
           } finally {
-            result.modelLoadMs += performance.now() - started;
+            if (started !== undefined) result.modelLoadMs += performance.now() - started;
           }
         }
         if (signal?.aborted || isObsolete()) {

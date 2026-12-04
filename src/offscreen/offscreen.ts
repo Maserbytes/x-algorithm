@@ -45,27 +45,31 @@ function dispatch(): void {
   clearTimeout(timer);
   clearTimeout(releaseTimer);
   const now = Date.now();
-  queue.sort((a, b) => {
-    const prioDiff = (b.payload.priority ?? 0) - (a.payload.priority ?? 0);
-    if (prioDiff !== 0) return prioDiff;
-    const aAffinity = activeDetector && a.payload.detector === activeDetector ? 1 : 0;
-    const bAffinity = activeDetector && b.payload.detector === activeDetector ? 1 : 0;
-    if (aAffinity !== bAffinity && Math.max(now - a.enqueuedAt, now - b.enqueuedAt) < 12_000) {
-      return bAffinity - aAffinity;
-    }
-    return a.enqueuedAt - b.enqueuedAt;
-  });
-  while (queue.length) {
-    const job = queue.shift()!;
-    if (job.deadline <= Date.now()) {
-      job.respond({ ok: false, status: 'deferred' });
-      continue;
-    }
+  // Prune before choosing so an expired/failed high-priority request never
+  // wins. Preserve foreground preference, then serve an aged request before
+  // favoring model reuse. Looking at age pairwise in a sort is non-transitive.
+  for (let i = 0; i < queue.length;) {
+    const job = queue[i]!;
     const detector = job.payload.detector;
-    if (detector && (timeoutBackoff.get(detector) ?? 0) > Date.now()) {
+    if (job.deadline <= now) {
+      queue.splice(i, 1);
+      job.respond({ ok: false, status: 'deferred' });
+    } else if (detector && (timeoutBackoff.get(detector) ?? 0) > now) {
+      queue.splice(i, 1);
       job.respond({ ok: false, status: 'failed', error: 'AI detector is recovering from a timeout' });
-      continue;
+    } else {
+      i++;
     }
+  }
+  if (queue.length) {
+    const highest = Math.max(...queue.map((job) => job.payload.priority ?? 0));
+    const atHighest = (job: Job): boolean => (job.payload.priority ?? 0) === highest;
+    const aged = queue.findIndex((job) => atHighest(job) && now - job.enqueuedAt >= 12_000);
+    const sameModel = activeDetector ? queue.findIndex((job) =>
+      atHighest(job) && job.payload.type === 'detect_ai' && job.payload.detector === activeDetector) : -1;
+    const index = aged >= 0 ? aged : sameModel >= 0 ? sameModel : queue.findIndex(atHighest);
+    const job = queue.splice(index, 1)[0]!;
+    const detector = job.payload.detector;
     job.startedAt = Date.now();
     active = job;
     try {
@@ -80,6 +84,8 @@ function dispatch(): void {
             workerReleased = event.data.ok === true;
             finish(event.data, !workerReleased);
           } else if (current && event.data.id === current.id) {
+            const resident = event.data.residentAiDetector;
+            activeDetector = resident === 'image' || resident === 'text' ? resident : undefined;
             const queueWaitMs = Math.max(0, (current.startedAt ?? current.enqueuedAt) - current.enqueuedAt);
             finish(current.payload.type === 'detect_ai' ? { ...event.data, queueWaitMs } : event.data);
           }
@@ -89,7 +95,6 @@ function dispatch(): void {
         };
       }
       workerReleased = false;
-      if (detector) activeDetector = detector;
       timer = setTimeout(() => {
         if (detector) timeoutBackoff.set(detector, Date.now() + 60_000);
         finish({ ok: false, status: 'failed', error: 'Local model timed out' }, true);

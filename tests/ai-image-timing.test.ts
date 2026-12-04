@@ -7,6 +7,7 @@ const f = vi.hoisted(() => ({
   classify: Object.assign(vi.fn(), { dispose: vi.fn() }),
   pipeline: vi.fn(),
   write: vi.fn(),
+  read: vi.fn(),
 }));
 vi.mock('@huggingface/transformers', () => ({
   env: { fetch: f.fetch, backends: { onnx: { wasm: {} } } },
@@ -14,7 +15,7 @@ vi.mock('@huggingface/transformers', () => ({
   RawImage: { fromBlob: f.decode },
 }));
 vi.mock('../src/storage/db', () => ({
-  readAiScores: async () => new Map<string, number>(),
+  readAiScores: f.read,
   writeAiScores: f.write,
 }));
 
@@ -34,6 +35,7 @@ async function fixture() {
     return [{ label: 'artificial', score: 0.99 }];
   });
   f.write.mockResolvedValue(undefined);
+  f.read.mockResolvedValue(new Map());
   f.fetch.mockImplementation(async () => new Response(new Blob()));
   return import('../src/ml/ai-content-worker');
 }
@@ -158,4 +160,51 @@ it('keeps the last measured batch visible when a later request is entirely cache
   expect(retainLastAiTiming(previous, cacheOnly, 0)).toBe(previous);
   expect(describeAiTiming('image', previous)).toBe('queue 10 ms · model load 1.20 s · fetch & decode 350 ms · preprocess & run 350 ms');
   expect(describeAiTiming('text', { ...previous, imageLoadMs: 0 })).not.toContain('fetch & decode');
+});
+
+it('keeps the resident model for uncached images after a cache-only request for another detector', async () => {
+  const { detectAiBatch } = await fixture();
+  const { aiInputKey } = await import('../src/ml/ai-content');
+  f.decode.mockResolvedValue({});
+  const disposeExtractor = vi.fn().mockResolvedValue(undefined);
+  await detectAiBatch('image', [{ id: '1', values: [url] }], () => false, undefined, undefined, disposeExtractor);
+  const cachedText = 'known text input';
+  f.read.mockResolvedValueOnce(new Map([[await aiInputKey('text', cachedText), 0.12]]));
+  const cached = await detectAiBatch('text', [{ id: '2', values: [cachedText] }], () => false, undefined, undefined, disposeExtractor);
+  expect(cached.outcomes[0]?.outcome).toBe('no_evidence');
+  const later = await detectAiBatch('image', [{ id: '3', values: [url + '&second'] }], () => false, undefined, undefined, disposeExtractor);
+  expect(later).toMatchObject({ inferences: 1, modelLoadMs: 0, outcomes: [{ id: '3', outcome: 'likely' }] });
+  expect(f.pipeline).toHaveBeenCalledOnce();
+});
+
+it('uses an already-likely sibling photo before starting a new model', async () => {
+  const { detectAiBatch } = await fixture();
+  const { aiInputKey } = await import('../src/ml/ai-content');
+  const known = url + '&known';
+  f.read.mockResolvedValueOnce(new Map([[await aiInputKey('image', known), 0.99]]));
+  const result = await detectAiBatch('image', [{ id: '1', values: [url, known] }], () => false);
+  expect(result).toMatchObject({ cacheHits: 1, inferences: 0, modelLoadMs: 0, outcomes: [{ id: '1', outcome: 'likely' }] });
+  expect(f.pipeline).not.toHaveBeenCalled();
+  expect(f.fetch).not.toHaveBeenCalled();
+});
+
+it('does not evict a neural ranking model to serve an AI result already in the score cache', async () => {
+  await fixture();
+  const { aiInputKey } = await import('../src/ml/ai-content');
+  const runtime = { onmessage: null as null | ((event: { data: object }) => Promise<void>), postMessage: vi.fn() };
+  vi.stubGlobal('self', runtime);
+  try {
+    await import('../src/ml/ml.worker');
+    await runtime.onmessage!({ data: { type: 'init', id: 'ranking', modelChoice: 'Xenova/all-MiniLM-L6-v2', preferWebGPU: false } });
+    expect(runtime.postMessage).toHaveBeenCalledWith(expect.objectContaining({ ok: true, id: 'ranking' }));
+    f.read.mockResolvedValueOnce(new Map([[await aiInputKey('image', url), 0.99]]));
+    await runtime.onmessage!({ data: { type: 'detect_ai', id: 'cached', detector: 'image', items: [{ id: 'post', values: [url] }] } });
+    expect(runtime.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: 'cached', ok: true, result: expect.objectContaining({ outcomes: [{ id: 'post', outcome: 'likely' }] }),
+    }));
+    expect(f.classify.dispose).not.toHaveBeenCalled();
+    expect(f.pipeline).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
