@@ -193,7 +193,9 @@ export async function detectAiBatch(
             incomplete = 'failed';
             continue;
           }
-          if (!isResident && kind === 'image' && modelChoice === 'sieve-q8') {
+          // Both Sieve backends share the same image quality guard. Skip
+          // GPU qualification and model eviction for photos it will reject.
+          if (!isResident && (adaptive || (kind === 'image' && modelChoice === 'sieve-q8'))) {
             const started = performance.now();
             try {
               const { prepareSieveImage } = await import('./sieve/detector');
