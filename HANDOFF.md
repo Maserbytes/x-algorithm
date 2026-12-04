@@ -8,6 +8,8 @@ The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. P
 
 The completed Blocked Posts source was committed in f6f8feb. [Final semantic validation](FINAL-SEMANTIC-VALIDATION.md) compared corroborated Potion candidates with the current classifiers. The added held-out and toxicity-proxy evidence did not support deploying new semantic moderation or strict-topic exclusions.
 
+Fixed QUInt8 now fetches, decodes and applies the existing quality guard before evicting a different model on a cold start. A confirmed guard abstention no longer allocates Sieve or evicts the current detector. An eligible image passes its decoded buffer to the scorer, so it is not retrieved or decoded a second time. The matched regression verifies zero cold loads and zero evictions for a rejected image. No change to the threshold, degradation logic, affinity or residency limits.
+
 ### Hardware-adaptive Sieve checkpoint
 
 Sieve Auto is opt-in alongside the original Sieve QUInt8 and Tamarillo options. Import both verified model files in More. Hardware WebGPU requires shader-f16, multi-input and real-photo numerical parity, and a measured win over QUInt8. Startup or runtime failure uses the existing single-thread CPU path with precision-specific cache keys. A lost GPU restarts both views of the current image. See [SIEVE-ADAPTIVE-VALIDATION.md](SIEVE-ADAPTIVE-VALIDATION.md) for local Chrome fallback, the isolated one-versus-two-thread results, pinned bytes, and reproducible checks. This laptop has no usable GPU adapter. Keep the existing residency, one-thread production default, 0.95 threshold, country rules and Android disclosure fallback.

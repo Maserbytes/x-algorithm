@@ -19,7 +19,7 @@ const meta = {
 const maxBytes = 8 * 1024 * 1024;
 const maxPixels = 4_000_000;
 
-export async function scoreSievePixels(image: Pixels, logit: Logit, cancelled: () => boolean, trace?: AiImageTrace) {
+function checkSieveQuality(image: Pixels, cancelled: () => boolean, trace?: AiImageTrace) {
   if (cancelled()) return null;
   if (trace) Object.assign(trace, { width: image.width, height: image.height });
   const qualityStart = trace && performance.now();
@@ -34,6 +34,15 @@ export async function scoreSievePixels(image: Pixels, logit: Logit, cancelled: (
     if (trace) trace.detail = 'degraded';
     return 'abstained';
   }
+  return image;
+}
+
+export async function scoreSievePixels(image: Pixels, logit: Logit, cancelled: () => boolean, trace?: AiImageTrace) {
+  const checked = checkSieveQuality(image, cancelled, trace);
+  return checked && checked !== 'abstained' ? scoreSieveViews(checked, logit, cancelled, trace) : checked;
+}
+
+async function scoreSieveViews(image: Pixels, logit: Logit, cancelled: () => boolean, trace?: AiImageTrace) {
   let started = trace && performance.now();
   const firstInput = preprocess(image, meta);
   if (trace) trace.firstPreprocessMs = performance.now() - started!;
@@ -140,6 +149,25 @@ async function fetchPixels(url: string, cancelled: () => boolean, signal?: Abort
   }
 }
 
+export async function prepareSieveImage(
+  url: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void,
+  signal?: AbortSignal, trace?: AiImageTrace,
+) {
+  const cancelled = () => Boolean(signal?.aborted) || isObsolete();
+  if (cancelled()) return null;
+  const started = performance.now();
+  let image: Pixels | null;
+  try {
+    image = await fetchPixels(url, cancelled, signal, trace);
+  } catch (error) {
+    if (cancelled()) return null;
+    throw error;
+  } finally {
+    onImageLoad(performance.now() - started);
+  }
+  return image ? checkSieveQuality(image, cancelled, trace) : null;
+}
+
 let gpuRejection: SieveBackendStatus['reason'];
 let cpuWarmMs: number | undefined;
 
@@ -190,30 +218,23 @@ export async function loadSieveDetector(wasmBaseUrl?: string, adaptive = false) 
     if (!session) status.reason = gpuRejection ?? 'fp16-missing';
   }
   const scorer = adaptiveSieveScorer({
-    session: session ?? await openWasm(), status, openWasm, score: scoreSievePixels,
+    session: session ?? await openWasm(), status, openWasm, score: scoreSieveViews,
     onGpuFailure: (error) => {
       gpuRejection = error instanceof Error && error.name === 'SieveDeviceLost' ? 'device-lost' : 'gpu-runtime';
       return gpuRejection;
     },
   });
+  const classifyPrepared = async (image: Pixels, isObsolete: () => boolean, signal?: AbortSignal, trace?: AiImageTrace) => {
+    const cancelled = () => Boolean(signal?.aborted) || isObsolete();
+    const score = await scorer.score(image, cancelled, trace);
+    return typeof score === 'number' ? [{ label: 'artificial', score }] : score;
+  };
   return {
     async classify(url: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal, trace?: AiImageTrace) {
-      const cancelled = () => Boolean(signal?.aborted) || isObsolete();
-      if (cancelled()) return null;
-      const started = performance.now();
-      let image: Pixels | null;
-      try {
-        image = await fetchPixels(url, cancelled, signal, trace);
-      } catch (error) {
-        if (cancelled()) return null;
-        throw error;
-      } finally {
-        onImageLoad(performance.now() - started);
-      }
-      if (!image) return null;
-      const score = await scorer.score(image, cancelled, trace);
-      return typeof score === 'number' ? [{ label: 'artificial', score }] : score;
+      const image = await prepareSieveImage(url, isObsolete, onImageLoad, signal, trace);
+      return image && image !== 'abstained' ? classifyPrepared(image, isObsolete, signal, trace) : image;
     },
+    classifyPrepared,
     dispose: scorer.dispose,
     backendStatus: scorer.backendStatus,
   };

@@ -21,7 +21,10 @@ export function adaptiveSieveScorer(options: {
     async score(image: Pixels, cancelled: () => boolean, trace?: AiImageTrace) {
       if (cancelled()) return null;
       try {
-        session ??= await options.openWasm();
+        if (!session) {
+          session = await options.openWasm();
+          if (cancelled()) return null;
+        }
         return await options.score(image, session.logit, cancelled, trace);
       } catch (error) {
         if (status.backend !== 'webgpu-fp16') throw error;
@@ -40,6 +43,7 @@ export function adaptiveSieveScorer(options: {
           delete trace.secondPreprocessMs;
         }
         session = await options.openWasm();
+        if (cancelled()) return null;
         return options.score(image, session.logit, cancelled, trace);
       } finally {
         if (trace) trace.backend = status.backend;

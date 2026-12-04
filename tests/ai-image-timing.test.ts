@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 const f = vi.hoisted(() => ({
   clock: 0,
   loadSieve: vi.fn(),
+  prepareSieve: vi.fn(),
   loadModern: vi.fn(),
   modernClassify: vi.fn(),
   modernDispose: vi.fn(),
@@ -29,7 +30,7 @@ vi.mock('@huggingface/transformers', () => ({
   RawImage: { fromBlob: f.decode },
 }));
 vi.mock('../src/ml/modern-text', () => ({ loadModernTextDetector: f.loadModern }));
-vi.mock('../src/ml/sieve/detector', () => ({ loadSieveDetector: f.loadSieve }));
+vi.mock('../src/ml/sieve/detector', () => ({ loadSieveDetector: f.loadSieve, prepareSieveImage: f.prepareSieve }));
 vi.mock('../src/storage/db', () => ({
   readAiScores: f.read,
   writeAiScores: f.write,
@@ -54,6 +55,7 @@ async function fixture() {
   f.imagePipeline.mockImplementation(({model}) => model);
   f.write.mockResolvedValue(undefined);
   f.read.mockResolvedValue(new Map());
+  f.prepareSieve.mockResolvedValue({ width: 32, height: 32, data: new Uint8ClampedArray(4096) });
   f.fetch.mockImplementation(async () => new Response(new Blob()));
   return import('../src/ml/ai-content-worker');
 }
@@ -316,7 +318,7 @@ it('switches image sessions, keeps experimental keys separate, and never persist
   const legacyKey = await aiInputKey('image', url);
   const sieveKey = await aiInputKey('image', url, 'sieve-q8');
   f.decode.mockResolvedValue({});
-  f.loadSieve.mockResolvedValue({ classify: f.sieveClassify, dispose: f.sieveDispose });
+  f.loadSieve.mockResolvedValue({ classify: f.sieveClassify, classifyPrepared: f.sieveClassify, dispose: f.sieveDispose });
   f.sieveClassify.mockResolvedValueOnce('abstained').mockResolvedValueOnce([{ label: 'artificial', score: 0.955 }]);
 
   await detectAiBatch('image', items, () => false);
@@ -326,6 +328,8 @@ it('switches image sessions, keeps experimental keys separate, and never persist
   expect(first.executedImageModel).toBeUndefined();
   expect(f.classify.dispose).toHaveBeenCalledOnce();
   expect(f.loadSieve).toHaveBeenCalledExactlyOnceWith('local-ort/');
+  expect(f.prepareSieve).toHaveBeenCalledOnce();
+  expect(f.sieveClassify.mock.calls[0]?.[0]).toMatchObject({ width: 32, height: 32 });
   expect(f.write).toHaveBeenLastCalledWith(new Map());
 
   const second = await detectAiBatch('image', items, () => false, 'local-ort/', undefined, undefined, 'sieve-q8');
@@ -348,7 +352,7 @@ it('keeps one resident session across ModernBERT, Sieve and TMR and discards can
   const modernKey = await aiInputKey('text', value, 'modernbert-q8');
   f.read.mockResolvedValue(new Map([[tmrKey, 0.99]]));
   f.loadModern.mockResolvedValue({ classify: f.modernClassify, dispose: f.modernDispose });
-  f.loadSieve.mockResolvedValue({ classify: f.sieveClassify, dispose: f.sieveDispose });
+  f.loadSieve.mockResolvedValue({ classify: f.sieveClassify, classifyPrepared: f.sieveClassify, dispose: f.sieveDispose });
   f.modernClassify.mockResolvedValue([{ label: 'ai_generated', score: 0.955 }]);
   f.sieveClassify.mockResolvedValue([{ label: 'artificial', score: 0.99 }]);
 
@@ -396,4 +400,26 @@ it('uses independent FP16 and Q8 caches and writes recovered scores under Q8', a
   expect(result.outcomes).toEqual([{ id: '1', outcome: 'no_evidence' }]);
   expect(result.sieveBackend?.backend).toBe('wasm-q8');
   expect(f.write).toHaveBeenCalledExactlyOnceWith(new Map([[q8, 0.30]]));
+});
+
+it('checks cold QUInt8 image quality before eviction and does not initialize for an abstention', async () => {
+  const { detectAiBatch, residentAiModel } = await fixture();
+  f.prepareSieve.mockImplementationOnce(async (_url, _obsolete, load, _signal, trace) => {
+    f.clock += 17;
+    load(17);
+    if (trace) trace.detail = 'degraded';
+    return 'abstained';
+  });
+  await detectAiBatch('text', [{ id: 'text', values: ['a text input'] }], () => false);
+  const result = await detectAiBatch(
+    'image', [{ id: 'image', values: [url] }], () => false, undefined, undefined, undefined, 'sieve-q8', true,
+  );
+  expect(result).toMatchObject({
+    outcomes: [{ id: 'image', outcome: 'abstained' }],
+    modelLoadMs: 0, imageLoadMs: 17, inferences: 0,
+    imageTrace: [{ stage: 'worker', detail: 'degraded' }],
+  });
+  expect(residentAiModel()).toBe('legacy');
+  expect(f.classify.dispose).not.toHaveBeenCalled();
+  expect(f.loadSieve).not.toHaveBeenCalled();
 });

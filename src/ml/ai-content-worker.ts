@@ -1,3 +1,4 @@
+import type { Pixels } from './sieve/pixels.js';
 import { readAiScores, writeAiScores } from '../storage/db';
 import {
   AI_MODELS_META,
@@ -14,6 +15,7 @@ export type { AiDetectionResult, AiDetectorKind, AiInput, AiOutcome } from './ai
 type Score = { label: string; score: number };
 type Detector = {
   classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal, trace?: AiImageTrace): Promise<Score[] | 'abstained' | null>;
+  classifyPrepared?(image: Pixels, isObsolete: () => boolean, signal?: AbortSignal, trace?: AiImageTrace): Promise<Score[] | 'abstained' | null>;
   dispose(): Promise<unknown>;
   backendStatus?(): SieveBackendStatus;
 };
@@ -180,12 +182,40 @@ export async function detectAiBatch(
         incomplete = 'failed';
         continue;
       } else {
+        let prepared: Pixels | undefined;
+        const trace: AiImageTrace | undefined = traces && { id, url: value, stage: 'worker' };
+        if (trace) traces?.push(trace);
+        const recordImageLoad = (ms: number) => { result.imageLoadMs += ms; if (trace) trace.imageMs = ms; };
         if (!detector) {
           const isResident = active?.kind === kind && active.modelChoice === modelChoice;
           if (!isResident && (failures.get(kind + ':' + modelChoice) ?? 0) > Date.now()) {
             loadFailed = true;
             incomplete = 'failed';
             continue;
+          }
+          if (!isResident && kind === 'image' && modelChoice === 'sieve-q8') {
+            const started = performance.now();
+            try {
+              const { prepareSieveImage } = await import('./sieve/detector');
+              const image = await prepareSieveImage(value, isObsolete, recordImageLoad, signal, trace);
+              if (image === null) {
+                incomplete ??= 'deferred';
+                continue;
+              }
+              if (image === 'abstained') {
+                abstained.add(value);
+                incomplete ??= 'abstained';
+                continue;
+              }
+              prepared = image;
+            } catch (error) {
+              if (trace) trace.detail = error instanceof Error ? error.message : String(error);
+              incomplete = 'failed';
+              failed.add(value);
+              continue;
+            } finally {
+              result.inferenceMs += performance.now() - started;
+            }
           }
           const started = isResident ? undefined : performance.now();
           try {
@@ -218,10 +248,10 @@ export async function detectAiBatch(
           continue;
         }
         const started = performance.now();
-        const trace: AiImageTrace | undefined = traces && { id, url: value, stage: 'worker' };
-        if (trace) traces?.push(trace);
         try {
-          const scores = await detector.classify(value, isObsolete, (ms) => { result.imageLoadMs += ms; if (trace) trace.imageMs = ms; }, signal, trace);
+          const scores = prepared && detector.classifyPrepared
+            ? await detector.classifyPrepared(prepared, isObsolete, signal, trace)
+            : await detector.classify(value, isObsolete, recordImageLoad, signal, trace);
           if (scores === null || signal?.aborted || isObsolete()) {
             if (trace) trace.detail = 'cancelled';
             incomplete ??= 'deferred';
@@ -251,7 +281,7 @@ export async function detectAiBatch(
           result.sieveBackend = detector.backendStatus?.();
           const elapsed = performance.now() - started;
           result.inferenceMs += elapsed;
-          if (trace) trace.modelMs = elapsed - (trace.imageMs ?? 0);
+          if (trace) trace.modelMs = elapsed - (prepared ? 0 : (trace.imageMs ?? 0));
         }
       }
       bestScore = Math.max(bestScore, score);
