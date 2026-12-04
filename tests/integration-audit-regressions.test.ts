@@ -8,6 +8,16 @@ import { evaluateContentFilters, needsRagebaitContentCheck } from '../src/filter
 import { aiInputKey, AI_MODELS_META, resolveCachedAiOutcomes } from '../src/ml/ai-content';
 import { createDefaultPreferences } from '../src/presets/defaults';
 
+import { isNativeAd } from '../src/content/native-ads';
+
+it('recognizes an impression pixel in a later placement wrapper', () => {
+  const article = document.createElement('article');
+  article.innerHTML = '<div data-testid="placementTracking"></div><div data-testid="placementTracking"><i data-testid="ad-impression-pixel"></i></div>';
+  expect(isNativeAd(article)).toBe(true);
+  article.lastElementChild?.remove();
+  expect(isNativeAd(article)).toBe(false);
+});
+
 const cleanups: Array<() => void> = [];
 
 function trackListeners(target: EventTarget) {

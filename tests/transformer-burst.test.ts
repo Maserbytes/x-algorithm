@@ -7,7 +7,7 @@ import { buildTimelinePayload, type FixtureTweetSpec } from './browser/x-harness
 
 type Outcome = 'allow' | 'country' | 'account' | 'spam_safety' | 'withhold';
 
-it.each(['smooth', 'strict'] as const)('keeps known exclusions out of a mixed 2,048-post %s burst with cache restores', (mode) => {
+it.each(['smooth', 'strict'] as const)('keeps known exclusions out of a mixed 5,120-post %s burst with cache restores', (mode) => {
   const prefs = createDefaultPreferences();
   prefs.country.blockedRegions = ['south_asia'];
   prefs.country.filteringMode = mode;
@@ -27,7 +27,7 @@ it.each(['smooth', 'strict'] as const)('keeps known exclusions out of a mixed 2,
     cache.set(toL1GeoEntry(buildGeoMetadata({ accountId, handle, platformLocation })));
   }
 
-  for (let batch = 0; batch < 128; batch++) {
+  for (let batch = 0; batch < 320; batch++) {
     if (batch > 0 && batch % 16 === 0) {
       const fresh = new L1CountryCache();
       for (const entry of decodeL1Tuples(encodeL1Tuples(cache.values(), 50, prefs.country))) fresh.set(entry);

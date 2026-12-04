@@ -6,8 +6,9 @@ const paidBy = /^(?:promoted by|sponsored by|paid for by)\s+\S/i;
 export function isNativeAd(card: HTMLElement): boolean {
   if (card.matches(marker) || card.querySelector(marker) || card.closest(cellPlacement)) return true;
 
-  const placement = card.closest('[data-testid="placementTracking"]') ?? card.querySelector('[data-testid="placementTracking"]');
-  if (placement?.querySelector('[data-testid$="-impression-pixel"]')) return true;
+  const pixel = '[data-testid$="-impression-pixel"]';
+  if (card.querySelector('[data-testid="placementTracking"] ' + pixel) ||
+      card.closest('[data-testid="placementTracking"]')?.querySelector(pixel)) return true;
 
   const label = card.getAttribute('aria-label')?.trim() || '';
   if (disclosure.test(label) || paidBy.test(label)) return true;
