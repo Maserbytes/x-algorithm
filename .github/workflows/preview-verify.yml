@@ -1,0 +1,42 @@
+name: Windows preview verification
+on:
+  push:
+    branches: ['dot/verify-preview-1037593']
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Unit, browser, stress and package
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npx playwright install chromium
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run bench:content
+      - run: npm run test:browser
+      - run: npm run test:stress
+      - run: npm run package
+  local-models:
+    name: Real local WASM models
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npx playwright install chromium
+      - run: npm run build
+      - run: npm run test:models
