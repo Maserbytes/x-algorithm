@@ -2,6 +2,7 @@ export type PerformanceMode = 'lightweight' | 'balanced' | 'maximum';
 
 export type ModelChoice =
   | 'local-semantic-v1'
+  | 'potion-base-8m-v1'
   | 'SmartComponents/bge-micro-v2'
   | 'Xenova/all-MiniLM-L6-v2'
   | 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'
@@ -247,6 +248,7 @@ export interface SemanticAnalysis {
   modelId: string;
   analyzedAt: number;
   embeddingDim: number;
+  potionInterestScores?: Array<{ id: string; definition: string; relevance: number }>;
   topics: TopicScore[];
   primaryTopicId: string;
   primaryTopicLabel: string;

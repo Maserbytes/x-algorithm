@@ -10,6 +10,7 @@ import type {
   UserPreferences,
 } from '../types/domain';
 import { evaluateFilters } from '../filters/filter-engine';
+import { potionDefinition, potionEnabled, potionInterests } from '../ml/potion-relevance';
 import { cosineSimilarity, encodeLocalSemanticVector } from '../ml/local-encoder';
 import type { FeedbackEvent } from '../storage/db';
 
@@ -94,6 +95,7 @@ export function rankCandidatePool(params: {
     textHashFreq.set(p.textHash, (textHashFreq.get(p.textHash) || 0) + 1);
   }
 
+  const positivePotionInterests = potionEnabled(prefs) ? potionInterests(prefs) : [];
   for (const post of posts) {
     const analysis = analyses.get(post.id);
     if (!analysis) continue;
@@ -134,6 +136,19 @@ export function rankCandidatePool(params: {
         matchedTopicDetail = `${t.label} (${Math.round(t.confidence * 100)}% match, pref ${prefVal}/100)`;
       }
     }
+    let potionBoost = 0;
+    for (const score of analysis.potionInterestScores ?? []) {
+      const interest = positivePotionInterests.find((item) => item.id === score.id);
+      if (!interest || potionDefinition(interest) !== score.definition) continue;
+      const exact = analysis.topics.find((topic) => topic.topicId === interest.id)?.confidence ?? 0;
+      const boost = Math.min(1, score.relevance) * (1 - Math.min(1, exact * 1.4)) *
+        sliderToSigned(interest.preference) * 0.18;
+      if (boost > potionBoost) {
+        potionBoost = boost;
+        if (boost > bestTopicMag) matchedTopicDetail = `${interest.name} (semantic relevance)`;
+      }
+    }
+    topicSigned += potionBoost;
     const topicNorm = Math.max(0, Math.min(1, 0.5 + topicSigned * 0.55));
     const topicDelta = (topicNorm - 0.5) * 60 * weightToScale(w.topicRelevance);
     contributions.push({

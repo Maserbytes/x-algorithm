@@ -1667,6 +1667,7 @@ function DashboardApp() {
                     }
                   >
                     <option value="local-semantic-v1">Bundled Local Semantic Encoder v1 (0 MB · Offline)</option>
+                    <option value="potion-base-8m-v1">Potion Base 8M (import files in More)</option>
                     <option value="SmartComponents/bge-micro-v2">bge-micro-v2 Q8 (~17 MB ONNX)</option>
                     <option value="Xenova/all-MiniLM-L6-v2">all-MiniLM-L6-v2 Q8 (~23 MB ONNX)</option>
                     <option value="Xenova/paraphrase-multilingual-MiniLM-L12-v2">paraphrase-multilingual-MiniLM-L12-v2 Q8 (~113 MB · 50+ langs)</option>

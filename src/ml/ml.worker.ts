@@ -1,3 +1,4 @@
+import { POTION_MODEL } from './potion-relevance';
 import { detectAiBatch, releaseAiModel, residentAiDetector, residentAiModel, type AiDetectorKind, type AiInput } from './ai-content-worker';
 import type { AiImageModel, AiTextModel } from './ai-content';
 import { encodeLocalSemanticVector, l2Normalize } from './local-encoder';
@@ -37,14 +38,27 @@ export interface WorkerCapabilities {
 
 let activeExtractor: any = null;
 let activeModelId: string | null = null;
+let potion: Awaited<ReturnType<typeof import('./potion')['loadPotion']>> | undefined;
 let activeBackend: WorkerCapabilities['activeBackend'] = 'local-js';
 // Report actual residency, never infer it from the requested detector: cache
 // hits, cancellations and load failures can leave a different/no session live.
 function reply(message: Record<string, unknown>) {
-  self.postMessage({ ...message, residentAiDetector: residentAiDetector() ?? null, residentAiModel: residentAiModel() });
+  self.postMessage({ ...message, residentAiDetector: residentAiDetector() ?? null, residentAiModel: residentAiModel(), residentPotion: Boolean(potion) });
 }
 
 let activeAiRequest: { id: string; controller: AbortController } | undefined;
+
+async function releasePotion() {
+  const previous = potion;
+  potion = undefined;
+  await previous?.dispose();
+}
+
+async function ensurePotion(wasmBaseUrl?: string) {
+  await releaseExtractor();
+  if (!potion) potion = await (await import('./potion')).loadPotion(wasmBaseUrl);
+  return potion;
+}
 
 async function releaseExtractor() {
   const previous = activeExtractor;
@@ -72,6 +86,12 @@ async function ensureModel(
   preferWebGPU: boolean,
   wasmBaseUrl?: string
 ): Promise<{ backend: WorkerCapabilities['activeBackend']; modelId: string }> {
+  if (modelChoice === POTION_MODEL) {
+    await ensurePotion(wasmBaseUrl);
+    if (residentAiDetector()) await releasePotion();
+    return { backend: 'wasm', modelId: modelChoice };
+  }
+  await releasePotion();
   if (modelChoice === 'local-semantic-v1') {
     await releaseExtractor();
     activeModelId = 'local-semantic-v1';
@@ -134,6 +154,15 @@ async function embedTexts(
     };
   }
 
+  if (modelChoice === POTION_MODEL) {
+    try {
+      const vectors = await (await ensurePotion(wasmBaseUrl)).embed(texts.slice(0, 64));
+      return { vectors, backend: 'wasm', elapsedMs: performance.now() - t0, modelId: modelChoice };
+    } finally {
+      // A ranking batch is optional and bounded. Release its session when an AI detector is already resident.
+      if (residentAiDetector()) await releasePotion();
+    }
+  }
   const info = await ensureModel(modelChoice, preferWebGPU, wasmBaseUrl);
   const formatted = modelChoice.includes('e5')
     ? texts.map((t) => `passage: ${t}`)
@@ -168,10 +197,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     if (req.type === 'release_ai') {
       await releaseAiModel('idle release');
       await releaseExtractor();
+      await releasePotion();
       reply({ id: req.id, ok: true });
       return;
     }
     if (req.type === 'detect_ai' && req.detector) {
+      await releasePotion();
       const request = { id: req.id, controller: new AbortController() };
       activeAiRequest = request;
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
@@ -194,7 +225,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       // local engine never needs an adapter, and probing on machines without
       // one produces a noisy "No available adapters" warning.
       const webgpu =
-        req.modelChoice && req.modelChoice !== 'local-semantic-v1' && req.preferWebGPU !== false
+        req.modelChoice && req.modelChoice !== 'local-semantic-v1' && req.modelChoice !== POTION_MODEL && req.preferWebGPU !== false
           ? await detectWebGPU()
           : false;
       reply({
@@ -204,8 +235,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           webgpu,
           wasmSimd: typeof WebAssembly === 'object',
           hardwareConcurrency: self.navigator?.hardwareConcurrency || 2,
-          activeBackend,
-          loadedModel: activeModelId,
+          activeBackend: potion ? 'wasm' : activeBackend,
+          loadedModel: potion ? POTION_MODEL : activeModelId,
         } satisfies WorkerCapabilities,
       });
       return;

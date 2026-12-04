@@ -20,6 +20,16 @@ export const MODERN_TEXT_FILES = {
   'tokenizer_config.json': MODERN_TEXT_TOKENIZER_CONFIG,
   'model_quantized.onnx': MODERN_TEXT,
 };
+export const POTION_FILES = {
+  'tokenizer.json': {
+    name: 'Potion tokenizer.json', size: 683666,
+    sha: 'e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50',
+  },
+  'model.onnx': {
+    name: 'Potion Base 8M', size: 30240854,
+    sha: 'da4c828fe012ec97f053278f363645b52c3815ec9a1d13d695ac901398c10f2e',
+  },
+};
 type Asset = typeof SIEVE_Q8;
 const cacheName = 'xalg-private-weights-v1';
 

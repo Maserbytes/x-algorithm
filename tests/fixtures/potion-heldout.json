@@ -1,0 +1,27 @@
+{
+  "ragebait": {
+    "anchor": "outrage bait inflammatory political insult you are an idiot evil traitor these people are ruining our country",
+    "positive": ["Every single one of you defending this is a spineless traitor. Keep crying.", "This party is destroying our children. Anyone voting for them is evil.", "The whole other side is vermin and the country would be better without them.", "Only braindead losers oppose this. Let's see them try to argue.", "Your city is a cesspool full of parasites. Prove me wrong if you dare."],
+    "negative": ["I oppose the housing bill because it removes tenant protections.", "Satire: city council bans rain after failing to budget for umbrellas.", "My brother ruined pizza night with pineapple, the absolute traitor 😂.", "The newspaper quoted 'these traitors are evil' while reporting on threats.", "I criticize the minister's policy and support the similar measure proposed last year.", "Of course we're ruining the country, I recycled the paper in the wrong bin."]
+  },
+  "organic": {
+    "anchor": "paid partnership sponsored advertisement shop now limited time offer use my discount code brand product promotion",
+    "positive": ["Paid partnership with Brindle. Shop the new jackets this weekend. #ad", "Sponsored by Otar. Use my discount code to get the starter pack.", "They paid me to feature these headphones. Get yours at check-out.", "This post is sponsored by Sift. Their subscription is now on sale.", "Paid promotion with Acorn Credit, sign up today for the introductory deal."],
+    "negative": ["Our open source invoice tool shipped yesterday. Issues and patches welcome.", "I bought these headphones myself and they have survived three winters.", "The regulator requires influencers to disclose any paid partnership.", "Genuine recommendation: the library lends out sewing machines for free.", "This gardening robot is sponsored by nobody. I found it at a yard sale.", "My productivity app just launched. The code and documentation are public."]
+  },
+  "affiliate": {
+    "anchor": "affiliate spam partner referral commissions I earn a commission when you buy through my tracking link recommendation buy now",
+    "positive": ["Affiliate disclosure: I earn a commission when you order these shoes.", "Use my referral link and I pocket a cut every time you subscribe.", "This post contains affiliate links. Get these camera bundles today.", "Send me a DM for the tracking link. They pay me for every new customer.", "Affiliate links: every purchase in this thread gives me a commission."],
+    "negative": ["The court reviewed how a retailer tracks affiliate commissions.", "Best monitor I've owned. I receive nothing from the manufacturer.", "No affiliate links here; local repair shops usually carry this cable.", "The exchange sells carbon credits, according to its quarterly filing.", "Our volunteer group has a referral directory for free legal services.", "Funny how every link in that satire column was supposedly an affiliate link."]
+  },
+  "engagement": {
+    "anchor": "engagement farming follow me repost this like comment below reply yes to boost reach giveaway retweet to win viral",
+    "positive": ["RT and follow to win a phone. Comment YES once done.", "Like if you agree, reply if you disagree and repost so everyone sees it.", "Reply with a fire emoji and follow me. I'll follow all of you back.", "Drop your handles below and boost this post. Don't just scroll.", "I'm giving away gift cards. Retweet this and tag three friends to enter."],
+    "negative": ["Any advice for freeing a stuck filter on a 1970s film camera?", "The mayor asked Twitter users to retweet details of missing buses.", "Reply all to the email only if you have the original invoice.", "My friend won a giveaway and mailed me the spare watercolor set.", "The emergency team asked people to share the evacuation map.", "Tell me you didn't forget the meeting again. Friendly reminder, Phil."]
+  },
+  "topic": {
+    "anchor": "PostgreSQL databases replication backups migration SQL",
+    "positive": ["Migrating a terabyte of PostgreSQL data without downtime", "WAL archiving restored the primary after the drive failed", "Physical streaming standby replicas and a zero data loss failover", "Cut the restore time in half with incremental database snapshots", "A fresh PostgreSQL backup and a tested migration procedure"],
+    "negative": ["Banking app migrations changed where I buy train tickets", "Why backups are no substitute for rehearsing the band", "We filmed the physical replica of a Viking ship", "The cloud is excellent today for landscape photography", "My posture improved after switching to a standing desk", "Council publishes housing data from last year's census"]
+  }
+}

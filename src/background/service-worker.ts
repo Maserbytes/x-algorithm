@@ -97,6 +97,7 @@ import { analyzePostLocally, buildCustomInterestVectors } from '../ml/semantic-e
 import { assessRagebait, detectSpecialFlags, mightContainRagebait } from '../ml/ragebait-detector';
 import { discoverEmergingClusters } from '../ml/clustering';
 import { encodeLocalSemanticVector } from '../ml/local-encoder';
+import { POTION_DIM, POTION_MODEL, potionDefinition, potionEnabled, potionInterests, scorePotionInterest } from '../ml/potion-relevance';
 import { rankCandidatePool } from '../ranking/ranker';
 import { buildAnalyticsSummary } from '../analytics/analytics-engine';
 import { applyExplicitFeedback, recordObservedInteraction, type ExplicitFeedbackAction } from '../learning/adaptive-learner';
@@ -649,7 +650,7 @@ async function runIncrementalAnalysis(
   const targetModel =
     prefs.engine.performanceMode === 'lightweight'
       ? 'local-semantic-v1'
-      : prefs.engine.modelChoice;
+      : prefs.engine.modelChoice === POTION_MODEL ? 'local-semantic-v1' : prefs.engine.modelChoice;
 
   const customVecs = buildCustomInterestVectors(prefs.customInterests);
   const hashCounts = new Map<string, number>();
@@ -742,6 +743,65 @@ async function runIncrementalAnalysis(
   return { analyzed: newAnalyses.length, clustersUpdated };
 }
 
+const potionVectors = new Map<string, number[]>();
+let potionRetryAfter = 0;
+let potionBatch: Promise<void> | undefined;
+
+async function enrichPotionRanking(
+  posts: PostCandidate[], analyses: Map<string, SemanticAnalysis>,
+  geoMap: Map<string, GeoMetadata>, prefs: UserPreferences,
+) {
+  if (!potionEnabled(prefs)) return;
+  const interests = potionInterests(prefs);
+  if (!interests.length) return;
+
+  const definitions = interests.map(potionDefinition);
+  const candidates: PostCandidate[] = [];
+  for (const post of posts) {
+    if (!analyses.has(post.id) || !post.text.trim()) continue;
+    const geo = geoForPost(geoMap, post.authorId, post.authorHandle);
+    const related = relatedLocationAuthors(post).map(({ id, handle }) => ({ handle, geo: geoForPost(geoMap, id, handle) }));
+    if (evaluateHardFilters(post, geo, prefs, related)) continue;
+    candidates.push(post);
+    if (candidates.length === 40) break;
+  }
+  const postTexts = candidates.map((post) => post.text.slice(0, 3500));
+  if (!potionBatch && Date.now() >= potionRetryAfter) {
+    const missing = [...new Set([...definitions, ...postTexts])].filter((text) => !potionVectors.has(text));
+    if (missing.length) {
+      const texts = missing;
+      potionBatch = (async () => {
+        const response = await askOffscreenML({ type: 'embed_batch', modelChoice: POTION_MODEL, priority: -1, texts });
+        const vectors: unknown = response?.result?.vectors;
+        if (!response?.ok || !Array.isArray(vectors) || vectors.length !== texts.length ||
+            !vectors.every((vector) => Array.isArray(vector) && vector.length === POTION_DIM && vector.every(Number.isFinite))) {
+          potionRetryAfter = Date.now() + 30_000;
+          return;
+        }
+        for (const [index, text] of texts.entries()) potionVectors.set(text, vectors[index]);
+        for (const key of potionVectors.keys()) {
+          if (potionVectors.size <= 256) break;
+          potionVectors.delete(key);
+        }
+      })().catch(() => { potionRetryAfter = Date.now() + 30_000; }).finally(() => { potionBatch = undefined; });
+    }
+  }
+  await potionBatch;
+  for (const [index, post] of candidates.entries()) {
+    const vector = potionVectors.get(postTexts[index]!);
+    if (!vector) continue;
+    const analysis = analyses.get(post.id)!;
+    const potionInterestScores = interests.flatMap((interest, i) => {
+      const definition = definitions[i]!;
+      const anchor = potionVectors.get(definition);
+      if (!anchor) return [];
+      const relevance = scorePotionInterest(post.text, definition, vector, anchor);
+      return relevance > 0 ? [{ id: interest.id, definition, relevance }] : [];
+    });
+    if (potionInterestScores.length) analyses.set(post.id, { ...analysis, potionInterestScores });
+  }
+}
+
 async function computeFeedResponse(limit = 80, offset = 0) {
   const [prefs, posts, analyses, geoMap, learnedInterests, feedbackEvents, clusters] =
     await Promise.all([
@@ -762,6 +822,7 @@ async function computeFeedResponse(limit = 80, offset = 0) {
     for (const [k, v] of freshAnalyses.entries()) analyses.set(k, v);
   }
 
+  if (limit > 0) await enrichPotionRanking(posts, analyses, geoMap, prefs);
   const { ranked, filtered, analyzedCount } = rankCandidatePool({
     posts,
     analyses,

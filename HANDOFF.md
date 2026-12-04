@@ -4,6 +4,12 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Model2Vec checkpoint
+
+Potion Base 8M is an opt-in backend for ranked-preview custom interests. See [POTION-VALIDATION.md](POTION-VALIDATION.md) for pinned files, native and Chrome parity, the 55-example holdout, real queue timings and memory limitations. Preserve the bundled default and the existing country, Sieve and ModernBERT paths. Potion can add a bounded positive ranking score after deterministic admission. Moderation candidate scores stay offline. The accepted worker avoids retaining Potion alongside a heavyweight detector outside a ranking batch. Keep the current affinity policy unless matched tests show a worthwhile latency gain.
+
+Next step: verify live preview changes on the same stored posts using independently labeled interest themes and paraphrases without shared tokens. Compare against the bundled model, then run a controlled sustained memory trial on the laptop before revisiting retained co-residency. Leave Potion opt-in and moderation candidates offline pending broader evidence.
+
 ### ModernBERT text checkpoint
 
 ModernBERT Q8 is now integrated as an opt-in detector at 0.95, with TMR still the default and rollback option. See [MODERNBERT-VALIDATION.md](MODERNBERT-VALIDATION.md) for installation, actual tokenizer and ONNX parity, holdout accuracy, and both Chrome mixed-workload runs. The shared worker releases its previous detector before loading another, and the production scheduler grouped six concurrent text/image jobs in Chrome with one switch. The benchmark used localhost and left the installed authenticated Chrome profile's preferences alone. Keep 0.95 experimental until an independently labeled X sample and a sustained memory test are available. No Sieve or Model2Vec work was included in this phase.

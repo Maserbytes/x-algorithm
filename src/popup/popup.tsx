@@ -15,7 +15,8 @@ import {
   formatBlockedTimestamp,
 } from '../geo/blocked-log-utils';
 import type { AlgorithmPreset, AnalyticsSummary, FilteredPostRecord, ModelChoice, UserPreferences } from '../types/domain';
-import { hasStoredWeight, installWeight, MODERN_TEXT_FILES, removeWeight, SIEVE_Q8, verifyStoredWeight } from '../ml/model-store';
+import { POTION_MODEL } from '../ml/potion-relevance';
+import { hasStoredWeight, installWeight, MODERN_TEXT_FILES, POTION_FILES, removeWeight, SIEVE_Q8, verifyStoredWeight } from '../ml/model-store';
 import { describeAiTiming, selectedAiImageModel, selectedAiTextModel, type AiBatchTiming } from '../ml/ai-content';
 import { ORGANIC_PROMOTIONS, promotionEnabled, setNativeAds } from '../filters/promotion';
 import './popup.css';
@@ -34,6 +35,7 @@ const SECTIONS: Array<{ id: SectionId; label: string }> = [
 
 const QUICK_COUNTRIES = ['IN', 'PK', 'BD', 'LK', 'NP', 'US', 'GB', 'CA', 'AU'];
 const MODELS: ModelChoice[] = [
+  POTION_MODEL,
   'local-semantic-v1',
   'SmartComponents/bge-micro-v2',
   'Xenova/all-MiniLM-L6-v2',
@@ -120,6 +122,8 @@ function PopupApp() {
   const [contentReview, setContentReview] = useState<ReviewItem[] | null>(null);
   const [sieveStatus, setSieveStatus] = useState<'checking' | 'missing' | 'verified' | 'error'>('checking');
   const [sieveBusy, setSieveBusy] = useState(false);
+  const [potionReady, setPotionReady] = useState(false);
+  const [potionBusy, setPotionBusy] = useState(false);
   const [modernReady, setModernReady] = useState(false);
   const [modernBusy, setModernBusy] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
@@ -197,6 +201,9 @@ function PopupApp() {
     void Promise.all(Object.values(MODERN_TEXT_FILES).map(hasStoredWeight)).then((installed) => {
       if (active) setModernReady(installed.every(Boolean));
     }).catch(() => { if (active) setModernReady(false); });
+    void Promise.all(Object.values(POTION_FILES).map(hasStoredWeight)).then((installed) => {
+      if (active) setPotionReady(installed.every(Boolean));
+    }).catch(() => { if (active) setPotionReady(false); });
     return () => { active = false; };
   }, [section]);
 
@@ -267,6 +274,32 @@ function PopupApp() {
       setStatus(error instanceof Error ? error.message : 'Could not update ModernBERT');
     } finally {
       setModernBusy(false);
+    }
+  };
+
+  const updatePotion = async (files?: File[]) => {
+    if (!prefs) return;
+    setPotionBusy(true);
+    try {
+      if (files) {
+        const model = files.find((file) => file.name === 'model.onnx');
+        const tokenizer = files.find((file) => file.name === 'tokenizer.json');
+        if (!model || !tokenizer) throw new Error('Select both pinned Potion files');
+        await installWeight(POTION_FILES['tokenizer.json'], tokenizer);
+        await installWeight(POTION_FILES['model.onnx'], model);
+        setPotionReady(true);
+        setStatus('Verified Potion model and tokenizer imported');
+      } else {
+        if (prefs.engine.modelChoice === POTION_MODEL &&
+            !await commit({ ...prefs, engine: { ...prefs.engine, modelChoice: 'local-semantic-v1' } })) return;
+        await Promise.all(Object.values(POTION_FILES).map(removeWeight));
+        setPotionReady(false);
+        setStatus('Potion files removed');
+      }
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not update Potion');
+    } finally {
+      setPotionBusy(false);
     }
   };
 
@@ -851,10 +884,29 @@ function PopupApp() {
                 }
               >
                 {MODELS.map((m) => (
-                  <option key={m} value={m}>{m}</option>
+                  <option key={m} value={m} disabled={m === POTION_MODEL && !potionReady}>
+                    {m === POTION_MODEL ? 'Potion Base 8M (experimental ranking)' : m}
+                  </option>
                 ))}
               </select>
             </label>
+            <label class="xa-select-row">
+              Import Potion files
+              <input type="file" multiple accept=".onnx,.json" disabled={potionBusy} onChange={(event) => {
+                const input = event.currentTarget;
+                if (input.files?.length) void updatePotion(Array.from(input.files));
+                input.value = '';
+              }} />
+            </label>
+            <p class="xa-muted">
+              {potionReady ? 'Potion files installed. Select Balanced or Maximum to use semantic ranking.'
+                : 'Select the pinned model.onnx and tokenizer.json files together.'}
+            </p>
+            {potionReady && (
+              <button type="button" class="xa-action" disabled={potionBusy} onClick={() => void updatePotion()}>
+                Remove Potion files
+              </button>
+            )}
             <div class="xa-grid">
               <Check label="Prefer WebGPU" checked={prefs.engine.preferWebGPU} onClick={() => void commit({ ...prefs, engine: { ...prefs.engine, preferWebGPU: !prefs.engine.preferWebGPU } })} />
               <Check label="Search custom interests" checked={prefs.engine.enableActiveInterestSearch} onClick={() => void commit({ ...prefs, engine: { ...prefs.engine, enableActiveInterestSearch: !prefs.engine.enableActiveInterestSearch } })} />

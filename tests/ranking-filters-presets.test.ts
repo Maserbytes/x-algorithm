@@ -54,6 +54,43 @@ function makePost(id: string, text: string, extra: Partial<PostCandidate> = {}):
 }
 
 describe('Ranking, Filtering, Presets & Analytics', () => {
+  it('uses Potion only for current positive interests after deterministic exclusions', () => {
+    const prefs = createDefaultPreferences();
+    prefs.engine.modelChoice = 'potion-base-8m-v1';
+    prefs.engine.performanceMode = 'balanced';
+    prefs.rankingWeights.topicRelevance = 100;
+    prefs.country.excludedCodes = ['IN'];
+    prefs.country.requireConfirmedLocation = false;
+    const interest = { id: 'pg', name: 'PostgreSQL', description: 'replication', preference: 100, strictExclude: false, createdAt: 0 };
+    prefs.customInterests = [interest];
+    const visible = makePost('visible', 'Streaming standby databases');
+    const excluded = makePost('excluded', 'Streaming standby databases');
+    const analyses = new Map([visible, excluded].map((post) => [
+      post.id,
+      {
+        ...analyzePostLocally({ post, prefs, customInterestVecs: [], clusters: [], recentHashCounts: new Map(), authorRecentRagebaitCount: 0 }),
+        potionInterestScores: [{ id: interest.id, definition: 'PostgreSQL replication', relevance: 0.9 }],
+      },
+    ]));
+    const geoMap = new Map([[excluded.authorId, buildGeoMetadata({
+      accountId: excluded.authorId, handle: excluded.authorHandle, platformLocation: 'India',
+    })]]);
+    const evaluate = () => rankCandidatePool({ posts: [visible, excluded], analyses, geoMap, prefs, learnedInterests: [], feedbackEvents: [] });
+    const boosted = evaluate();
+    expect(boosted.filtered.map((post) => [post.postId, post.category])).toContainEqual([excluded.id, 'country']);
+    expect(boosted.ranked[0]?.post.id, JSON.stringify(boosted.filtered)).toBe(visible.id);
+    const score = boosted.ranked[0]!.score;
+    prefs.engine.modelChoice = 'local-semantic-v1';
+    const baseline = evaluate().ranked[0]!.score;
+    expect(score).toBeGreaterThan(baseline);
+    prefs.engine.modelChoice = 'potion-base-8m-v1';
+    interest.description = 'query planning';
+    expect(evaluate().ranked[0]!.score).toBe(baseline);
+    interest.description = 'replication';
+    interest.strictExclude = true;
+    expect(evaluate().ranked[0]!.score).toBe(baseline);
+  });
+
   it('ranks posts meaningfully according to user sliders, country prefs, mutuals, and account overrides', () => {
     const prefs = createDefaultPreferences();
     prefs.topicPreferences = { open_source_ai: 98, sports: 5 };
