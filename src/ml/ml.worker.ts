@@ -1,4 +1,4 @@
-import { detectAiBatch, releaseAiModel, residentAiDetector, type AiDetectorKind, type AiInput } from './ai-content-worker';
+import { configureQaThreads, detectAiBatch, releaseAiModel, residentAiDetector, type AiDetectorKind, type AiInput } from './ai-content-worker';
 import { encodeLocalSemanticVector, l2Normalize } from './local-encoder';
 import type { ModelChoice } from '../types/domain';
 
@@ -20,6 +20,7 @@ export interface WorkerRequest {
   wasmBaseUrl?: string;
   texts?: string[];
   detector?: AiDetectorKind;
+  qaThreads?: 1 | 2;
   items?: AiInput[];
 }
 
@@ -168,6 +169,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       return;
     }
     if (req.type === 'detect_ai' && req.detector) {
+      configureQaThreads(req.qaThreads);
       const request = { id: req.id, controller: new AbortController() };
       activeAiRequest = request;
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined;

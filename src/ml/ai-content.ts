@@ -5,11 +5,14 @@ export const AI_TEXT_THRESHOLD = 0.98;
 export const AI_IMAGE_THRESHOLD = 0.96;
 
 export type AiDetectorKind = 'text' | 'image';
+// Verification branch only. Never ship this instrumentation.
+export type QaThreads = { requested: number; effective: number; isolated: boolean; workerNames: string[]; scores: number[] };
 export type AiModelLoadReason = 'empty worker' | 'idle release' | 'detector switch' | 'ranking switch';
 export type AiInput = { id: string; values: string[] };
 export type AiOutcome = 'likely' | 'ambiguous' | 'no_evidence' | 'failed' | 'deferred';
 export type AiDetectionResult = {
   outcomes: Array<{ id: string; outcome: AiOutcome }>;
+  qaThreads?: QaThreads;
   cacheHits: number;
   inferences: number;
   modelLoadMs: number;

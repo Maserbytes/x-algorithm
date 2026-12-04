@@ -1731,6 +1731,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (cancelledAiOwners.has(owner)) return { ok: true, matches: [] };
 
       let raw: AiDetectionResult;
+      const qaThreads = message.payload?.qaThreads === 2 ? 2 : message.payload?.qaThreads === 1 ? 1 : undefined;
       let queueWaitMs = 0;
       if (uncachedItems.length === 0) {
         raw = {
@@ -1745,6 +1746,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         aiStatus[kind] = { ...aiStatus[kind], state: 'checking' };
         const result = await askOffscreenML({
           type: 'detect_ai',
+          qaThreads,
           detector: kind,
           items: uncachedItems,
           owner,
@@ -1767,6 +1769,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           inferences: workerRes.inferences,
           modelLoadMs: workerRes.modelLoadMs,
           modelLoadReason: workerRes.modelLoadReason,
+          qaThreads: workerRes.qaThreads,
           inferenceMs: workerRes.inferenceMs,
           imageLoadMs: workerRes.imageLoadMs ?? 0,
         };
@@ -1798,7 +1801,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sources: post.sources, timestamp: Date.now(),
         }))).catch(() => {});
       }
-      return { ok: true, matches, outcomes: raw.outcomes, unsupported: incoming.length - items.length };
+      return { ok: true, matches, outcomes: raw.outcomes, unsupported: incoming.length - items.length, qaThreads: raw.qaThreads };
     }
 
     if (type === 'xalg:log_country_block') {

@@ -6,6 +6,7 @@ import {
   type AiDetectorKind,
   type AiInput,
   type AiModelLoadReason,
+  type QaThreads,
 } from './ai-content';
 
 export type { AiDetectionResult, AiDetectorKind, AiInput, AiOutcome } from './ai-content';
@@ -18,6 +19,29 @@ type Detector = {
 let active: { kind: AiDetectorKind; detector: Detector } | undefined;
 let lastEviction: Exclude<AiModelLoadReason, 'empty worker'> | undefined;
 const failures = new Map<AiDetectorKind, number>();
+let requested = 1;
+let readEffective = () => 0;
+let enabled = false;
+let wasmConfigured = false;
+const NativeWorker = globalThis.Worker;
+const workerNames: string[] = [];
+
+export function configureQaThreads(count: 1 | 2 | undefined): void {
+  if (!count) return;
+  if (!enabled) {
+    enabled = true;
+    requested = count;
+    if (NativeWorker) {
+      globalThis.Worker = class extends NativeWorker {
+        constructor(url: string | URL, options?: WorkerOptions) {
+          super(url, options);
+          workerNames.push(options?.name ?? '(unnamed)');
+        }
+      };
+    }
+  }
+  if (requested !== count) throw new Error('Thread changes require a fresh Chromium profile session');
+}
 
 export async function releaseAiModel(reason: Exclude<AiModelLoadReason, 'empty worker'>): Promise<void> {
   const previous = active;
@@ -40,7 +64,9 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
     env.allowLocalModels = false;
     env.useBrowserCache = true;
     if (env.backends.onnx.wasm) {
-      env.backends.onnx.wasm.numThreads = 1;
+      if (!wasmConfigured) env.backends.onnx.wasm.numThreads = requested;
+      wasmConfigured = true;
+      readEffective = () => env.backends.onnx.wasm?.numThreads ?? 0;
       if (wasmBaseUrl) env.backends.onnx.wasm.wasmPaths = wasmBaseUrl;
     }
     // Transformers.js's startup preflight omits the requested revision when
@@ -107,6 +133,7 @@ export async function detectAiBatch(
 ): Promise<AiDetectionResult> {
   const model = AI_MODELS_META[kind];
   const result: AiDetectionResult = { outcomes: [], cacheHits: 0, inferences: 0, modelLoadMs: 0, inferenceMs: 0, imageLoadMs: 0 };
+  const qaScores: number[] = [];
   const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
   const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value)] as const)));
   const cached = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
@@ -176,6 +203,7 @@ export async function detectAiBatch(
             throw new Error('Missing expected AI classification score');
           }
           scored.set(key, score);
+          if (enabled) qaScores.push(score);
           result.inferences++;
         } catch {
           incomplete = 'failed';
@@ -193,5 +221,9 @@ export async function detectAiBatch(
     result.outcomes.push({ id, outcome });
   }
   await writeAiScores(scored).catch(() => {});
+  if (enabled) result.qaThreads = {
+    requested, effective: readEffective(), isolated: globalThis.crossOriginIsolated,
+    workerNames: [...workerNames], scores: qaScores,
+  } satisfies QaThreads;
   return result;
 }
