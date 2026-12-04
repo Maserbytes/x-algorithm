@@ -2,7 +2,7 @@ import { matchMediaTile, type MediaTileIdentity } from '../ml/search-media';
 import { enrichCountryAuditRecord, hasRecordedLocation } from '../geo/blocked-log-utils';
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
 import {
-  aiInputKey, aiModelMeta, selectedAiImageModel, selectedAiTextModel, type AiImageTrace,
+  aiInputKey, aiModelMeta, selectedAiImageModel, selectedAiTextModel, type AiImageTrace, type SieveBackendStatus, type AiModelChoice,
   disclosedAiReason,
   neuralAiEnabled,
   photosForAiDetection,
@@ -116,7 +116,7 @@ import type {
 let prefsCache: UserPreferences | null = null;
 let offscreenCreating: Promise<void> | null = null;
 const cancelledAiOwners = new Set<string>();
-const aiStatus: Partial<Record<AiDetectorKind, { state: string; cacheHits?: number; inferences?: number; modelLoadMs?: number; inferenceMs?: number; imageLoadMs?: number; queueWaitMs?: number; lastTiming?: AiBatchTiming }>> = {};
+const aiStatus: Partial<Record<AiDetectorKind, { state: string; cacheHits?: number; inferences?: number; modelLoadMs?: number; inferenceMs?: number; imageLoadMs?: number; queueWaitMs?: number; lastTiming?: AiBatchTiming; sieveBackend?: SieveBackendStatus; model?: AiModelChoice }>> = {};
 const observedCopies = new Map<string, Set<string>>();
 let recentContentFeedback: ReturnType<typeof getRecentContentFeedback> | undefined;
 let rateLimitedUntil = 0;
@@ -1834,9 +1834,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       // Fast-path IDB ai_scores cache check in SW so 100% cached batches avoid waking offscreen/WASM
-      const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
+      // Adaptive Sieve resolves its precision in the worker before accepting cached scores.
+      const distinctValues = modelChoice === 'sieve-auto' ? [] : [...new Set(items.flatMap(({ values }) => values))];
       const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, modelChoice)] as const)));
-      const cachedScores = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
+      const cachedScores = keys.size ? await readAiScores([...keys.values()]).catch(() => new Map<string, number>()) : new Map<string, number>();
       const { resolvedOutcomes, uncachedItems, cacheHits: swCacheHits } = resolveCachedAiOutcomes(kind, items, keys, cachedScores, modelChoice);
       if (imageTrace) for (const item of items) for (const url of item.values) {
         const score = cachedScores.get(keys.get(url)!);
@@ -1884,6 +1885,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           cacheHits: swCacheHits + workerRes.cacheHits,
           inferences: workerRes.inferences,
           executedImageModel: workerRes.executedImageModel,
+          sieveBackend: workerRes.sieveBackend,
           executedTextModel: workerRes.executedTextModel,
           modelLoadMs: workerRes.modelLoadMs,
           modelLoadReason: workerRes.modelLoadReason,
@@ -1902,6 +1904,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         inferenceMs: raw.inferenceMs,
         imageLoadMs: raw.imageLoadMs,
         queueWaitMs,
+        model: modelChoice,
+        sieveBackend: raw.sieveBackend ?? (aiStatus[kind]?.model === modelChoice ? aiStatus[kind]?.sieveBackend : undefined),
         lastTiming: retainLastAiTiming(aiStatus[kind]?.lastTiming, raw, queueWaitMs),
       };
       const latestPrefs = await getPrefs();

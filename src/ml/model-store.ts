@@ -3,6 +3,10 @@ export const SIEVE_Q8 = {
   name: 'Sieve w5810 QUInt8', size: 23820955,
   sha: 'e43ea7da0e1d08620062d00152094ab0c670fbdc971918ef7c3307c427a55cd3',
 };
+export const SIEVE_FP16 = {
+  name: 'Sieve w5810 FP16', size: 43772286,
+  sha: '8392faaf0191c339ed76cf68861b1f4fac15da67e8669fa222e3181c59b2d748',
+};
 export const MODERN_TEXT = {
   name: 'Tamarillo ModernBERT Q8', size: 70426604,
   sha: '8d340b157e6d04f55b50571fbb80b0d83124bc3b9ec2c3a60427ce899d1c7485',

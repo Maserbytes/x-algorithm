@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sieve hardware benchmark</title>
+<button id="run">Run Sieve benchmark</button>
+<pre id="output">Ready</pre>
+<script type="module">
+const output = document.querySelector('#output');
+const workerUrl = new URL('./sieve-adaptive.worker.ts', location.href);
+const results = [];
+document.querySelector('#run').onclick = async (event) => {
+  event.currentTarget.disabled = true;
+  for (const job of [1, 2, 2, 1, 'adaptive']) {
+    output.textContent = JSON.stringify({state:'Running', job, results});
+    const worker = new Worker(workerUrl, {type:'module'});
+    try {
+      results.push(await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Error('Benchmark worker timed out')), 115000);
+        worker.onmessage = ({data}) => { clearTimeout(timer); resolve(data); };
+        worker.onerror = ({message}) => { clearTimeout(timer); reject(Error(message)); };
+        worker.postMessage(job);
+      }));
+    } catch (error) {
+      results.push({job, error:String(error)});
+    } finally {
+      worker.terminate();
+    }
+  }
+  output.textContent = JSON.stringify({state:'Complete', results});
+};
+</script>
+</html>

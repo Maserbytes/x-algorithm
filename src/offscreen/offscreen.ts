@@ -18,7 +18,7 @@ let active: Job | undefined;
 let activeDetector: string | undefined;
 
 function detectorSlot(detector?: AiDetectorKind, model?: AiModelChoice) {
-  if (detector === 'image' && model === 'sieve-q8') return model;
+  if (detector === 'image' && (model === 'sieve-q8' || model === 'sieve-auto')) return model;
   if (detector === 'text' && model === 'modernbert-q8') return model;
   return detector;
 }

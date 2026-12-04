@@ -16,14 +16,15 @@ import {
 } from '../geo/blocked-log-utils';
 import type { AlgorithmPreset, AnalyticsSummary, FilteredPostRecord, ModelChoice, UserPreferences } from '../types/domain';
 import { POTION_MODEL } from '../ml/potion-relevance';
-import { hasStoredWeight, installWeight, MODERN_TEXT_FILES, POTION_FILES, removeWeight, SIEVE_Q8, verifyStoredWeight } from '../ml/model-store';
-import { describeAiTiming, selectedAiImageModel, selectedAiTextModel, type AiBatchTiming } from '../ml/ai-content';
+import { hasStoredWeight, installWeight, MODERN_TEXT_FILES, POTION_FILES, removeWeight, SIEVE_FP16, SIEVE_Q8, verifyStoredWeight } from '../ml/model-store';
+import { describeAiTiming, selectedAiImageModel, selectedAiTextModel, type AiBatchTiming, type AiImageModel, type SieveBackendStatus } from '../ml/ai-content';
+import { sieveFallbackText } from '../ml/sieve/capabilities';
 import { ORGANIC_PROMOTIONS, promotionEnabled, setNativeAds } from '../filters/promotion';
 import './popup.css';
 
 type SectionId = 'feed' | 'countries' | 'filters' | 'blocked' | 'ranking' | 'advanced';
 type ReviewItem = FilteredPostRecord & { feedback?: 'allow' | 'confirm' | 'less' };
-type AiStatus = { available: boolean; detectors: Partial<Record<'text' | 'image', { state: string; lastTiming?: AiBatchTiming }>> };
+type AiStatus = { available: boolean; detectors: Partial<Record<'text' | 'image', { state: string; lastTiming?: AiBatchTiming; sieveBackend?: SieveBackendStatus; model?: AiImageModel }>> };
 
 const SECTIONS: Array<{ id: SectionId; label: string }> = [
   { id: 'feed', label: 'Feed' },
@@ -47,6 +48,16 @@ function sendBg<T = any>(type: string, payload?: unknown): Promise<T> {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage({ type, payload }, (res) => resolve((res ?? { ok: false }) as T));
   });
+}
+
+function SieveStatusLine({ selected, status }: { selected: AiImageModel; status: AiStatus | null }) {
+  const image = status?.detectors.image;
+  const backend = image?.model === selected ? image?.sieveBackend : undefined;
+  const reason = backend && sieveFallbackText(backend.reason);
+  const label = status?.available === false ? 'Neural image checks are unavailable on this browser.' :
+    backend?.backend === 'webgpu-fp16' ? 'Last backend: WebGPU FP16' :
+      backend ? 'Last backend: CPU WASM QUInt8' : 'Backend reported after the first eligible check.';
+  return <p class="xa-row-desc" role="status">{label}{reason ? ' · ' + reason : ''}</p>;
 }
 
 function Switch({ checked, onClick }: { checked: boolean; onClick: () => void }) {
@@ -121,6 +132,7 @@ function PopupApp() {
   const [blockedLoading, setBlockedLoading] = useState(false);
   const [contentReview, setContentReview] = useState<ReviewItem[] | null>(null);
   const [sieveStatus, setSieveStatus] = useState<'checking' | 'missing' | 'verified' | 'error'>('checking');
+  const [sieveFp16Ready, setSieveFp16Ready] = useState(false);
   const [sieveBusy, setSieveBusy] = useState(false);
   const [potionReady, setPotionReady] = useState(false);
   const [potionBusy, setPotionBusy] = useState(false);
@@ -192,6 +204,9 @@ function PopupApp() {
     if (section !== 'advanced') return;
     if (!analytics) void refreshAnalytics();
     let active = true;
+    void hasStoredWeight(SIEVE_FP16).then((installed) => {
+      if (active) setSieveFp16Ready(installed);
+    }).catch(() => { if (active) setSieveFp16Ready(false); });
     setSieveStatus('checking');
     void verifyStoredWeight(SIEVE_Q8).then((installed) => {
       if (active) setSieveStatus(installed ? 'verified' : 'missing');
@@ -208,7 +223,7 @@ function PopupApp() {
   }, [section]);
 
   useEffect(() => {
-    if (section !== 'filters' || !prefs?.filters.hideAiGeneratedContent) return;
+    if ((section !== 'filters' && section !== 'advanced') || !prefs?.filters.hideAiGeneratedContent) return;
     let active = true;
     const refresh = () => void sendBg<AiStatus & { ok: boolean }>('xalg:get_ai_status').then((res) => {
       if (active && res.ok) setAiStatus(res);
@@ -237,7 +252,7 @@ function PopupApp() {
         setSieveStatus(installed ? 'verified' : 'error');
         setStatus(installed ? 'Verified Sieve model imported' : 'Could not verify Sieve in extension storage');
       } else {
-        if (selectedAiImageModel(prefs.filters) === 'sieve-q8' &&
+        if (selectedAiImageModel(prefs.filters) !== 'legacy' &&
             !await commit({ ...prefs, filters: { ...prefs.filters, aiImageModel: 'legacy' } })) return;
         await removeWeight(SIEVE_Q8);
         setSieveStatus('missing');
@@ -245,6 +260,28 @@ function PopupApp() {
       }
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not update the Sieve model');
+    } finally {
+      setSieveBusy(false);
+    }
+  };
+
+  const updateSieveFp16 = async (file?: File) => {
+    if (!prefs) return;
+    setSieveBusy(true);
+    try {
+      if (file) {
+        await installWeight(SIEVE_FP16, file);
+        setSieveFp16Ready(true);
+        setStatus('Verified Sieve FP16 model imported');
+      } else {
+        if (selectedAiImageModel(prefs.filters) === 'sieve-auto' &&
+            !await commit({ ...prefs, filters: { ...prefs.filters, aiImageModel: sieveStatus === 'verified' ? 'sieve-q8' : 'legacy' } })) return;
+        await removeWeight(SIEVE_FP16);
+        setSieveFp16Ready(false);
+        setStatus('Sieve FP16 model removed');
+      }
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not update Sieve FP16');
     } finally {
       setSieveBusy(false);
     }
@@ -801,15 +838,19 @@ function PopupApp() {
             <label class="xa-select-row">
               Image detector
               <select value={selectedAiImageModel(prefs.filters)} disabled={sieveBusy} onChange={(event) => {
-                const aiImageModel = event.currentTarget.value === 'sieve-q8' ? 'sieve-q8' : 'legacy';
+                const aiImageModel = selectedAiImageModel({ aiImageModel: event.currentTarget.value as AiImageModel });
                 void commit({ ...prefs, filters: { ...prefs.filters, aiImageModel } });
               }}>
                 <option value="legacy">Tamarillo (default)</option>
                 <option value="sieve-q8" disabled={sieveStatus !== 'verified'}>Sieve QUInt8 (experimental)</option>
+                <option value="sieve-auto" disabled={sieveStatus !== 'verified' || !sieveFp16Ready}>Sieve Auto (experimental)</option>
               </select>
             </label>
+            {selectedAiImageModel(prefs.filters) !== 'legacy' && (
+              <SieveStatusLine selected={selectedAiImageModel(prefs.filters)} status={aiStatus} />
+            )}
             <label class="xa-select-row">
-              Import Sieve model
+              Import Sieve QUInt8
               <input type="file" accept=".onnx" disabled={sieveBusy} onChange={(event) => {
                 const file = event.currentTarget.files?.[0];
                 event.currentTarget.value = '';
@@ -825,6 +866,20 @@ function PopupApp() {
             {(sieveStatus === 'verified' || sieveStatus === 'error') && (
               <button type="button" class="xa-action" disabled={sieveBusy} onClick={() => void updateSieveWeight()}>
                 Remove Sieve model
+              </button>
+            )}
+            <label class="xa-select-row">
+              Import Sieve FP16
+              <input type="file" accept=".onnx" disabled={sieveBusy} onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = '';
+                if (file) void updateSieveFp16(file);
+              }} />
+            </label>
+            <p class="xa-row-desc">{sieveFp16Ready ? 'FP16 file installed' : 'Import the pinned w5810_best_fp16.onnx to enable Sieve Auto.'}</p>
+            {sieveFp16Ready && (
+              <button type="button" class="xa-action" disabled={sieveBusy} onClick={() => void updateSieveFp16()}>
+                Remove Sieve FP16
               </button>
             )}
             <label class="xa-select-row">

@@ -1,0 +1,8 @@
+Sieve photo self-test reference
+
+Photograph of astronaut Eileen Collins by NASA. Public domain.
+Source image: scikit-image v0.25.2, skimage/data/astronaut.png
+https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/astronaut.png
+Source and status: https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.astronaut
+
+X Algorithm resized the original to 384 by 384 pixels and encoded it as JPEG.

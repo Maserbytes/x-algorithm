@@ -375,3 +375,25 @@ it('keeps one resident session across ModernBERT, Sieve and TMR and discards can
   expect(f.sieveDispose).toHaveBeenCalledOnce();
   expect(f.write).toHaveBeenLastCalledWith(new Map());
 });
+
+it('uses independent FP16 and Q8 caches and writes recovered scores under Q8', async () => {
+  const { detectAiBatch } = await fixture();
+  const { aiInputKey } = await import('../src/ml/ai-content');
+  const q8 = await aiInputKey('image', url, 'sieve-q8');
+  const fp16 = await aiInputKey('image', url, 'sieve-auto');
+  expect(q8).not.toBe(fp16);
+  let backend: 'webgpu-fp16' | 'wasm-q8' = 'webgpu-fp16';
+  f.read.mockResolvedValue(new Map([[q8, 0.99]]));
+  f.loadSieve.mockResolvedValue({
+    backendStatus: () => ({ backend }),
+    dispose: f.sieveDispose,
+    classify: vi.fn(async () => {
+      backend = 'wasm-q8';
+      return [{ label: 'artificial', score: 0.30 }];
+    }),
+  });
+  const result = await detectAiBatch('image', [{ id: '1', values: [url] }], () => false, undefined, undefined, undefined, 'sieve-auto');
+  expect(result.outcomes).toEqual([{ id: '1', outcome: 'no_evidence' }]);
+  expect(result.sieveBackend?.backend).toBe('wasm-q8');
+  expect(f.write).toHaveBeenCalledExactlyOnceWith(new Map([[q8, 0.30]]));
+});

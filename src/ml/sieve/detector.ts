@@ -1,6 +1,9 @@
 import { env, InferenceSession, Tensor } from 'onnxruntime-web/wasm';
-import type { AiImageTrace } from '../ai-content';
-import { readWeight, SIEVE_Q8 } from '../model-store';
+import type { AiImageTrace, SieveBackendStatus } from '../ai-content';
+import { hasStoredWeight, readWeight, SIEVE_Q8, SIEVE_FP16 } from '../model-store';
+import { adaptiveSieveScorer } from './adaptive';
+import { findSieveAdapter } from './capabilities';
+import { sieveGpuProbes } from './probes';
 import { imageDimensions } from './image-dimensions';
 import {
   calibrate, degradationStats, degenerateReason, preprocess, preprocessFit, preprocessNative, selftestInput,
@@ -54,8 +57,8 @@ export async function scoreSievePixels(image: Pixels, logit: Logit, cancelled: (
 
 type Logit = (pixels: Float32Array<ArrayBuffer>) => Promise<number>;
 
-export async function openSieveSession(weights: ArrayBuffer, wasmBaseUrl?: string) {
-  env.wasm.numThreads = 1;
+export async function openSieveSession(weights: ArrayBuffer, wasmBaseUrl?: string, threads = 1) {
+  env.wasm.numThreads = threads;
   if (wasmBaseUrl) env.wasm.wasmPaths = wasmBaseUrl;
   const session = await InferenceSession.create(weights, { executionProviders: ['wasm'] });
   const logit: Logit = async (data) => {
@@ -137,8 +140,62 @@ async function fetchPixels(url: string, cancelled: () => boolean, signal?: Abort
   }
 }
 
-export async function loadSieveDetector(wasmBaseUrl?: string) {
-  const session = await openSieveSession(await readWeight(SIEVE_Q8), wasmBaseUrl);
+let gpuRejection: SieveBackendStatus['reason'];
+let cpuWarmMs: number | undefined;
+
+export async function loadSieveDetector(wasmBaseUrl?: string, adaptive = false) {
+  const openWasm = async () => openSieveSession(await readWeight(SIEVE_Q8), wasmBaseUrl);
+  let status: SieveBackendStatus = { backend: 'wasm-q8' };
+  let session: Awaited<ReturnType<typeof openWasm>> | Awaited<ReturnType<typeof import('./gpu')['openSieveGpu']>> | undefined;
+  if (adaptive) {
+    if (!gpuRejection && await hasStoredWeight(SIEVE_FP16).catch(() => false)) {
+      const gpu = (navigator as Navigator & { gpu?: Parameters<typeof findSieveAdapter>[0] }).gpu;
+      const adapter = await findSieveAdapter(gpu);
+      if (!adapter) gpuRejection = 'no-adapter';
+      else {
+        try {
+          if (cpuWarmMs === undefined) {
+            const cpu = await openWasm();
+            try {
+              const samples = [];
+              for (const probe of sieveGpuProbes().slice(1)) {
+                const start = performance.now();
+                await cpu.logit(probe);
+                samples.push(performance.now() - start);
+              }
+              cpuWarmMs = Math.min(...samples);
+            } finally {
+              await cpu.dispose();
+            }
+          }
+          const { openSieveGpu } = await import('./gpu');
+          const candidate = await openSieveGpu(await readWeight(SIEVE_FP16), adapter, wasmBaseUrl, async () => {
+            const url = new URL('./sieve-check-photo.jpg', import.meta.url).href;
+            const image = await fetchPixels(url, () => false);
+            if (!image) throw new Error('Sieve photo probe unavailable');
+            return [preprocess(image, meta), preprocessNative(image, meta)];
+          });
+          if (candidate.warmMs <= cpuWarmMs * 0.85) {
+            session = candidate;
+            status = { backend: 'webgpu-fp16' };
+          } else {
+            gpuRejection = 'gpu-slow';
+            await candidate.dispose().catch(() => {});
+          }
+        } catch {
+          gpuRejection = 'gpu-failed';
+        }
+      }
+    }
+    if (!session) status.reason = gpuRejection ?? 'fp16-missing';
+  }
+  const scorer = adaptiveSieveScorer({
+    session: session ?? await openWasm(), status, openWasm, score: scoreSievePixels,
+    onGpuFailure: (error) => {
+      gpuRejection = error instanceof Error && error.name === 'SieveDeviceLost' ? 'device-lost' : 'gpu-runtime';
+      return gpuRejection;
+    },
+  });
   return {
     async classify(url: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal, trace?: AiImageTrace) {
       const cancelled = () => Boolean(signal?.aborted) || isObsolete();
@@ -154,9 +211,10 @@ export async function loadSieveDetector(wasmBaseUrl?: string) {
         onImageLoad(performance.now() - started);
       }
       if (!image) return null;
-      const score = await scoreSievePixels(image, session.logit, cancelled, trace);
+      const score = await scorer.score(image, cancelled, trace);
       return typeof score === 'number' ? [{ label: 'artificial', score }] : score;
     },
-    dispose: session.dispose,
+    dispose: scorer.dispose,
+    backendStatus: scorer.backendStatus,
   };
 }

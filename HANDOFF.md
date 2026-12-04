@@ -4,6 +4,12 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Hardware-adaptive Sieve checkpoint
+
+Sieve Auto is opt-in alongside the original Sieve QUInt8 and Tamarillo options. Import both verified model files in More. Hardware WebGPU requires shader-f16, multi-input and real-photo numerical parity, and a measured win over QUInt8. Startup or runtime failure uses the existing single-thread CPU path with precision-specific cache keys. A lost GPU restarts both views of the current image. See [SIEVE-ADAPTIVE-VALIDATION.md](SIEVE-ADAPTIVE-VALIDATION.md) for local Chrome fallback, the isolated one-versus-two-thread results, pinned bytes, and reproducible checks. This laptop has no usable GPU adapter. Keep the existing residency, one-thread production default, 0.95 threshold, country rules and Android disclosure fallback.
+
+Next step: use the included benchmark on a machine with validated hardware WebGPU. Confirm the automatic selection, comparison against the native FP16 reference for independently labeled live images, and recovery from device loss on that machine. Then profile renderer contention and peak memory before enabling two CPU threads in the real extension.
+
 ### Model2Vec checkpoint
 
 Potion Base 8M is an opt-in backend for ranked-preview custom interests. See [POTION-VALIDATION.md](POTION-VALIDATION.md) for pinned files, native and Chrome parity, the 55-example holdout, real queue timings and memory limitations. Preserve the bundled default and the existing country, Sieve and ModernBERT paths. Potion can add a bounded positive ranking score after deterministic admission. Moderation candidate scores stay offline. The accepted worker avoids retaining Potion alongside a heavyweight detector outside a ranking batch. Keep the current affinity policy unless matched tests show a worthwhile latency gain.

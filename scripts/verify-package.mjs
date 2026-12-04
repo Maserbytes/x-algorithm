@@ -57,6 +57,8 @@ export function verifyBuiltVariant(dir, isAndroid) {
       } else refs.push(file);
     }
   }
+  assert.ok([...files].some((file) => /^assets\/gpu-[\w-]+\.js$/.test(file)), 'Missing Sieve WebGPU worker chunk');
+  assert.ok([...files].some((file) => /^assets\/sieve-check-photo-[\w-]+\.jpg$/.test(file)), 'Missing Sieve photo probe');
   for (const file of refs) assert.ok(files.has(file), 'Missing referenced artifact: ' + file);
   for (const file of files) assert.ok(!NO_WEIGHT_FILE.test(file), 'Unexpected packaged model weights: ' + file);
   return { fileCount: files.size, scripts: (manifest.content_scripts ?? []).flatMap((script) => [...(script.js ?? []), ...(script.css ?? [])]) };

@@ -4,7 +4,7 @@ export const AI_TEXT_WORD_MINIMUM = 35;
 export const AI_TEXT_THRESHOLD = 0.98;
 export const AI_IMAGE_THRESHOLD = 0.96;
 
-export type AiImageModel = 'legacy' | 'sieve-q8';
+export type AiImageModel = 'legacy' | 'sieve-q8' | 'sieve-auto';
 export type AiTextModel = 'legacy' | 'modernbert-q8';
 export type AiModelChoice = AiImageModel | AiTextModel;
 
@@ -13,13 +13,18 @@ export function selectedAiTextModel(filters: { aiTextModel?: AiTextModel }): AiT
 }
 
 export function selectedAiImageModel(filters: { aiImageModel?: AiImageModel }): AiImageModel {
-  return filters.aiImageModel === 'sieve-q8' ? 'sieve-q8' : 'legacy';
+  return filters.aiImageModel === 'sieve-auto' || filters.aiImageModel === 'sieve-q8'
+    ? filters.aiImageModel : 'legacy';
 }
 
 export type AiDetectorKind = 'text' | 'image';
 export type AiModelLoadReason = 'empty worker' | 'idle release' | 'detector switch' | 'ranking switch';
 export type AiInput = { id: string; values: string[] };
 export type AiOutcome = 'likely' | 'ambiguous' | 'no_evidence' | 'failed' | 'deferred' | 'abstained';
+export type SieveBackendStatus = {
+  backend: 'wasm-q8' | 'webgpu-fp16';
+  reason?: 'no-adapter' | 'gpu-failed' | 'gpu-slow' | 'device-lost' | 'gpu-runtime' | 'fp16-missing';
+};
 export type AiImageTrace = {
   id: string;
   url: string;
@@ -43,6 +48,7 @@ export type AiImageTrace = {
   queueMs?: number;
   encodedBytes?: number;
   modelMs?: number;
+  backend?: SieveBackendStatus['backend'];
 };
 export type AiDetectionResult = {
   imageTrace?: AiImageTrace[];
@@ -50,6 +56,7 @@ export type AiDetectionResult = {
   cacheHits: number;
   inferences: number;
   executedImageModel?: AiImageModel;
+  sieveBackend?: SieveBackendStatus;
   executedTextModel?: AiTextModel;
   modelLoadMs: number;
   modelLoadReason?: AiModelLoadReason;
@@ -59,6 +66,7 @@ export type AiDetectionResult = {
 
 export type AiBatchTiming = {
   executedImageModel?: AiImageModel;
+  sieveBackend?: SieveBackendStatus;
   executedTextModel?: AiTextModel;
   completedInferences?: number;
   queueWaitMs: number;
@@ -74,6 +82,7 @@ export function retainLastAiTiming(
   // A queued cache-only reply should not erase the last measured run.
   if (!result.inferences && !result.modelLoadMs && !result.inferenceMs) return previous;
   return {
+    ...(result.sieveBackend ? { sieveBackend: result.sieveBackend } : {}),
     queueWaitMs, modelLoadMs: result.modelLoadMs, imageLoadMs: result.imageLoadMs, inferenceMs: result.inferenceMs,
     ...(result.inferences && result.executedImageModel
       ? { executedImageModel: result.executedImageModel, completedInferences: result.inferences } : {}),
@@ -87,7 +96,8 @@ export function describeAiTiming(kind: AiDetectorKind, timing: AiBatchTiming): s
   const duration = (ms: number) => ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : Math.round(ms) + ' ms';
   const steps = [
     ...(timing.executedImageModel
-      ? [(timing.executedImageModel === 'sieve-q8' ? 'Sieve QUInt8' : 'Tamarillo') +
+      ? [(timing.sieveBackend?.backend === 'webgpu-fp16' ? 'Sieve WebGPU FP16' :
+         timing.executedImageModel !== 'legacy' ? 'Sieve QUInt8' : 'Tamarillo') +
          ' · completed inferences ' + timing.completedInferences] : []),
     ...(timing.executedTextModel
       ? [(timing.executedTextModel === 'modernbert-q8' ? 'ModernBERT Q8' : 'TMR') +
@@ -124,6 +134,9 @@ export function aiModelMeta(kind: AiDetectorKind, model: AiModelChoice = 'legacy
     return { ...AI_MODELS_META.text, id: 'Tamarillo/ai-text-forensics-guard-tiny-en',
       revision: '8d8113c4f95f37bc90dbfffab564bba2fc1ed5d4', dtype: 'q8-tokenizer512-v1',
       label: 'ai_generated', threshold: 0.95 };
+  }
+  if (kind === 'image' && model === 'sieve-auto') {
+    return { ...AI_MODELS_META.image, revision: 'sieve-w5810-8392faaf', dtype: 'fp16-webgpu-pixels-v1', threshold: 0.95 };
   }
   return kind === 'image' && model === 'sieve-q8'
     ? { ...AI_MODELS_META.image, revision: 'sieve-w5810-e43ea7da', dtype: 'uint8-pixels-v1', threshold: 0.95 }
@@ -246,7 +259,7 @@ export function photosForAiDetection(post: PostCandidate, imageModel: AiImageMod
       url.search = '';
       url.hash = '';
       if (format && /^(?:jpg|jpeg|png|webp)$/i.test(format)) url.searchParams.set('format', format.toLowerCase());
-      url.searchParams.set('name', imageModel === 'sieve-q8' && variant && /^(?:thumb|small|medium|large|orig|[0-9]{2,4}x[0-9]{2,4})$/.test(variant) ? variant : 'small');
+      url.searchParams.set('name', imageModel !== 'legacy' && variant && /^(?:thumb|small|medium|large|orig|[0-9]{2,4}x[0-9]{2,4})$/.test(variant) ? variant : 'small');
       urls.add(url.href);
     } catch {
       // Ignore malformed or unsupported media.

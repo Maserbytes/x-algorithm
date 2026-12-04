@@ -6,6 +6,7 @@ import {
   type AiDetectorKind,
   type AiInput,
   type AiModelLoadReason,
+  type SieveBackendStatus,
 } from './ai-content';
 
 export type { AiDetectionResult, AiDetectorKind, AiInput, AiOutcome } from './ai-content';
@@ -14,6 +15,7 @@ type Score = { label: string; score: number };
 type Detector = {
   classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal, trace?: AiImageTrace): Promise<Score[] | 'abstained' | null>;
   dispose(): Promise<unknown>;
+  backendStatus?(): SieveBackendStatus;
 };
 let active: { kind: AiDetectorKind; modelChoice: AiModelChoice; detector: Detector } | undefined;
 let lastEviction: Exclude<AiModelLoadReason, 'empty worker'> | undefined;
@@ -39,9 +41,11 @@ async function loadDetector(kind: AiDetectorKind, modelChoice: AiModelChoice, wa
   await releaseAiModel('detector switch');
   const model = AI_MODELS_META[kind];
   try {
-    if (kind === 'image' && modelChoice === 'sieve-q8') {
+    if (kind === 'image' && modelChoice !== 'legacy') {
       const { loadSieveDetector } = await import('./sieve/detector');
-      const detector = await loadSieveDetector(wasmBaseUrl);
+      const detector = await (modelChoice === 'sieve-auto'
+        ? loadSieveDetector(wasmBaseUrl, true)
+        : loadSieveDetector(wasmBaseUrl));
       active = { kind, modelChoice, detector };
       return detector;
     }
@@ -124,21 +128,36 @@ export async function detectAiBatch(
   const model = aiModelMeta(kind, modelChoice);
   const result: AiDetectionResult = { outcomes: [], cacheHits: 0, inferences: 0, modelLoadMs: 0, inferenceMs: 0, imageLoadMs: 0 };
   const traces = diagnostics && kind === 'image' ? (result.imageTrace = [] as AiImageTrace[]) : undefined;
+  const adaptive = kind === 'image' && modelChoice === 'sieve-auto';
   const distinctValues = [...new Set(items.flatMap(({ values }) => values))];
-  const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, modelChoice)] as const)));
-  const cached = await readAiScores([...keys.values()]).catch(() => new Map<string, number>());
+  const buildKeys = async (choice: AiModelChoice) => new Map(await Promise.all(
+    distinctValues.map(async (value) => [value, await aiInputKey(kind, value, choice)] as const),
+  ));
+  const keys = await buildKeys(adaptive ? 'sieve-q8' : modelChoice);
+  const fp16Keys = adaptive ? await buildKeys('sieve-auto') : undefined;
+  const cached = await readAiScores([...keys.values(), ...(fp16Keys?.values() ?? [])]).catch(() => new Map<string, number>());
   const scored = new Map<string, number>();
   const failed = new Set<string>();
   const abstained = new Set<string>();
   let detector: Detector | undefined;
+  const cacheKey = (value: string) => {
+    if (!adaptive) return keys.get(value)!;
+    const backend = (detector ?? (active?.modelChoice === modelChoice ? active.detector : undefined))?.backendStatus?.();
+    if (backend?.backend === 'webgpu-fp16') return fp16Keys!.get(value)!;
+    return backend ? keys.get(value)! : undefined;
+  };
+  const getScore = (value: string) => {
+    const key = cacheKey(value);
+    return key === undefined ? undefined : scored.get(key) ?? cached.get(key);
+  };
   let loadFailed = false;
   for (const { id, values } of items) {
     // A score completed by an earlier job can resolve the entire post. Do not
     // evict the resident model just to score a sibling photo unnecessarily.
-    if (values.some((value) => (scored.get(keys.get(value)!) ?? cached.get(keys.get(value)!) ?? 0) >= model.threshold)) {
+    if (values.some((value) => (getScore(value) ?? 0) >= model.threshold)) {
       result.cacheHits++;
       if (traces) for (const url of values) {
-        const score = scored.get(keys.get(url)!) ?? cached.get(keys.get(url)!);
+        const score = getScore(url);
         traces.push({ id, url, stage: score === undefined ? 'skipped' : 'worker-cache', score });
       }
       result.outcomes.push({ id, outcome: 'likely' });
@@ -147,18 +166,17 @@ export async function detectAiBatch(
     let bestScore = 0;
     let incomplete: 'failed' | 'deferred' | 'abstained' | undefined;
     for (const value of values) {
-      const key = keys.get(value)!;
-      let score = scored.get(key) ?? cached.get(key);
+      let score = getScore(value);
       if (score !== undefined) {
         result.cacheHits++;
         traces?.push({ id, url: value, stage: 'worker-cache', score });
       } else if (signal?.aborted || isObsolete()) {
         incomplete ??= 'deferred';
         continue;
-      } else if (abstained.has(key)) {
+      } else if (abstained.has(value)) {
         incomplete ??= 'abstained';
         continue;
-      } else if (failed.has(key) || loadFailed) {
+      } else if (failed.has(value) || loadFailed) {
         incomplete = 'failed';
         continue;
       } else {
@@ -178,6 +196,7 @@ export async function detectAiBatch(
             }
             if (!isResident) result.modelLoadReason = active ? 'detector switch' : lastEviction ?? 'empty worker';
             detector = await loadDetector(kind, modelChoice, wasmBaseUrl);
+            result.sieveBackend = detector.backendStatus?.();
           } catch {
             loadFailed = true;
             incomplete = 'failed';
@@ -188,6 +207,14 @@ export async function detectAiBatch(
         }
         if (signal?.aborted || isObsolete()) {
           incomplete ??= 'deferred';
+          continue;
+        }
+        const known = getScore(value);
+        if (known !== undefined) {
+          result.cacheHits++;
+          traces?.push({ id, url: value, stage: 'worker-cache', score: known });
+          bestScore = Math.max(bestScore, known);
+          if (bestScore >= model.threshold) break;
           continue;
         }
         const started = performance.now();
@@ -201,7 +228,7 @@ export async function detectAiBatch(
             continue;
           }
           if (scores === 'abstained') {
-            abstained.add(key);
+            abstained.add(value);
             incomplete ??= 'abstained';
             continue;
           }
@@ -210,16 +237,18 @@ export async function detectAiBatch(
             throw new Error('Missing expected AI classification score');
           }
           if (trace) trace.score = score;
-          scored.set(key, score);
+          const key = cacheKey(value);
+          if (key !== undefined) scored.set(key, score);
           result.inferences++;
-          if (kind === 'image') result.executedImageModel = modelChoice === 'sieve-q8' ? modelChoice : 'legacy';
+          if (kind === 'image') result.executedImageModel = modelChoice === 'modernbert-q8' ? 'legacy' : modelChoice;
           else result.executedTextModel = modelChoice === 'modernbert-q8' ? modelChoice : 'legacy';
         } catch (error) {
           if (trace) trace.detail = error instanceof Error ? error.message : String(error);
           incomplete = 'failed';
-          failed.add(key);
+          failed.add(value);
           continue;
         } finally {
+          result.sieveBackend = detector.backendStatus?.();
           const elapsed = performance.now() - started;
           result.inferenceMs += elapsed;
           if (trace) trace.modelMs = elapsed - (trace.imageMs ?? 0);

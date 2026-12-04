@@ -23,6 +23,7 @@ function fixture() {
       manifest.background.service_worker, manifest.action.default_popup, manifest.options_ui.page,
       ...Object.values(manifest.icons),
       ...manifest.content_scripts.flatMap((x) => [...(x.js ?? []), ...(x.css ?? [])]),
+      'assets/gpu-fixture.js', 'assets/sieve-check-photo-fixture.jpg',
       'ort/ort-wasm-simd-threaded.asyncify.mjs', 'ort/ort-wasm-simd-threaded.asyncify.wasm',
       ...(variant === 'dist' ? ['offscreen.html'] : []),
     ]) put(variant, file);
@@ -42,7 +43,7 @@ afterEach(() => {
 
 it('accepts both expected artifact shapes', () => {
   const { root } = fixture();
-  expect(verifyBothBuilds(root)).toEqual({ desktop: 13, android: 12 });
+  expect(verifyBothBuilds(root)).toEqual({ desktop: 15, android: 14 });
 });
 it('rejects newly added network permissions', () => {
   const { root, change } = fixture();
