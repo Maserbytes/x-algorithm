@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { AI_MODELS_META } from '../../src/ml/ai-content.ts';
+import { AI_MODELS_META, type AiModelLoadReason } from '../../src/ml/ai-content.ts';
 import { launchExtensionHarness } from './x-harness.ts';
 
 const root = path.resolve(import.meta.dirname, '../../dist');
@@ -39,12 +39,12 @@ async function attempt(h: Harness, kind: Detector, index: number, photo?: string
 }
 
 async function infer(h: Harness, name: string, kind: Detector, index: number,
-  reason: 'empty worker' | 'idle release' | undefined, photo?: string) {
+  reason: AiModelLoadReason | undefined, photo?: string) {
   const { response, next, previous, fixture } = await attempt(h, kind, index, photo);
   assert.equal(response?.ok, true, JSON.stringify({ name, kind, response, next }));
   assert.equal(response.unsupported, 0);
   assert.equal(response.outcomes?.[0]?.id, fixture.id);
-  assert.ok(['likely', 'ambiguous', 'no_evidence'].includes(response.outcomes[0].outcome), JSON.stringify({ name, response }));
+  assert.ok(['likely', 'ambiguous', 'no_evidence'].includes(response.outcomes[0].outcome), JSON.stringify({ name, response, next }));
   // The service worker is expected to sleep between phases. This passes only
   // if a new model inference was actually performed, including after restart.
   assert.equal(next.inferences, (previous?.inferences ?? 0) + 1, JSON.stringify({ name, previous, next }));
@@ -69,6 +69,24 @@ async function cacheKeys(h: Harness, clear = false): Promise<string[]> {
   }
 }
 
+async function probeFixtureMedia(h: Harness, photo: string): Promise<string> {
+  const p = await h.context.newPage();
+  try {
+    await p.goto(`chrome-extension://${h.extensionId}/popup.html`);
+    return await p.evaluate(async (mediaId) => {
+      const url = `https://pbs.twimg.com/media/${mediaId}?format=jpg&name=small`;
+      try {
+        const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+        return String(response.status);
+      } catch (error) {
+        return error instanceof Error ? error.name + ': ' + error.message : String(error);
+      }
+    }, photo);
+  } finally {
+    await p.close();
+  }
+}
+
 let h: Harness | undefined;
 try {
   // Establish the positive control with an empty disposable profile.
@@ -82,20 +100,25 @@ try {
   await h.cleanup();
   h = undefined;
 
-  // Restart into the same profile with model hosts blocked but public fixture
-  // photos still available. Use the second image URL, which was not scored while priming.
+  // Restart into the same profile with model hosts blocked. Prove text
+  // reloads first: an unrelated photo CDN failure cannot obscure this result.
   h = await launchExtensionHarness(root, { ...config, userDataDir: profile, blockModelDownloads: true });
-  await infer(h, 'image from persisted weights', 'image', 1, 'empty worker', media[1]);
-  const firstText = await attempt(h, 'text', 1);
-  assert.equal(firstText.response?.ok, true, JSON.stringify(firstText.next));
-  assert.equal(firstText.next?.inferences, 1);
-  assert.equal(firstText.next?.cacheHits, 0);
-  assert.equal(firstText.next?.lastTiming?.modelLoadReason, 'detector switch');
+  assert.deepEqual(await cacheKeys(h), Object.values(weights).sort());
+  await infer(h, 'text from persisted weights', 'text', 1, 'empty worker');
   await infer(h, 'warm resident text model', 'text', 2, undefined);
   await delay(50_000);
   await infer(h, 'after idle model release', 'text', 3, 'idle release');
   await delay(100_000);
   await infer(h, 'after idle worker termination', 'text', 4, 'empty worker');
+
+  // The second photo was never scored while priming. Its CDN is not a
+  // model-weight source and must be reachable to exercise new image inference.
+  const mediaStatus = await probeFixtureMedia(h, media[1]!);
+  if (mediaStatus === '200') {
+    await infer(h, 'image from persisted weights', 'image', 1, 'detector switch', media[1]);
+  } else {
+    console.log('IMAGE_RELOAD_NOT_VERIFIED', JSON.stringify({ mediaStatus }));
+  }
   await cacheKeys(h, true);
   await h.cleanup();
   h = undefined;
