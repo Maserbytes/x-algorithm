@@ -21,6 +21,7 @@ let workerReleased = false;
 const IDLE_RELEASE_MS = 45_000;
 const IDLE_TERMINATE_MS = 90_000;
 const RELEASE_TIMEOUT_MS = 5_000;
+let terminationGraceMs = IDLE_TERMINATE_MS - IDLE_RELEASE_MS;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let releaseTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -70,6 +71,7 @@ function dispatch(): void {
     const index = aged >= 0 ? aged : sameModel >= 0 ? sameModel : queue.findIndex(atHighest);
     const job = queue.splice(index, 1)[0]!;
     const detector = job.payload.detector;
+    if (job.payload.qaIdleGrace === 5000) terminationGraceMs = 5000;
     job.startedAt = Date.now();
     active = job;
     try {
@@ -127,7 +129,7 @@ function dispatch(): void {
       worker = undefined;
       activeDetector = undefined;
       workerReleased = false;
-    }, IDLE_TERMINATE_MS - IDLE_RELEASE_MS);
+    }, terminationGraceMs);
   }
 }
 

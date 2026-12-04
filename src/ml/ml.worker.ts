@@ -21,6 +21,7 @@ export interface WorkerRequest {
   texts?: string[];
   detector?: AiDetectorKind;
   qaThreads?: 1 | 2;
+  qaIdleGrace?: 5000;
   items?: AiInput[];
 }
 

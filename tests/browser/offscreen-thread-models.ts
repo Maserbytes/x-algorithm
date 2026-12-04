@@ -9,7 +9,8 @@ import type { QaThreads } from '../../src/ml/ai-content.ts';
 
 type Detector = 'text' | 'image';
 type Result = { kind: Detector; qa: QaThreads; timing: Record<string, number>; totalMs: number; outcome: string[] };
-const lifecycle = process.argv.includes('--lifecycle');
+const graceComparison = process.argv.includes('--compare-grace');
+const lifecycle = process.argv.includes('--lifecycle') || graceComparison;
 const base = path.resolve(import.meta.dirname, '../../dist');
 const root = mkdtempSync(path.join(os.tmpdir(), 'xalg-browser-thread-models-'));
 const textSamples = [
@@ -40,7 +41,7 @@ function processMemory(ids: number[]) {
   } catch { return null; }
 }
 
-async function run(extension: string, profile: string, asked: 1 | 2, mode: string, trial: number, prime = false) {
+async function run(extension: string, profile: string, asked: 1 | 2, mode: string, trial: number, prime = false, shorten = false) {
   const h = await launchExtensionHarness(extension, { batchesByOp: {}, aboutResponses: {}, userDataDir: profile, blockModelDownloads: !prime });
   try {
     const p = await h.context.newPage();
@@ -69,7 +70,7 @@ async function run(extension: string, profile: string, asked: 1 | 2, mode: strin
       const samples: Result[] = [];
       for (const kind of (trial % 2 ? ['image', 'text'] : ['text', 'image']) as Detector[]) {
         for (let round = 0; round < (prime ? 1 : 3); round++) {
-          const r = await p.evaluate(async ({ kind, posts, asked }) => {
+          const r = await p.evaluate(async ({ kind, posts, asked, shorten }) => {
             // The profile is disposable. Clear only final scores, not model files.
             const db = await new Promise<IDBDatabase>((resolve, reject) => {
               const req = indexedDB.open('XAlgorithmDB');
@@ -87,11 +88,11 @@ async function run(extension: string, profile: string, asked: 1 | 2, mode: strin
               }
             } finally { db.close(); }
             const t0 = performance.now();
-            const response = await chrome.runtime.sendMessage({ type: 'xalg:evaluate_ai_content', payload: { detector: kind, posts, qaThreads: asked } });
+            const response = await chrome.runtime.sendMessage({ type: 'xalg:evaluate_ai_content', payload: { detector: kind, posts, qaThreads: asked, ...(shorten ? { qaIdleGrace: 5000 } : {}) } });
             const totalMs = performance.now() - t0;
             const status = await chrome.runtime.sendMessage({ type: 'xalg:get_ai_status' });
             return { response, timing: status.detectors[kind]?.lastTiming, totalMs };
-          }, { kind, posts: makePosts(kind), asked });
+          }, { kind, posts: makePosts(kind), asked, shorten });
           const qa = r.response?.qaThreads as QaThreads | undefined;
           assert.ok(r.response?.ok && r.response.outcomes?.length === 2, JSON.stringify({ mode, trial, kind, round, r }));
           assert.ok(qa && qa.requested === asked && qa.scores.length === 2 && qa.scores.every(Number.isFinite), JSON.stringify({ mode, trial, kind, round, r }));
@@ -122,23 +123,29 @@ async function run(extension: string, profile: string, asked: 1 | 2, mode: strin
           const targets = await cdp?.send('Target.getTargets').catch(() => undefined);
           const workerCount = targets?.targetInfos.filter(t =>
             t.type === 'worker' && t.url.startsWith(`chrome-extension://${h.extensionId}/assets/ml.worker-`)).length ?? null;
-          console.log('BROWSER_IDLE_MEMORY', JSON.stringify({ phase, trial, lastDetector: samples.at(-1)?.kind,
+          console.log('BROWSER_IDLE_MEMORY', JSON.stringify({ phase, trial, shorten, lastDetector: samples.at(-1)?.kind,
             workerCount, memory: processMemory(ps?.map(x => x.id) ?? []) }));
         };
         await sampleMemory('last model resident');
-        await pause(52_000);
-        await sampleMemory('after model release');
-        await pause(52_000);
-        await sampleMemory('after worker termination');
+        if (graceComparison) {
+          await pause(58_000);
+          await sampleMemory('58 seconds idle');
+        } else {
+          await pause(52_000);
+          await sampleMemory('after model release');
+          await pause(52_000);
+          await sampleMemory('after worker termination');
+        }
         const post = makePosts('text')[0]!;
-        const resumed = await h.sendExtMessage('xalg:evaluate_ai_content', { detector: 'text', qaThreads: 1, posts: [{
+        const resumed = await h.sendExtMessage('xalg:evaluate_ai_content', { detector: 'text', qaThreads: 1, ...(shorten ? { qaIdleGrace: 5000 } : {}), posts: [{
           ...post, id: '991900', canonicalId: '991900',
           text: post.text + ' This final measurement uses a distinct input after the idle period ended.',
         }] });
         const diagnostics = (await h.sendExtMessage('xalg:get_ai_status')).detectors.text;
         assert.ok(resumed?.ok && resumed.qaThreads?.scores.length === 1, JSON.stringify({ resumed, diagnostics }));
-        assert.equal(diagnostics.lastTiming?.modelLoadReason, 'empty worker', JSON.stringify(diagnostics));
-        console.log('BROWSER_IDLE_RESUMED', JSON.stringify({trial, timing: diagnostics.lastTiming}));
+        assert.equal(diagnostics.lastTiming?.modelLoadReason, graceComparison && !shorten ? 'idle release' : 'empty worker',
+          JSON.stringify({trial, shorten, diagnostics}));
+        console.log('BROWSER_IDLE_RESUMED', JSON.stringify({trial, shorten, timing: diagnostics.lastTiming}));
       }
       await cdp?.detach().catch(() => {});
       return samples;
@@ -160,8 +167,8 @@ try {
     }
     await run(extension, profile, 1, mode, -1, true);
     if (lifecycle) {
-      await run(extension, profile, 1, mode, 0);
-      await run(extension, profile, 1, mode, 1);
+      const order = graceComparison ? [false, true, true, false] : [false, false];
+      for (const [i, shorten] of order.entries()) await run(extension, profile, 1, mode, i, false, shorten);
       break;
     }
     const trials: Result[][] = [];

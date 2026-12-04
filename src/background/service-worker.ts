@@ -1747,6 +1747,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const result = await askOffscreenML({
           type: 'detect_ai',
           qaThreads,
+          qaIdleGrace: message.payload?.qaIdleGrace === 5000 ? 5000 : undefined,
           detector: kind,
           items: uncachedItems,
           owner,
