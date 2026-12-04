@@ -20,3 +20,18 @@ Warm detector work took about 20% less time for text and 24% less for images. Ca
 Observed aggregate Chromium CPU per trial (seconds): one thread 9.55 / 26.22 / 26.17 / 25.74; two threads 24.86 / 24.16 / 24.75 / 24.98. This does not establish a CPU overhead or energy saving. End-of-trial aggregate Windows working set (summed over eight reported Chromium PIDs) ranged 1,200–2,345 MiB at one thread and 2,090–2,316 MiB at two; summed working sets may count shared pages multiple times. Private committed bytes ranged 938–2,385 MiB at one and 2,118–2,351 MiB at two. These are whole-browser snapshots, not peak or laptop measurements. Several one- and two-thread trials were over 2 GiB after both detectors ran, so a memory concern remains even without multithreading. The inconsistent one-thread control does not support a reliable marginal-memory estimate attributable to threads.
 
 **Decision:** no production backend, model weights, thresholds, or manifest changes. For a four-GB laptop, keep one thread until direct process memory and live-frame testing supports otherwise. Before choosing a two-thread default, isolate memory retained after model switching and distinguish idle session disposal from worker termination.
+
+## Memory lifecycle at one thread
+
+[Windows lifecycle trial](https://github.com/Maserbytes/x-algorithm/actions/runs/47298098914), phase measurements at 0 / 52 / 104 sec after the last model inference. The same two detectors were exercised in alternate order. Values are whole-Chromium snapshots over the same eight reported process IDs at each checkpoint.
+
+| Final model | Memory type | Resident | After model-release interval | After worker-termination interval |
+| --- | --- | ---: | ---: | ---: |
+| Image | Private committed | 934 MiB | 618 MiB | 203 MiB |
+| Image | Summed working set | 1,192 MiB | 884 MiB | 455 MiB |
+| Text | Private committed | 2,407 MiB | 748 MiB | 224 MiB |
+| Text | Summed working set | 2,357 MiB | 1,004 MiB | 465 MiB |
+
+Reopening the model from cache succeeded in each case with its model hosts blocked. Text setup was 1,036 and 779 ms; product diagnostics recorded an empty worker. The browser's root CDP target enumeration did not expose a dedicated-worker count in this probe and is not used as evidence. The timing checkpoints, known scheduler deadlines, and resumed inference are the evidence. Snapshots are not peak memory, and summed working sets can count shared pages more than once.
+
+Model disposal helped, but ending the worker recovered an additional 415–524 MiB in these hosted-browser trials. The next test should keep the current 45-second active-model grace and compare only the retention period of an already released worker, measuring both memory and cache reload time before altering defaults. For context, WebAssembly linear-memory growth and browser offscreen lifecycles are distinct from ONNX session disposal ([WebAssembly Memory](https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/JavaScript_interface/Memory), [Chrome offscreen API](https://developer.chrome.com/docs/extensions/reference/api/offscreen)).
