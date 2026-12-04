@@ -42,19 +42,28 @@ async function loadDetector(kind: AiDetectorKind, wasmBaseUrl?: string): Promise
       env.backends.onnx.wasm.numThreads = 1;
       if (wasmBaseUrl) env.backends.onnx.wasm.wasmPaths = wasmBaseUrl;
     }
+    // Transformers.js's startup preflight omits the requested revision when
+    // discovering config/tokenizer/processor files. While the serial worker
+    // initializes a detector, have discovery and loading share pinned keys.
+    const initializePinned = async <T>(load: () => Promise<T>): Promise<T> => {
+      const previous = env.remotePathTemplate;
+      env.remotePathTemplate = `{model}/resolve/${encodeURIComponent(model.revision)}/`;
+      try { return await load(); }
+      finally { env.remotePathTemplate = previous; }
+    };
     let detector: Detector;
     if (kind === 'text') {
-      const classifier = await pipeline('text-classification', model.id, {
+      const classifier = await initializePinned(() => pipeline('text-classification', model.id, {
         revision: model.revision, dtype: model.dtype, device: 'wasm',
-      });
+      }));
       detector = {
         classify: async (value) => await classifier(value, { top_k: 2, truncation: true }) as Score[],
         dispose: () => classifier.dispose(),
       };
     } else {
-      const classifier = await pipeline('image-classification', model.id, {
+      const classifier = await initializePinned(() => pipeline('image-classification', model.id, {
         revision: model.revision, dtype: model.dtype, device: 'wasm',
-      });
+      }));
       detector = {
         classify: async (value, isObsolete, onImageLoad, signal) => {
           const started = performance.now();

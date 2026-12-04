@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({
   clock: 0,
+  hub: { remotePathTemplate: '{model}/resolve/{revision}/' },
   fetch: vi.fn(),
   decode: vi.fn(),
   classify: Object.assign(vi.fn(), { dispose: vi.fn() }),
@@ -10,7 +11,7 @@ const f = vi.hoisted(() => ({
   read: vi.fn(),
 }));
 vi.mock('@huggingface/transformers', () => ({
-  env: { fetch: f.fetch, backends: { onnx: { wasm: {} } } },
+  env: Object.assign(f.hub, { fetch: f.fetch, backends: { onnx: { wasm: {} } } }),
   pipeline: f.pipeline,
   RawImage: { fromBlob: f.decode },
 }));
@@ -250,4 +251,29 @@ it('reports an actual detector or ranking switch without changing scores', async
   await releaseAiModel('ranking switch');
   const afterRanking = await detectAiBatch('image', [{ id: '3', values: [url + '&new'] }], () => false);
   expect(afterRanking).toMatchObject({ modelLoadReason: 'ranking switch', outcomes: [{ id: '3', outcome: 'likely' }] });
+});
+
+it('pins pipeline discovery to the model revision and restores the library settings after setup', async () => {
+  const { detectAiBatch } = await fixture();
+  const { AI_MODELS_META } = await import('../src/ml/ai-content');
+  f.decode.mockResolvedValue({});
+  const seen: string[] = [];
+  f.pipeline.mockImplementationOnce(async () => {
+    seen.push(f.hub.remotePathTemplate);
+    return f.classify;
+  });
+  const image = await detectAiBatch('image', [{ id: 'a', values: [url] }], () => false);
+  expect(image.outcomes).toEqual([{ id: 'a', outcome: 'likely' }]);
+  expect(f.hub.remotePathTemplate).toBe('{model}/resolve/{revision}/');
+  f.pipeline.mockImplementationOnce(async () => {
+    seen.push(f.hub.remotePathTemplate);
+    throw Error('fixture startup failure');
+  });
+  const text = await detectAiBatch('text', [{ id: 'b', values: ['another fixture'] }], () => false);
+  expect(text.outcomes).toEqual([{ id: 'b', outcome: 'failed' }]);
+  expect(f.hub.remotePathTemplate).toBe('{model}/resolve/{revision}/');
+  expect(seen).toEqual([
+    `{model}/resolve/${AI_MODELS_META.image.revision}/`,
+    `{model}/resolve/${AI_MODELS_META.text.revision}/`,
+  ]);
 });
