@@ -172,6 +172,9 @@ export async function modelCommand(command: ModelCommand, fetcher?: typeof fetch
   if (await modelBundled(id)) {
     return { ok: false, error: bundle(id).label + ' is included with this build.' };
   }
+  // An install can be admitted while the bundled-model check above awaits I/O.
+  // Recheck before fetching the lock or replacing the active download handle.
+  if (current) return { ok: false, error: 'Another model download is in progress.' };
   if (command.action === 'remove') {
     await exclusive(async () => {
       for (const file of bundle(id).files) {

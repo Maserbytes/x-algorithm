@@ -70,6 +70,22 @@ describe('native detector bundles', () => {
     expect(storage.get('feedsculpt-model-staging-v1')?.size).toBe(0);
   });
 
+  it('admits only one concurrent start and preserves its cancel handle', async () => {
+    const pending = vi.fn(async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array([97])); },
+    })));
+    const fetcher = pending as unknown as typeof fetch;
+    const results = await Promise.all([
+      modelCommand({ action: 'start', id: 'tmr' }, fetcher),
+      modelCommand({ action: 'start', id: 'tmr' }, fetcher),
+    ]);
+    // On a regressed implementation, avoid waiting on an orphaned stream.
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    await vi.waitFor(async () => expect((await status())?.download?.received).toBe(1));
+    await modelCommand({ action: 'cancel', id: 'tmr' });
+    expect(await done()).toMatchObject({ installed: false, stored: 0, error: expect.stringMatching(/cancelled/i) });
+  });
+
   it('rejects an oversized stream before committing it', async () => {
     await modelCommand({ action: 'start', id: 'tmr' }, (async () => new Response('abcd')) as typeof fetch);
     expect(await done()).toMatchObject({ installed: false, stored: 0, error: expect.stringMatching(/size/i) });

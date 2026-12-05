@@ -146,7 +146,12 @@ try {
   console.log('CACHE_RECOVERY', JSON.stringify({ seen, recovered, afterRestart }));
 } finally {
   await h?.cleanup();
-  rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  try {
+    rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  } catch (error) {
+    // A transient Windows Chromium/antivirus lock must not hide the original failure.
+    console.warn('Could not remove the temporary model-test profile:', error);
+  }
 }
 
 // Playwright's offline setting does not always reach the extension's offscreen Worker.

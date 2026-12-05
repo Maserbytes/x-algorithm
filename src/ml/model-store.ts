@@ -80,8 +80,10 @@ export async function hasStoredWeight(asset: Asset) {
   return (await getStoredWeight(asset))?.size === asset.size;
 }
 
-export async function verifyStoredWeight(asset: Asset) {
-  const file = await getStoredWeight(asset);
+export async function verifyInstalledWeight(asset: Asset) {
+  // Verify the package copy before any older imported copy, matching Sieve load priority.
+  const bundled = asset.sha === SIEVE_Q8.sha ? await bundledSieveBytes() : undefined;
+  const file = bundled ?? await getStoredWeight(asset);
   if (!file) return false;
   await verifyWeight(asset, file);
   return true;

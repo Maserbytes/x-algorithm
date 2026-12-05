@@ -6,7 +6,7 @@
   --xa-text-secondary: #43596a;
   --xa-accent: #00658d;
   --xa-fill: #0087b6;
-  --xa-on-fill: #061a22;
+  --xa-on-fill: #fff;
   --xa-geo: #a32430;
   --xa-scroll: #63788a;
   color-scheme: light;
@@ -155,7 +155,7 @@ body {
   background: var(--xa-text-secondary);
   transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
 }
-.xa-switch.is-on .xa-switch-knob { transform: translateX(15px); background: #fff; }
+.xa-switch.is-on .xa-switch-knob { transform: translateX(15px); background: var(--xa-on-fill); }
 
 .xa-action {
   width: 100%;

@@ -103,8 +103,20 @@ export async function runContentScenarios(
         const affiliate = document.querySelector('[data-fixture-id="99509"]');
         return !affiliate || affiliate.hasAttribute('data-xa-hidden');
       });
+      // Track every write, not only the final snapshot: a ragebait change
+      // must not briefly reveal an independently AI-blocked card.
+      const aiHiddenChanges: string[] = [];
+      await h.page.exposeFunction('qaRecordAiHideChanges', (oldValues: string[]) => aiHiddenChanges.push(...oldValues));
+      await h.page.locator('[data-fixture-id="99501"]').evaluate(article => {
+        new MutationObserver(records => {
+          const previousHides = records.map(record => record.oldValue).filter((value): value is string => value !== null);
+          if (previousHides.length) void (window as any).qaRecordAiHideChanges(previousHides);
+        }).observe(article, { attributes: true, attributeFilter: ['data-xa-hidden'], attributeOldValue: true });
+      });
       await assertIndependent();
-      await h.setPreferences({ ...settings, ragebait: { ...ragebait, restrictionMode: 'full' } });
+      const reorder = <T extends object>(value: T): T => Object.fromEntries(Object.entries(value).reverse()) as T;
+      await h.setPreferences({ ...settings, filters: reorder(settings.filters),
+        country: reorder(settings.country), ragebait: { ...ragebait, restrictionMode: 'full' } });
       await showPost.waitFor({ state: 'detached' });
       assert.equal(await hidden('99504').count(), 1);
       await assertIndependent();
@@ -116,6 +128,7 @@ export async function runContentScenarios(
       await showPost.click();
       await hidden('99504').waitFor({ state: 'detached' });
       await assertIndependent();
+      assert.deepEqual(aiHiddenChanges, [], 'Ragebait changes never remove an independent AI hide');
       await h.setPreferences(settings);
       assert.equal((await h.sendExtMessage('xalg:set_content_feedback', { id: '99504', detector: 'ragebait', action: 'allow' })).ok, true);
       assert.equal((await h.sendExtMessage('xalg:set_content_feedback', { id: '99501', detector: 'ai', action: 'allow' })).ok, true);

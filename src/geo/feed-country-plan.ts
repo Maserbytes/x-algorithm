@@ -14,8 +14,13 @@ export function feedCountryIdentity(post: Pick<PostCandidate, 'authorHandle' | '
 }
 
 export function liveFilterSettings(value: UserPreferences): string {
+  // A storage change and the background broadcast can deliver the same rules
+  // with different key order. Treat them as one change, including nested prefs.
   return JSON.stringify([value.filterEnabled, value.filters, value.country, value.ragebait,
-    value.accountOverrides, value.strictExcludedTopics, value.topicPreferences, value.customInterests]);
+    value.accountOverrides, value.strictExcludedTopics, value.topicPreferences, value.customInterests],
+    (_key, item: unknown) => item && typeof item === 'object' && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+      : item);
 }
 
 export function feedContentSignature(post: PostCandidate): string {

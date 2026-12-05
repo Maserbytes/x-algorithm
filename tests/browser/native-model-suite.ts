@@ -33,6 +33,16 @@ try {
   for (const theme of ['Light', 'Dark'] as const) {
     await panel.emulateMedia({ colorScheme: theme === 'Light' ? 'dark' : 'light' });
     await themeButton(theme).click();
+    const contrast = await panel.evaluate(() => {
+      const style=getComputedStyle(document.documentElement);
+      const brightness=(hex:string)=>{
+        const v=hex.trim().slice(1); const r=v.length===3?[...v].map(c=>c+c):v.match(/../g)!;
+        return r.reduce((sum,n,i)=>{const c=parseInt(n,16)/255;const x=c<=.04045?c/12.92:((c+.055)/1.055)**2.4;return sum+x*[.2126,.7152,.0722][i]!},0);
+      };
+      const on=brightness(style.getPropertyValue('--xa-on-fill'));
+      return ['--xa-accent','--xa-fill'].map(name=>{const bg=brightness(style.getPropertyValue(name));return (Math.max(on,bg)+.05)/(Math.min(on,bg)+.05)});
+    });
+    assert.ok(contrast.every(ratio=>ratio>=3), 'Checked state and active toggle contrast: '+JSON.stringify({theme,contrast}));
     for (const name of ['Feed', 'Countries', 'Filters', 'Blocked', 'Ranking', 'More']) {
       await panel.getByRole('button', { name, exact: true }).click();
       const layout = await panel.locator('html').evaluate(node => ({
@@ -90,6 +100,11 @@ try {
   assert.equal(await sieve.getByRole('button', { name: 'Install', exact: true }).count(), 0);
   assert.equal(await sieve.getByText('Recommended', { exact: true }).count(), privateSieve ? 1 : 0);
   await ensureAdvancedOpen();
+  if (privateSieve) {
+    await panel.getByRole('button', { name: 'Verify installed Sieve checksum' }).click();
+    await panel.getByText('Sieve QUInt8 SHA-256 verified.', { exact: true }).waitFor();
+    console.log('PASS checksum control verifies bundled Sieve on a fresh install');
+  }
   for (const alternative of [textAlternative, imageAlternative]) {
     await alternative.getByRole('button', { name: 'Install', exact: true }).waitFor();
     assert.equal(await alternative.getByRole('button', { name: 'Remove', exact: true }).count(), 0);

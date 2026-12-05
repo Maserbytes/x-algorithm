@@ -1367,7 +1367,7 @@ function applyPreferences(next: UserPreferences): void {
   enabled = next.filterEnabled;
   l1Cache.setProtectedCountry(next.country);
   l0Cache.recompute(next.country, l1Cache);
-  prefsRevision++;
+  if (refilter) prefsRevision++;
   filterConfig = extractPreRenderConfig(next, prefsRevision);
   diagnostics.setEnabled(Boolean(next.engine?.diagnosticsEnabled));
 

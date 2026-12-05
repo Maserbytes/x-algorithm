@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HOSTS = ['https://twitter.com/*', 'https://x.com/*'];
-const BASE_PERMISSIONS = ['alarms', 'scripting', 'storage', 'unlimitedStorage'];
+const BASE_PERMISSIONS = ['alarms', 'storage', 'unlimitedStorage'];
 const NO_WEIGHT_FILE = /\.(?:onnx|safetensors|gguf|pt|pth|tflite|litertlm)$/i;
 
 function filesAt(dir, prefix = '') {

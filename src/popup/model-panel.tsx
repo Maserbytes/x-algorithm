@@ -3,7 +3,7 @@ import type { UserPreferences } from '../types/domain';
 import { selectedAiImageModel, selectedAiTextModel } from '../ml/ai-content';
 import { MODEL_CATALOG, type InstallableModel, type ModelId } from '../ml/model-catalog';
 import { importModel, type ModelCommand, type ModelReply, type ModelSnapshot } from '../ml/model-manager';
-import { verifyStoredWeight, SIEVE_Q8 } from '../ml/model-store';
+import { verifyInstalledWeight, SIEVE_Q8 } from '../ml/model-store';
 
 const catalog: Record<ModelId, InstallableModel> = MODEL_CATALOG;
 const ids = Object.keys(catalog) as ModelId[];
@@ -145,7 +145,7 @@ export function ModelPanel({ prefs, commit, advanced }: {
       <p class="xa-note"><a class="xa-link" href="https://github.com/Phineas1500/sieve-ai-image-detector/releases/tag/v0.14.0" target="_blank" rel="noreferrer">Sieve FP16 upstream release</a></p>
       <button class="xa-action" type="button" disabled={busy || running} onClick={() => {
         setBusy(true);
-        void verifyStoredWeight(SIEVE_Q8).then((verified) => setDiagnostic(verified ? 'Sieve QUInt8 SHA-256 verified.' : 'Sieve QUInt8 is not installed.'),
+        void verifyInstalledWeight(SIEVE_Q8).then((verified) => setDiagnostic(verified ? 'Sieve QUInt8 SHA-256 verified.' : 'Sieve QUInt8 is not installed.'),
           () => setDiagnostic('Sieve QUInt8 failed verification. Import the pinned file again.')).finally(() => setBusy(false));
       }}>Verify installed Sieve checksum</button>
       {diagnostic && <p class="xa-row-desc" role="status">{diagnostic}</p>}
