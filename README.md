@@ -1,5 +1,7 @@
 # FeedSculpt
 
+<img src="./public/icons/icon128.png" width="96" alt="FeedSculpt logo">
+
 **Your feed. Your rules.**
 
 FeedSculpt (formerly X Algorithm) is a standalone Manifest V3 browser extension that filters the posts in X's own **For You** and **Following** timelines using a local recommendation engine. It does not build a second timeline. The main control is one **On/Off** switch; advanced settings are optional.

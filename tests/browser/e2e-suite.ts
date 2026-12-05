@@ -1175,7 +1175,33 @@ await runTest('Ragebait popup and six tabs fit desktop and Android package width
             box.right <= window.innerWidth && box.left >= 0);
         }), 'All tabs should be the same height on one line');
       }
-      await h.page.getByText('Country checks:', { exact: false }).first().waitFor();
+      assert.equal(await h.page.locator('.xa-popup-logo').evaluate(async (logo: HTMLImageElement) => {
+        await logo.decode();
+        return logo.naturalWidth;
+      }), 128);
+      const dashboard = await h.context.newPage();
+      try {
+        await dashboard.goto('chrome-extension://' + h.extensionId + '/dashboard.html');
+        const mark = dashboard.locator('img.xa-brand-mark');
+        await mark.waitFor();
+        assert.equal(await mark.evaluate(async (logo: HTMLImageElement) => {
+          await logo.decode();
+          return logo.naturalWidth;
+        }), 128);
+      } finally {
+        await dashboard.close();
+      }
+      const diagnostics = h.page.locator('summary').filter({ hasText: /^Diagnostics$/ });
+      const countryStatus = h.page.getByText('Country checks:', { exact: false });
+      const resetNote = h.page.getByText('resets when you reload or switch feeds', { exact: false });
+      assert.equal(await countryStatus.isVisible(), false);
+      assert.equal(await resetNote.isVisible(), false);
+      await diagnostics.click();
+      await countryStatus.waitFor();
+      await resetNote.waitFor();
+      assert.equal(await h.page.getByRole('button', { name: 'Record 40-second trace' }).count(), 0, 'Trace still requires an eligible feed and preference');
+      await diagnostics.click();
+      assert.equal(await countryStatus.isVisible(), false);
       await h.page.getByRole('switch', { name: 'Filter my feed' }).waitFor();
       await h.page.locator('[aria-label="Current X feed statistics"]').waitFor();
       await h.page.getByRole('button', { name: 'Re-rank now' }).waitFor();

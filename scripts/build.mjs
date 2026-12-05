@@ -1,114 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { build } from 'vite';
 import preact from '@preact/preset-vite';
 
 const root = path.resolve(import.meta.dirname, '..');
 const distDir = path.join(root, 'dist');
 const androidDistDir = path.join(root, 'dist-edge-android');
-
-function crc32(buf) {
-  let c = -1;
-  for (let i = 0; i < buf.length; i++) {
-    c = (c >>> 8) ^ crcTable[(c ^ buf[i]) & 0xff];
-  }
-  return (c ^ -1) >>> 0;
-}
-const crcTable = new Uint32Array(256);
-for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  crcTable[n] = c;
-}
-
-function pngChunk(type, data) {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const name = Buffer.from(type, 'ascii');
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(Buffer.concat([name, data])), 0);
-  return Buffer.concat([len, name, data, crc]);
-}
-
-function generateCrispIconPng(size) {
-  const raw = Buffer.alloc(size * (1 + size * 4));
-  const cx = (size - 1) / 2;
-  const cy = (size - 1) / 2;
-  const rCorner = size * 0.22;
-
-  for (let y = 0; y < size; y++) {
-    const rowStart = y * (1 + size * 4);
-    raw[rowStart] = 0; // filter none
-    for (let x = 0; x < size; x++) {
-      const px = rowStart + 1 + x * 4;
-      // Rounded square mask
-      const dx = Math.max(0, Math.abs(x - cx) - (size / 2 - rCorner));
-      const dy = Math.max(0, Math.abs(y - cy) - (size / 2 - rCorner));
-      const inRounded = dx * dx + dy * dy <= rCorner * rCorner;
-
-      if (!inRounded) {
-        raw[px] = 0;
-        raw[px + 1] = 0;
-        raw[px + 2] = 0;
-        raw[px + 3] = 0;
-        continue;
-      }
-
-      // Draw crisp geometric X + signal slider node accent in #1D9BF0
-      const nx = (x - cx) / (size * 0.34);
-      const ny = (y - cy) / (size * 0.34);
-      const dDiag1 = Math.abs(nx - ny);
-      const dDiag2 = Math.abs(nx + ny);
-      const inBox = Math.abs(nx) <= 0.88 && Math.abs(ny) <= 0.88;
-      const stroke = size <= 16 ? 0.28 : 0.22;
-      const isX = inBox && (dDiag1 < stroke || dDiag2 < stroke);
-
-      // Signal dot on right arm
-      const dotDx = x - size * 0.72;
-      const dotDy = y - size * 0.28;
-      const isAccentDot = dotDx * dotDx + dotDy * dotDy <= (size * 0.11) ** 2;
-
-      if (isAccentDot) {
-        raw[px] = 29;
-        raw[px + 1] = 155;
-        raw[px + 2] = 240;
-        raw[px + 3] = 255;
-      } else if (isX) {
-        raw[px] = 231;
-        raw[px + 1] = 233;
-        raw[px + 2] = 234;
-        raw[px + 3] = 255;
-      } else {
-        raw[px] = 15;
-        raw[px + 1] = 20;
-        raw[px + 2] = 25;
-        raw[px + 3] = 255;
-      }
-    }
-  }
-
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(size, 0);
-  ihdr.writeUInt32BE(size, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
-  const idat = zlib.deflateSync(raw);
-  return Buffer.concat([
-    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-    pngChunk('IHDR', ihdr),
-    pngChunk('IDAT', idat),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
-}
-
-function ensureIcons() {
-  const iconsDir = path.join(root, 'public', 'icons');
-  fs.mkdirSync(iconsDir, { recursive: true });
-  for (const size of [16, 48, 128]) {
-    fs.writeFileSync(path.join(iconsDir, `icon${size}.png`), generateCrispIconPng(size));
-  }
-}
 
 function copyOrtAssets(targetDist) {
   const ortSrc = path.join(root, 'node_modules', 'onnxruntime-web', 'dist');
@@ -133,7 +30,6 @@ function copyOrtAssets(targetDist) {
 }
 
 async function runBuild() {
-  ensureIcons();
   fs.rmSync(distDir, { recursive: true, force: true });
   fs.rmSync(androidDistDir, { recursive: true, force: true });
 

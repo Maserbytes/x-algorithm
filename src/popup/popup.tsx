@@ -474,7 +474,7 @@ function PopupApp() {
     <div class="xa-popup">
       <div class="xa-popup-head">
         <div class="xa-popup-brand">
-          <span class="xa-popup-logo">X</span>
+          <img class="xa-popup-logo" src={chrome.runtime.getURL('icons/icon128.png')} alt="" />
           <div>
             <div class="xa-popup-title">FeedSculpt</div>
             <div class="xa-popup-sub">Your feed. Your rules.</div>
@@ -517,37 +517,39 @@ function PopupApp() {
                 {!prefs.filterEnabled ? 'Reload feed to restore pre-filtered posts' : 'Refresh feed to show verified posts'}
               </button>
             )}
-            <div class="xa-feed-meta">
-              <p class="xa-note">Country checks: {formatCountryCheckStatus(prefs, lookupStatus, tabFeed?.status.strict)}</p>
-              <p class="xa-note">Current feed in this X tab · resets when you reload or switch feeds</p>
-            </div>
             <div class="xa-stats" aria-label="Current X feed statistics">
               <div><b>{tabFeed?.status.onFeed ? tabFeed.status.analyzed : '-'}</b><span>Analyzed</span></div>
               <div><b>{tabFeed?.status.onFeed ? tabFeed.status.kept : '-'}</b><span>Kept</span></div>
               <div><b>{tabFeed?.status.onFeed ? tabFeed.status.hidden : '-'}</b><span>Hidden</span></div>
             </div>
             {!tabFeed?.status.onFeed && <p class="xa-note">Open an X feed to see these counts. The Blocked tab shows historical records.</p>}
-            {prefs.engine.diagnosticsEnabled && tabFeed?.status.onFeed && <details>
-              <summary class="xa-subhead">Timeline stability diagnostics</summary>
-              <button type="button" class="xa-action" disabled={tabFeed.status.trace?.active}
-                onClick={() => void chrome.tabs.sendMessage(tabFeed.tabId, { type: 'xalg:start_timeline_trace' })
-                  .then((result) => setStatus(result?.ok ? 'Recording for 40 seconds. Return to X now.' : 'Could not start timeline trace'))
-                  .catch(() => setStatus('Could not start timeline trace'))}>
-                Record 40-second trace
-              </button>
-              {tabFeed.status.trace && <p class="xa-note">
-                {tabFeed.status.trace.active ? 'Recording' : 'Recorded'} {Math.round(tabFeed.status.trace.ms / 1000)}s ·
-                {' '}frames {tabFeed.status.trace.frames} · slow {tabFeed.status.trace.slowFrames} ·
-                {' '}inserted {tabFeed.status.trace.inserted} · removed {tabFeed.status.trace.removed} ·
-                {' '}recycled {tabFeed.status.trace.recycled} · visibility changes {tabFeed.status.trace.visibilityChanges} ·
-                {' '}same-post reversals {tabFeed.status.trace.reversals} · scroll reversals {tabFeed.status.trace.scrollReversals} ·
-                {' '}layout shifts {tabFeed.status.trace.layoutShifts} · stationary shifts {tabFeed.status.trace.stationaryLayoutShifts} ·
-                {' '}mutation batches {tabFeed.status.trace.mutationBatches}
-              </p>}
-              {Object.entries(tabFeed.status.trace?.reversalPaths ?? {}).map(([path, count]) =>
-                <p key={path} class="xa-note">{path}: {count}</p>
-              )}
-            </details>}
+            <details class="xa-feed-diagnostics">
+              <summary class="xa-subhead">Diagnostics</summary>
+              <div class="xa-feed-meta">
+                <p class="xa-note">Country checks: {formatCountryCheckStatus(prefs, lookupStatus, tabFeed?.status.strict)}</p>
+                <p class="xa-note">Current feed in this X tab · resets when you reload or switch feeds</p>
+              </div>
+              {prefs.engine.diagnosticsEnabled && tabFeed?.status.onFeed && <>
+                <button type="button" class="xa-action" disabled={tabFeed.status.trace?.active}
+                  onClick={() => void chrome.tabs.sendMessage(tabFeed.tabId, { type: 'xalg:start_timeline_trace' })
+                    .then((result) => setStatus(result?.ok ? 'Recording for 40 seconds. Return to X now.' : 'Could not start timeline trace'))
+                    .catch(() => setStatus('Could not start timeline trace'))}>
+                  Record 40-second trace
+                </button>
+                {tabFeed.status.trace && <p class="xa-note">
+                  {tabFeed.status.trace.active ? 'Recording' : 'Recorded'} {Math.round(tabFeed.status.trace.ms / 1000)}s ·
+                  {' '}frames {tabFeed.status.trace.frames} · slow {tabFeed.status.trace.slowFrames} ·
+                  {' '}inserted {tabFeed.status.trace.inserted} · removed {tabFeed.status.trace.removed} ·
+                  {' '}recycled {tabFeed.status.trace.recycled} · visibility changes {tabFeed.status.trace.visibilityChanges} ·
+                  {' '}same-post reversals {tabFeed.status.trace.reversals} · scroll reversals {tabFeed.status.trace.scrollReversals} ·
+                  {' '}layout shifts {tabFeed.status.trace.layoutShifts} · stationary shifts {tabFeed.status.trace.stationaryLayoutShifts} ·
+                  {' '}mutation batches {tabFeed.status.trace.mutationBatches}
+                </p>}
+                {Object.entries(tabFeed.status.trace?.reversalPaths ?? {}).map(([path, count]) =>
+                  <p key={path} class="xa-note">{path}: {count}</p>
+                )}
+              </>}
+            </details>
             <button
               type="button"
               class="xa-action"

@@ -6,6 +6,12 @@ FeedSculpt is the new user-facing name for X Algorithm. Keep the GitHub reposito
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Feed popup cleanup and finalized logo - December 5, 2026
+
+Moved Country checks and the statistics reset note into collapsed-by-default Diagnostics. The trace UI retains its existing preference and active-feed requirements. Left the filter toggle, Analyzed/Kept/Hidden and Re-rank in the main Feed view. Replaced the provisional X artwork with the supplied finalized FeedSculpt logo, retaining the exact original at assets/branding/feedsculpt.png and packaging the three resized Chrome/Edge icon assets. Popup, dashboard, README and toolbar use the new artwork. The build no longer overwrites the checked-in icons.
+
+Verified the installed Chrome toolbar and signed-in Feed popup. The collapsed 380 px view displayed 38 analyzed / 11 kept / 27 hidden without the two notes. Expanding Diagnostics showed both notices and Record 40-second trace. The toolbar displayed the new icon. Both package contracts, typecheck and the packaged browser scenario passed, including logo loading in the popup/dashboard and disclosure behavior at desktop/mobile widths. Installed manifest, service worker, timeline and bridge script hashes match the previous build; preferences and models were not modified.
+
 ### FeedSculpt branding and installed-build check - December 5, 2026
 
 Renamed the popup, dashboard, manifest, user-facing text, active docs and developer ZIP filenames to FeedSculpt. The previous commit separately removed Freeze. The browser title and toolbar action still use the original tagline; package comparison found the same icon bytes and unchanged manifest fields apart from names and the toolbar title. The GitHub repository, extension ID, unpacked path, storage keys, and model/cache namespaces are unchanged.

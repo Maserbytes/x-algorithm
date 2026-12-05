@@ -236,7 +236,7 @@ function DashboardApp() {
     <div class="xa-dash-shell">
       <aside class="xa-dash-sidebar">
         <div class="xa-brand-lockup">
-          <div class="xa-brand-mark">X</div>
+          <img class="xa-brand-mark" src={chrome.runtime.getURL('icons/icon128.png')} alt="" />
           <div>
             <div style={{ fontWeight: 800, fontSize: '15px' }}>FeedSculpt</div>
             <div class="xa-field-desc">Your feed. Your rules.</div>
