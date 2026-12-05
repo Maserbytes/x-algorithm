@@ -4,6 +4,14 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Final validation checkpoint
+
+The integration branch includes 09f58d1, the reviewed Sieve Auto precheck adapted from Dot's 3dc0b25. Both Sieve modes reuse the prepared-image path. The unchanged runtime source passed 123 tests with one optional test skipped, typecheck, builds and both package contracts. The development ZIPs are in release under the 1.3.0 desktop and Edge Android names. Keep WASM single-threaded and Sieve Auto, ModernBERT and Potion opt-in.
+
+Chrome showed On before testing. The authenticated session compared the disabled control, protected stable 2e7630e and the integrated candidate. It then ran a 15-minute 30-second soak with the existing filters across Search, Media, Following, For You and a profile. The original enabled state and stored settings were preserved and the verified candidate restored at dist. Local Chrome mixed-model replay also verified all 512 known-country cases under four pending real neural jobs. [Final release validation](FINAL-RELEASE-VALIDATION.md) records the performance, transient extension-renderer commit peak and recovery, accuracy, release package hashes and coverage limits. Raw browser and process evidence stays in the ignored research/final directory.
+
+Resume with hardware WebGPU and physical Edge Android only when those environments are available. For the remaining low-memory risk, repeat the mixed-mode pressure trial with memory attribution to the installed extension renderer and matched inputs. Keep the existing release gates until those measurements and independently labeled live checks are available.
+
 ### Final integration progress
 
 The completed Blocked Posts source was committed in f6f8feb. [Final semantic validation](FINAL-SEMANTIC-VALIDATION.md) compared corroborated Potion candidates with the current classifiers. The added held-out and toxicity-proxy evidence did not support deploying new semantic moderation or strict-topic exclusions.
