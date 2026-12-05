@@ -12,6 +12,12 @@ Feed statistics reflect a single feed in the current document. A post ID contrib
 
 Verification: typecheck, 35 targeted tests, both package contracts, and a browser fixture covering Fetch and XHR, automatic no-op response, manual refresh, pagination, reload, unique counts, and an excluded-country control passed. Both development ZIPs are suffixed freeze-stats. A separate headless scrolling comparison used identical synthetic posts with the extension absent, base Freeze Off/On, and candidate Freeze Off/On. The base Freeze On marked 32 cards frozen and reduced observed scroll depth from 5,600 to 2,960 pixels. The candidate marked zero cards frozen and matched 5,600 pixels with Freeze Off or On. This reproduces and removes a concrete blank-section mechanism, not the intermittent signed-in flicker. No live scroll or extension-disabled live trace is claimed in this checkpoint.
 
+#### Signed-in Chrome smoke check - December 5, 2026
+
+Installed 607e94f in place under the existing unpacked extension identity and left it enabled. The signed-in For You popup displayed 38 analyzed / 24 kept / 14 hidden; after changing routes and reopening it, it displayed 6 / 5 / 1 for the restarted feed scope. Smooth checks were ready, and the existing Sieve QUInt8 model still showed its verified stored checksum. No extension preferences, account settings, or models were changed.
+
+With Freeze Off and the diagnostic popup open, a 20-second stationary sample counted 1,103 frames, seven slow frames, and zero insertions, removals, recycled cards, visibility changes, same-post reversals, or layout shifts. A separate native scroll changed the feed offset by 120 pixels, but was not within a usable diagnostic window. Desktop input checks rejected steps when the live tab changed between observation and input, precluding a matched continuous scroll trace. This is not live proof about intermittent flicker, Freeze On, automatic vs. manual refresh, feed restoration, or an extension-disabled control. Those remain open; the preceding fixture results are unchanged. Only aggregate measurements are recorded here.
+
 ### Popup-only timeline controls
 
 Removed the injected On/Off counter and status pill from X; kept the popup's feed toggle, overall Hidden statistic, current-tab hidden count, and location status on Feed and Countries. The popup still offers reload when disabling filtering leaves pre-filtered posts to recover or Strict has verified posts ready. Location scheduling, filtering and neural inference behavior were not changed. In-place reveal buttons are unchanged.
