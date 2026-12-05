@@ -4,6 +4,14 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Signed-in follow-up for 538eef4
+
+The corrected build loaded under the original extension identity and remained installed and enabled for manual testing. No preferences, model imports or account settings were changed. The installed Sieve QUInt8 file still verified in the popup.
+
+Two historical rows for an account with an uncertain Ukraine label and five for an account with an uncertain Africa label retained their original reason and location. All seven displayed a separate current result of “Not blocked by current location rules” and the platform accuracy warning. The same signed-in For You run produced new South Asia blocks, which the updated history also showed as still blocked under current rules. A new live TMR inference scored 0.9852 against 0.98 and produced a text block. After image-heavy Search, the extension reported two completed Sieve QUInt8 image inferences. This is not a newly confirmed above-threshold image hide or an independently labeled accuracy result.
+
+For You advanced through multiple viewports, including one measured jump of over 5,000 pixels. The tooling sampled visible states; it did not record a continuous frame trace or prove the absence of brief oscillations on live X. The automated repeated-rescan regression remains the direct visibility-mutation check. The temporary tabs were closed and the previous X tab reselected. No additional runtime changes or package rebuilds were needed.
+
 ### Filter recovery checkpoint · December 5, 2026
 
 Recovered Codex's 12 unfinished source and test files in a separate, recoverable local checkpoint. Kept its model diagnostics, quoted-text handling, Blocked Posts search and timeline changes. The live and stateless location paths now both let uncertain, nonexcluded evidence pass under Smooth / Leave them alone. Strict retains its confirmation policy; known direct, regional and overlapping exclusions still take priority. The historical audit keeps the original reason and location, separates current cached evidence, and shows the actual current location-policy outcome for the recorded numeric account identity. It does not rewrite old events.
