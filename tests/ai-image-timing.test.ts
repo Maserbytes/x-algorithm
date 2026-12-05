@@ -391,7 +391,8 @@ it('uses independent FP16 and Q8 caches and writes recovered scores under Q8', a
   f.loadSieve.mockResolvedValue({
     backendStatus: () => ({ backend }),
     dispose: f.sieveDispose,
-    classify: vi.fn(async () => {
+    classify: vi.fn(async () => { throw new Error('prepared photo was decoded again'); }),
+    classifyPrepared: vi.fn(async () => {
       backend = 'wasm-q8';
       return [{ label: 'artificial', score: 0.30 }];
     }),
@@ -402,7 +403,7 @@ it('uses independent FP16 and Q8 caches and writes recovered scores under Q8', a
   expect(f.write).toHaveBeenCalledExactlyOnceWith(new Map([[q8, 0.30]]));
 });
 
-it('checks cold QUInt8 image quality before eviction and does not initialize for an abstention', async () => {
+it.each(['sieve-q8', 'sieve-auto'] as const)('checks cold %s image quality before eviction and does not initialize for an abstention', async (model) => {
   const { detectAiBatch, residentAiModel } = await fixture();
   f.prepareSieve.mockImplementationOnce(async (_url, _obsolete, load, _signal, trace) => {
     f.clock += 17;
@@ -411,8 +412,9 @@ it('checks cold QUInt8 image quality before eviction and does not initialize for
     return 'abstained';
   });
   await detectAiBatch('text', [{ id: 'text', values: ['a text input'] }], () => false);
+  const beforeModelLoad = vi.fn().mockResolvedValue(undefined);
   const result = await detectAiBatch(
-    'image', [{ id: 'image', values: [url] }], () => false, undefined, undefined, undefined, 'sieve-q8', true,
+    'image', [{ id: 'image', values: [url] }], () => false, undefined, undefined, beforeModelLoad, model, true,
   );
   expect(result).toMatchObject({
     outcomes: [{ id: 'image', outcome: 'abstained' }],
@@ -422,4 +424,6 @@ it('checks cold QUInt8 image quality before eviction and does not initialize for
   expect(residentAiModel()).toBe('legacy');
   expect(f.classify.dispose).not.toHaveBeenCalled();
   expect(f.loadSieve).not.toHaveBeenCalled();
+  expect(beforeModelLoad).not.toHaveBeenCalled();
+  expect(f.write).toHaveBeenLastCalledWith(new Map());
 });
