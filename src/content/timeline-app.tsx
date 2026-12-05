@@ -2,7 +2,7 @@ import { beginTimelineTrace } from '../diagnostics/timeline-trace';
 import { FeedSessionStats } from './feed-session';
 import { createMediaGridController, isSearchMediaGrid } from './search-media-grid';
 /**
- * X Algorithm v1.3.0 — Lightweight DOM companion layer.
+ * FeedSculpt v1.3.0 — Lightweight DOM companion layer.
  *
  * Country filtering happens pre-render in x-bridge.ts using the hydrated L1 cache.
  * This content script hydrates L1 at document_start, scopes a minimal observer to the
@@ -636,7 +636,7 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
   domHiddenPostIds.add(verdict.id);
   if (domHiddenPostIds.size > 5000) domHiddenPostIds.delete(domHiddenPostIds.values().next().value!);
   article.toggleAttribute(LOCATION_HIDDEN, verdict.category === 'country');
-  const label = reason || 'Hidden by X Algorithm';
+  const label = reason || 'Hidden by FeedSculpt';
   if (article.getAttribute('data-xa-reason') !== label) article.setAttribute('data-xa-reason', label);
   if (verdict.collapseReason && !previous?.matches('.xa-reveal')) {
     const reveal = document.createElement('button');

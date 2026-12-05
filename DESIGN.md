@@ -1,4 +1,4 @@
-# Design System — X Algorithm
+# Design System — FeedSculpt
 
 ## Visual World & Mode
 

@@ -1,8 +1,8 @@
-# X Algorithm v1.3.0 — Architecture Guide
+# FeedSculpt v1.3.0 — Architecture Guide
 
 ## Overview
 
-X Algorithm v1.3.0 replaces post-render CSS/DOM country gating with a **cache-first pre-render network filtering pipeline** paired with an independent **L0/L1/L2/L3 country metadata subsystem** and a **narrowly scoped DOM companion layer**.
+FeedSculpt v1.3.0 replaces post-render CSS/DOM country gating with a **cache-first pre-render network filtering pipeline** paired with an independent **L0/L1/L2/L3 country metadata subsystem** and a **narrowly scoped DOM companion layer**.
 
 ```
 X native request (fetch / XHR)

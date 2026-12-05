@@ -215,7 +215,7 @@ function DashboardApp() {
   if (!prefs) {
     return (
       <div style={{ padding: '40px', textAlign: 'center', color: 'var(--xa-text-secondary)' }}>
-        Loading X Algorithm workspace...
+        Loading FeedSculpt workspace...
       </div>
     );
   }
@@ -238,7 +238,7 @@ function DashboardApp() {
         <div class="xa-brand-lockup">
           <div class="xa-brand-mark">X</div>
           <div>
-            <div style={{ fontWeight: 800, fontSize: '15px' }}>X Algorithm</div>
+            <div style={{ fontWeight: 800, fontSize: '15px' }}>FeedSculpt</div>
             <div class="xa-field-desc">Your feed. Your rules.</div>
           </div>
         </div>
@@ -1430,7 +1430,7 @@ function DashboardApp() {
                         const custom: AlgorithmPreset = {
                           id: `custom_${Date.now().toString(36)}`,
                           name: presetName.trim() || 'My Algorithm',
-                          description: presetDesc.trim() || 'Custom X Algorithm setup',
+                          description: presetDesc.trim() || 'Custom FeedSculpt setup',
                           builtin: false,
                           createdAt: Date.now(),
                           updatedAt: Date.now(),
@@ -1450,7 +1450,7 @@ function DashboardApp() {
                       class="xa-btn"
                       onClick={async () => {
                         const res = await sendBg<any>('xalg:export_code', {
-                          name: presetName || 'Shared X Algorithm',
+                          name: presetName || 'Shared FeedSculpt',
                           description: presetDesc,
                         });
                         if (res?.ok) setShareCode(res.code);

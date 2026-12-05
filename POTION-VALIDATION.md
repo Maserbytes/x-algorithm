@@ -1,6 +1,6 @@
 # Potion Base 8M validation
 
-Potion is an opt-in backend for positive custom interests in X Algorithm's ranked preview. In More, import the pinned model.onnx and tokenizer.json together, select Potion and use Balanced or Maximum. The bundled encoder remains the default. The extension verifies the files and stores them privately via its existing OPFS or Cache Storage path.
+Potion is an opt-in backend for positive custom interests in FeedSculpt's ranked preview. In More, import the pinned model.onnx and tokenizer.json together, select Potion and use Balanced or Maximum. The bundled encoder remains the default. The extension verifies the files and stores them privately via its existing OPFS or Cache Storage path.
 
 - Upstream MIT revision bf8b056651a2c21b8d2565580b8569da283cab23. [Model card](https://huggingface.co/minishlab/potion-base-8M) · [Pinned LFS metadata](https://huggingface.co/api/models/minishlab/potion-base-8M/tree/bf8b056651a2c21b8d2565580b8569da283cab23/onnx?expand=true)
 - model.onnx, 30,240,854 bytes, SHA-256 da4c828fe012ec97f053278f363645b52c3815ec9a1d13d695ac901398c10f2e. This matches pinned LFS and differs from the supplied digest.

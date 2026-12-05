@@ -119,5 +119,5 @@ for (const [dir, label] of [
 ]) {
   const source = path.join(root, dir);
   if (!fs.existsSync(source)) throw new Error(`Missing ${dir}. Run npm run build first.`);
-  writeZip(source, path.join(releaseDir, `x-algorithm-${version}-${label}.zip`));
+  writeZip(source, path.join(releaseDir, `feedsculpt-${version}-${label}.zip`));
 }

@@ -1,4 +1,8 @@
-# Release notes
+# FeedSculpt release notes
+
+## FeedSculpt rebrand - 2026-12-05
+
+X Algorithm is now **FeedSculpt**. The tagline, icon, theme, installed identity, and local data are unchanged. New packages start with `feedsculpt-`; the repository name stays the same. Older entries below retain their historical names.
 
 ## Content filtering update — 2026-12-03
 

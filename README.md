@@ -1,8 +1,8 @@
-# X Algorithm
+# FeedSculpt
 
 **Your feed. Your rules.**
 
-X Algorithm is a standalone Manifest V3 browser extension that filters the posts in X's own **For You** and **Following** timelines using a local recommendation engine. It does not build a second timeline. The main control is one **On/Off** switch; advanced settings are optional.
+FeedSculpt (formerly X Algorithm) is a standalone Manifest V3 browser extension that filters the posts in X's own **For You** and **Following** timelines using a local recommendation engine. It does not build a second timeline. The main control is one **On/Off** switch; advanced settings are optional.
 
 No backend, no subscription, no paid API, and no dependency on X Analytics, X Pulse, X Bond Score, or any other extension.
 
@@ -24,13 +24,13 @@ The engine is the same local stack as before — semantic encoder, 11-category r
 ### Chrome / Microsoft Edge (desktop)
 
 1. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
-2. Click **Load unpacked** and select `dist/` (or extract `x-algorithm-<version>-chrome-edge-desktop.zip`).
+2. Click **Load unpacked** and select `dist/` (or extract `feedsculpt-<version>-chrome-edge-desktop.zip`).
 3. Sign in to X and open `https://x.com/home`.
 4. Open the extension from the browser toolbar. **Filter my feed** starts on by default.
 
 ### Microsoft Edge on Android
 
-Use `dist-edge-android/` (or `x-algorithm-<version>-edge-android.zip`). This variant removes the desktop-only `offscreen` permission and uses the bundled zero-download local engine. Edge Stable does not expose a "Load unpacked" UI, so sideloading requires a developer or enterprise channel; Android support is best-effort.
+Use `dist-edge-android/` (or `feedsculpt-<version>-edge-android.zip`). This variant removes the desktop-only `offscreen` permission and uses the bundled zero-download local engine. Edge Stable does not expose a "Load unpacked" UI, so sideloading requires a developer or enterprise channel; Android support is best-effort.
 
 ### Build from source
 
@@ -48,7 +48,7 @@ npm run package
 
 - `npm run build` writes `dist/` and `dist-edge-android/`.
 - `npm run package` writes ZIP archives to `release/`.
-- After rebuilding, click **Reload** on the extension card in `chrome://extensions`. Keep the unpacked path unchanged so local data survives updates.
+- After rebuilding, click **Reload** on the extension card in `chrome://extensions`. If upgrading from X Algorithm, update the existing unpacked folder in place rather than installing a second copy. Keeping that folder preserves your settings, models, and cached data. Refresh open X tabs after the update.
 
 ---
 

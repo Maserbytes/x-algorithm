@@ -1,8 +1,16 @@
-# X Algorithm engineering handoff · 4 December 2026
+# FeedSculpt engineering handoff · 4 December 2026
 
 ## Resume here
 
+FeedSculpt is the new user-facing name for X Algorithm. Keep the GitHub repository, unpacked install path, extension identity, and local storage identifiers unchanged.
+
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
+
+### FeedSculpt branding and installed-build check - December 5, 2026
+
+Renamed the popup, dashboard, manifest, user-facing text, active docs and developer ZIP filenames to FeedSculpt. The previous commit separately removed Freeze. The browser title and toolbar action still use the original tagline; package comparison found the same icon bytes and unchanged manifest fields apart from names and the toolbar title. The GitHub repository, extension ID, unpacked path, storage keys, and model/cache namespaces are unchanged.
+
+Rebuilt both 44-file ZIPs as feedsculpt-1.3.0-chrome-edge-desktop.zip and feedsculpt-1.3.0-edge-android.zip. Typecheck and both browser scenarios passed, including an old profile with Freeze enabled, background/manual requests, pagination, pre-render country exclusion, deduplicated counts, and all six popup tabs at mobile widths. Upgraded the existing enabled Chrome extension in place. The real 380 px toolbar popup on a fresh signed-in For You tab displayed FeedSculpt, Filter my feed, Smooth checks ready, 36 analyzed / 12 kept / 24 hidden and Re-rank, with no Freeze or restore controls. More still reported the previously installed, selected Sieve QUInt8 model as checksum-verified. Live scroll and Show posts inputs were refused when the page context changed; only the feed load and stationary trace were verified live, with zero same-post reversals in the stationary sample. Scroll, refresh and pagination are covered by the controlled tests, not claimed as a live soak.
 
 ### Freeze Timeline retirement - December 5, 2026
 

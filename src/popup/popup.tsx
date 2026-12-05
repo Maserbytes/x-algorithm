@@ -476,7 +476,7 @@ function PopupApp() {
         <div class="xa-popup-brand">
           <span class="xa-popup-logo">X</span>
           <div>
-            <div class="xa-popup-title">X Algorithm</div>
+            <div class="xa-popup-title">FeedSculpt</div>
             <div class="xa-popup-sub">Your feed. Your rules.</div>
           </div>
         </div>

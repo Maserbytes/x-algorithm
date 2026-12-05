@@ -16,15 +16,15 @@ Twitter/X users on desktop Chrome, desktop Microsoft Edge, and Microsoft Edge on
 
 ## Product Purpose
 
-X Algorithm is a standalone Manifest V3 browser extension that quietly filters the posts in X's own **For You** and **Following** timelines using an on-device recommendation engine. It does not create a separate timeline or ask users to manage dozens of controls: the primary interaction is a single **On/Off** switch. All classification, filtering, scoring, and learning run locally.
+FeedSculpt is a standalone Manifest V3 browser extension that quietly filters the posts in X's own **For You** and **Following** timelines using an on-device recommendation engine. It does not create a separate timeline or ask users to manage dozens of controls: the primary interaction is a single **On/Off** switch. All classification, filtering, scoring, and learning run locally.
 
 ## Positioning
 
-Unlike keyword-muting scripts, X Algorithm runs a complete local candidate pool, semantic encoder, topic classifier, multi-category ragebait discriminator, country metadata cache, and adaptive learner — but applies the result directly to the feed X already renders. Advanced controls remain available in an optional dashboard for users who want them.
+Unlike keyword-muting scripts, FeedSculpt runs a complete local candidate pool, semantic encoder, topic classifier, multi-category ragebait discriminator, country metadata cache, and adaptive learner — but applies the result directly to the feed X already renders. Advanced controls remain available in an optional dashboard for users who want them.
 
 ## Operating Context
 
-- Primary surface: the user's existing `https://x.com/home` feed. A small **X Algorithm On/Off** control sits beside the For You / Following tabs. When on, posts that fail the user's local filters are hidden in place; when off, the feed is untouched.
+- Primary surface: the user's existing `https://x.com/home` feed. Use **Filter my feed** in the FeedSculpt toolbar popup. When on, posts that fail the user's local filters are hidden in place; when off, the feed is untouched.
 - Secondary surface: toolbar popup with one on/off switch and a link to advanced settings.
 - Optional surface: full configuration & analytics dashboard for topic weights, country rules, ragebait categories, presets, and local model controls.
 - Mobile constraint: works on Microsoft Edge for Android without hard dependencies on desktop-only extension APIs (`offscreen`).
@@ -40,7 +40,7 @@ Unlike keyword-muting scripts, X Algorithm runs a complete local candidate pool,
 
 ## Brand Commitments
 
-- Brand name: **X Algorithm**
+- Brand name: **FeedSculpt**
 - Tagline: **Your feed. Your rules.**
 - Visual register: restrained X-native instrument UI (Lights Out black, Dim slate, Paper light themes synced cleanly), clean system typography, tabular numerals, high contrast, zero generic AI gradients.
 

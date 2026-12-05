@@ -1154,6 +1154,11 @@ await runTest('Ragebait popup and six tabs fit desktop and Android package width
     try {
       const before = (await h.sendExtMessage('xalg:get_prefs')).prefs;
       await h.page.goto('chrome-extension://' + h.extensionId + '/popup.html');
+      assert.equal(await h.page.title(), 'FeedSculpt');
+      assert.equal(await h.page.locator('.xa-popup-title').textContent(), 'FeedSculpt');
+      const manifest = await h.page.evaluate(() => chrome.runtime.getManifest());
+      assert.equal(manifest.name, 'FeedSculpt');
+      assert.equal(manifest.action?.default_title, 'FeedSculpt — Your feed. Your rules.');
       const nav = h.page.locator('.xa-tabs button');
       for (const width of [320, 360, 380]) {
         await h.page.setViewportSize({ width, height: 650 });

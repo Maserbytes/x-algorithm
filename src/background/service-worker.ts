@@ -2158,7 +2158,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'xalg:export_code') {
       const { name, description } = message.payload || {};
-      const code = await encodeAlgorithmCode(name || 'My X Algorithm', description || '', prefs);
+      const code = await encodeAlgorithmCode(name || 'My FeedSculpt', description || '', prefs);
       return { ok: true, code };
     }
 

@@ -459,12 +459,12 @@ export async function decodeAlgorithmCode(input: string): Promise<ShareableAlgor
     const bytes = fromBase64Url(trimmed.slice('XALG1:'.length));
     jsonStr = new TextDecoder().decode(bytes);
   } else {
-    throw new Error('Unrecognized X Algorithm preset code or JSON format.');
+    throw new Error('Unrecognized FeedSculpt preset code or JSON format.');
   }
 
   const parsed = JSON.parse(jsonStr) as Partial<ShareableAlgorithmPayload>;
   if (parsed?.schema !== 'x-algorithm-preset-v1' || !parsed.config || typeof parsed.config !== 'object') {
-    throw new Error('Invalid X Algorithm configuration schema.');
+    throw new Error('Invalid FeedSculpt configuration schema.');
   }
   const base = createDefaultPreferences();
   const {
