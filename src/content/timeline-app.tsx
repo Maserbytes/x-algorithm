@@ -1,3 +1,6 @@
+import { isManualHomeControl } from '../injected/home-refresh';
+import { beginTimelineTrace } from '../diagnostics/timeline-trace';
+import { FeedSessionStats } from './feed-session';
 import { createMediaGridController, isSearchMediaGrid } from './search-media-grid';
 /**
  * X Algorithm v1.3.0 — Lightweight DOM companion layer.
@@ -50,7 +53,6 @@ const AD_WIDGET = '[data-testid="trend"], [data-testid="eventHero"], [data-testi
 const HIDDEN_ATTR = 'data-xa-hidden';
 const neuralHides = new WeakMap<HTMLElement, { id: string; detector: AiDetectorKind; inputs: string }>();
 const LOCATION_HIDDEN = 'data-xa-location-blocked';
-const FROZEN_ATTR = 'data-xa-frozen';
 const MAX_CONTENT_BATCH = 20;
 const MAX_CARDS_PER_FRAME = 20;
 
@@ -189,7 +191,22 @@ let lastSwL1Rev = 0;
 let lastSwPrefsRev = -1;
 let lastScrollAt = 0;
 
-let networkBlockedCount = 0;
+let feedStats = new FeedSessionStats();
+let statsScope = '';
+let savedFeedPosition: { scope: string; capturedAt: number; anchors: Array<{ id: string; offset: number }> } | null = null;
+let automaticRefreshesHeld = 0;
+let timelineTrace: ReturnType<typeof beginTimelineTrace> | null = null;
+
+function currentStats(): FeedSessionStats {
+  const scope = location.pathname + location.search + '|' + activeSource();
+  if (scope !== statsScope) {
+    statsScope = scope;
+    feedStats = new FeedSessionStats();
+    savedFeedPosition = null;
+    automaticRefreshesHeld = 0;
+  }
+  return feedStats;
+}
 let strictStatus: StrictBufferStatus = { readyCount: 0, pendingCount: 0, pausedCursor: false };
 let fallbackActive = false;
 let rateLimitedUntil = 0;
@@ -245,8 +262,6 @@ const contentPending = new Map<HTMLElement, CardState>();
 let contentFlushTimer: number | null = null;
 let evaluatingContent = false;
 let scanScheduled = false;
-let frozenIds: string[] | null = null;
-let frozenScrollY = 0;
 let onFeed = false;
 let feedRoute = '';
 
@@ -591,6 +606,7 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
     return;
   }
   if (verdict.keep && !verdict.collapseReason) {
+    if (enabled) currentStats().record(verdict.id, 'dom', 'kept');
     restoreArticle(article);
     return;
   }
@@ -599,6 +615,7 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
   if (!verdict.collapseReason) article.removeAttribute('data-xa-user-revealed');
   if (verdict.collapseReason && article.hasAttribute('data-xa-user-revealed')) return;
 
+  if (enabled) currentStats().record(verdict.id, 'dom', 'hidden');
   if (!article.hasAttribute(HIDDEN_ATTR)) article.setAttribute(HIDDEN_ATTR, '1');
   article.toggleAttribute('data-xa-hard-decision', Boolean(verdict.hard) ||
     verdict.category === 'country' || verdict.category === 'account');
@@ -617,6 +634,7 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
     reveal.addEventListener('click', () => {
       if (identityOf(article)?.id !== verdict.id || reveal.nextElementSibling !== article) return;
       restoreArticle(article);
+      if (enabled) currentStats().record(verdict.id, 'dom', 'kept');
       article.setAttribute('data-xa-user-revealed', '1');
       updateFilterDiagnostics();
     });
@@ -654,7 +672,6 @@ function observeDwell(article: HTMLElement, id: string): void {
             !card.isConnected ||
             cardStates.get(card)?.post.id !== post.id ||
             card.hasAttribute(HIDDEN_ATTR) ||
-            card.hasAttribute(FROZEN_ATTR) ||
             (prefs?.filters.hideAdsPromotions && card.hasAttribute('data-xa-native-ad')) ||
             !prefs?.learning.enabled ||
             !prefs.learning.observeDwellTime
@@ -801,6 +818,7 @@ async function flushContentPending(): Promise<void> {
             !article.hasAttribute('data-xa-neural-decision')) {
           restoreArticle(article);
         }
+        if (!article.hasAttribute(HIDDEN_ATTR)) currentStats().record(state.post.id, 'dom', 'kept');
         aiCandidates.push(state.post);
       }
     }
@@ -1251,12 +1269,11 @@ function evaluateSingleArticle(
   const neuralHide = neuralHides.get(article);
   const neuralInputChanged = neuralHide && (neuralHide.id !== id ||
     (prev?.sig !== sig && neuralHide.inputs !== neuralInputs(post, neuralHide.detector)));
-  if (
-    article.hasAttribute('data-xa-hard-decision') ||
-    (!shouldRunContent && article.hasAttribute(HIDDEN_ATTR)) ||
-    neuralInputChanged
-  ) {
-    queueWrite(() => restoreArticle(article));
+  const clearHide = article.hasAttribute('data-xa-hard-decision') ||
+    (!shouldRunContent && article.hasAttribute(HIDDEN_ATTR)) || neuralInputChanged;
+  if (clearHide) queueWrite(() => restoreArticle(article));
+  if (enabled && (clearHide || !article.hasAttribute(HIDDEN_ATTR) || prev?.post.id !== id)) {
+    currentStats().record(id, 'dom', 'kept');
   }
 
   queueWrite(() => observeDwell(article, id));
@@ -1296,48 +1313,47 @@ function refreshCards(): void {
   scheduleScan();
 }
 
-function applyFreeze(articles: Iterable<HTMLElement> = visibleTimelineArticles()): void {
-  if (!enabled || !prefs?.freezeTimeline) return;
-  if (!frozenIds) {
-    const snapshot = visibleTimelineArticles().map(articleIdOf).filter((id): id is string => Boolean(id));
-    if (!snapshot.length) return;
-    frozenIds = snapshot;
-    frozenScrollY = window.scrollY;
-  }
-  const allowed = new Set(frozenIds);
-  for (const article of articles) {
+function captureFeedPosition(): void {
+  currentStats();
+  const now = performance.now();
+  if (savedFeedPosition && now - savedFeedPosition.capturedAt < 500) return;
+  const anchors: Array<{ id: string; offset: number }> = [];
+  for (const article of visibleTimelineArticles()) {
+    if (article.hasAttribute(HIDDEN_ATTR) || article.hasAttribute('data-xa-native-ad')) continue;
+    const box = article.getBoundingClientRect();
+    if (box.height <= 0 || box.bottom <= 0 || box.top >= window.innerHeight) continue;
     const id = articleIdOf(article);
-    if (!id || allowed.has(id)) article.removeAttribute(FROZEN_ATTR);
-    else if (!article.hasAttribute(FROZEN_ATTR)) article.setAttribute(FROZEN_ATTR, '1');
+    if (id) anchors.push({ id, offset: box.top });
+    if (anchors.length === 8) break;
+  }
+  if (anchors.length) {
+    savedFeedPosition = { scope: statsScope, capturedAt: now, anchors };
+    timelineTrace?.count('snapshots');
   }
 }
 
-function clearFrozenArticles(): void {
-  document.querySelectorAll<HTMLElement>(ARTICLE + '[' + FROZEN_ATTR + ']').forEach((article) => {
-    article.removeAttribute(FROZEN_ATTR);
-  });
-  frozenIds = null;
+function restorableFeedAnchor(): { article: HTMLElement; offset: number } | null {
+  currentStats();
+  if (!enabled || !prefs?.freezeTimeline || savedFeedPosition?.scope !== statsScope ||
+      !/^\/home\/?$/i.test(location.pathname)) return null;
+  const articles = visibleTimelineArticles();
+  for (const { id, offset } of savedFeedPosition.anchors) {
+    const article = articles.find((candidate) => articleIdOf(candidate) === id);
+    if (article && !article.hasAttribute(HIDDEN_ATTR) &&
+        !(prefs.filters.hideAdsPromotions && article.hasAttribute('data-xa-native-ad')) &&
+        article.getBoundingClientRect().height > 0) return { article, offset };
+  }
+  return null;
 }
 
 function restoreFrozenTimeline(): boolean {
-  if (!enabled || !frozenIds) return false;
-  const allowed = new Set(frozenIds);
-  const articles = visibleTimelineArticles();
-  if (
-    !articles.some((article) => {
-      const id = articleIdOf(article);
-      return id && allowed.has(id);
-    })
-  ) {
-    return false;
-  }
-  for (const article of articles) {
-    const id = articleIdOf(article);
-    if (!id) continue;
-    if (allowed.has(id)) article.removeAttribute(FROZEN_ATTR);
-    else if (!article.hasAttribute(FROZEN_ATTR)) article.setAttribute(FROZEN_ATTR, '1');
-  }
-  window.scrollTo({ top: frozenScrollY, behavior: 'instant' });
+  const anchor = restorableFeedAnchor();
+  if (!anchor) return false;
+  // X owns its virtualized nodes. Never reinsert a card, clear a verdict or
+  // change which posts are visible; only return to an existing allowed anchor.
+  window.scrollTo({ top: window.scrollY + anchor.article.getBoundingClientRect().top - anchor.offset,
+    behavior: 'instant' });
+  timelineTrace?.count('restores');
   return true;
 }
 
@@ -1364,7 +1380,6 @@ function applyPreferences(next: UserPreferences): void {
   const adSettingChanged =
     !prefs || prefs.filterEnabled !== next.filterEnabled || prefs.filters.hideAdsPromotions !== next.filters.hideAdsPromotions;
   const wasEnabled = enabled;
-  const wasFrozen = Boolean(prefs?.freezeTimeline);
 
   filterRuleKey = nextFilterRuleKey;
   prefs = next;
@@ -1381,7 +1396,7 @@ function applyPreferences(next: UserPreferences): void {
     strictStatus = { readyCount: 0, pendingCount: 0, pausedCursor: false };
   }
 
-  sendConfigUpdateToPage(filterConfig, Boolean(next.engine?.diagnosticsEnabled));
+  sendConfigUpdateToPage(filterConfig, Boolean(next.engine?.diagnosticsEnabled), Boolean(next.freezeTimeline));
 
   document.documentElement?.toggleAttribute('data-xa-ads-off', !enabled || !next.filters.hideAdsPromotions);
   if (adSettingChanged && enabled && next.filters.hideAdsPromotions) {
@@ -1389,8 +1404,8 @@ function applyPreferences(next: UserPreferences): void {
       .querySelectorAll<HTMLElement>(ARTICLE + ', ' + AD_WIDGET)
       .forEach((card) => markNativeAd(card, articleIdOf(card) ?? undefined));
   }
-  if (wasFrozen && (!enabled || !next.freezeTimeline)) clearFrozenArticles();
-  if (onFeed && next.freezeTimeline) applyFreeze();
+  if (!enabled || !next.freezeTimeline) savedFeedPosition = null;
+  if (!enabled) currentStats().resetDomWhenDisabled();
   syncTheme();
   if (refilter) {
     if (!enabled) {
@@ -1438,7 +1453,7 @@ function scheduleScan(): void {
       feedRoute = path;
       lookupGeneration++;
       void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration - 1, sessionEpoch: PAGE_SESSION_ID });
-      clearFrozenArticles();
+      currentStats();
       if (enabled) refreshCards();
     }
     if (!onFeed) {
@@ -1447,7 +1462,6 @@ function scheduleScan(): void {
     }
 
     const toLookup: Array<{ handle: string; accountId?: string; priority: 'viewport' | 'batch' | 'stale' }> = [];
-    let evaluatedCards: HTMLElement[] = [];
     let processed = 0;
     if (enabled && dirtyCards.size > 0) {
       const source = activeSource();
@@ -1458,7 +1472,6 @@ function scheduleScan(): void {
         if (!card.isConnected) continue;
         const unknown = evaluateSingleArticle(card, source, now, pendingWrites, adCardMap.get(card));
         if (unknown.length) toLookup.push(...unknown);
-        evaluatedCards.push(card);
         processed++;
       }
     } else if (!enabled) {
@@ -1468,9 +1481,6 @@ function scheduleScan(): void {
     mediaGrid.schedule();
     // Phase 2: Batched DOM Write pass (zero layout reads after mutations)
     for (const write of pendingWrites) write();
-    if (enabled && prefs?.freezeTimeline && evaluatedCards.length) {
-      applyFreeze(evaluatedCards);
-    }
     if (toLookup.length) enqueueUnknownAuthors(toLookup);
 
     const frameElapsedMs = performance.now() - frameStart;
@@ -1595,9 +1605,11 @@ function handleL0Sync(pairs: Array<[string, string]>, meta?: L0SyncMeta): void {
 }
 
 function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
-  if (payload.preBlocked?.length) {
-    networkBlockedCount += payload.preBlocked.length;
-    updateFilterDiagnostics();
+  if (enabled && payload.source === activeSource() && isFeedRoute()) {
+    const stats = currentStats();
+    if (!payload.fallbackNeeded) for (const post of payload.posts) stats.record(post.id, 'network', 'kept');
+    for (const post of payload.preBlocked ?? []) stats.record(post.postId, 'network', 'hidden');
+    for (const id of payload.withheldIds ?? []) stats.record(id, 'network', 'hidden');
   }
   if (payload.fallbackNeeded) {
     fallbackActive = true;
@@ -1752,6 +1764,12 @@ registerBridgeCallbacks({
       if (anyWoken) scheduleScan();
     }
   },
+  onHomeRefresh: ({ phase, source }) => {
+    if (!enabled || !prefs?.freezeTimeline || source !== activeSource()) return;
+    currentStats();
+    if (phase === 'manual') captureFeedPosition();
+    else { automaticRefreshesHeld++; timelineTrace?.count('automaticUpdatesHeld'); }
+  },
   onStrictBufferStatus: (status) => {
     strictStatus = status;
     updateFilterDiagnostics();
@@ -1805,7 +1823,7 @@ function hydrateFastFromLocalStorage(): void {
               { ruleSig },
             );
           } else {
-            sendConfigUpdateToPage(cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled));
+            sendConfigUpdateToPage(cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled), Boolean(storedPrefs.freezeTimeline));
           }
           applyPreferences(storedPrefs);
         }
@@ -2009,6 +2027,10 @@ function attachTimelineObserver(): void {
 function bootstrap(): void {
   attachNativeInteractionObserver(() => prefs, identityOf);
   window.addEventListener('popstate', scheduleScan);
+  document.addEventListener('click', (event) => {
+    if (event.isTrusted && enabled && prefs?.freezeTimeline && /^\/home\/?$/i.test(location.pathname) &&
+        isManualHomeControl(event.target)) captureFeedPosition();
+  }, true);
   window.addEventListener('pageshow', scheduleScan);
   window.addEventListener('scroll', () => {
     lastScrollAt = Date.now();
@@ -2075,12 +2097,21 @@ function bootstrap(): void {
 
   let collecting: ReturnType<typeof collectExtraSources> | null = null;
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+    if (message?.type === 'xalg:start_timeline_trace' && prefs?.engine.diagnosticsEnabled && onFeed) {
+      timelineTrace?.finish();
+      timelineTrace = beginTimelineTrace(articleIdOf);
+      reply({ ok: true });
+      return;
+    }
     if (message?.type === 'xalg:get_timeline_status') {
       reply({
         ok: true,
         onFeed,
         domHidden: document.querySelectorAll(ARTICLE + '[' + HIDDEN_ATTR + ']').length,
-        preFiltered: networkBlockedCount,
+        ...currentStats().snapshot(),
+        canRestorePosition: Boolean(restorableFeedAnchor()),
+        automaticRefreshesHeld,
+        trace: timelineTrace?.snapshot(),
         strict: strictStatus,
         rateLimitedUntil,
         scheduler: schedulerStats,
@@ -2102,7 +2133,7 @@ function bootstrap(): void {
     }
     if (message?.type === 'xalg:restore_timeline') {
       const ok = restoreFrozenTimeline();
-      reply({ ok, error: ok ? undefined : 'Open a frozen X timeline to restore it' });
+      reply({ ok, error: ok ? undefined : 'The previous post is no longer available in this tab' });
       return;
     }
     if (message?.type === 'xalg:get_diagnostics') {
@@ -2127,6 +2158,7 @@ function bootstrap(): void {
 
   document.getElementById('x-algorithm-filter-toggle')?.remove();
   document.getElementById('x-algorithm-status-pill')?.remove();
+  document.querySelectorAll('[data-xa-frozen]').forEach((card) => card.removeAttribute('data-xa-frozen'));
   attachTimelineObserver();
   scheduleScan();
 }

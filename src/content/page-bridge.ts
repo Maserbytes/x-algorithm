@@ -90,9 +90,9 @@ export function sendL1DeltaToPage(tuples: CompactL1Tuple[]): void {
   );
 }
 
-export function sendConfigUpdateToPage(config: PreRenderFilterConfig, diagnosticsEnabled?: boolean): void {
+export function sendConfigUpdateToPage(config: PreRenderFilterConfig, diagnosticsEnabled?: boolean, freezeHome?: boolean): void {
   window.postMessage(
-    { channel: CHANNEL, from: 'extension', type: 'update_config', payload: { config, diagnosticsEnabled } },
+    { channel: CHANNEL, from: 'extension', type: 'update_config', payload: { config, diagnosticsEnabled, freezeHome } },
     ORIGIN,
   );
 }
@@ -122,6 +122,7 @@ export interface TimelineCapturedPayload {
   fallbackNeeded: boolean;
   pausedForStrictBuffer: boolean;
   withheldCount: number;
+  withheldIds?: string[];
 }
 
 export interface StrictBufferStatus {
@@ -133,6 +134,7 @@ export interface StrictBufferStatus {
 let onPromotedPosts: ((ids: string[]) => void) | null = null;
 let onTimelineCaptured: ((payload: TimelineCapturedPayload) => void) | null = null;
 let onTimelineFallback: ((info: { source: FeedSource; opName: string }) => void) | null = null;
+let onHomeRefresh: ((status: { phase: 'manual' | 'prevented'; source: FeedSource }) => void) | null = null;
 let onStrictBufferStatus: ((status: StrictBufferStatus) => void) | null = null;
 let onL1Delta: ((tuples: CompactL1Tuple[], revision: number) => void) | null = null;
 let onL0Sync: ((l0Pairs: Array<[string, string]>, meta?: L0SyncMeta) => void) | null = null;
@@ -143,6 +145,7 @@ export function registerBridgeCallbacks(callbacks: {
   onPromotedPosts?: (ids: string[]) => void;
   onTimelineCaptured?: (payload: TimelineCapturedPayload) => void;
   onTimelineFallback?: (info: { source: FeedSource; opName: string }) => void;
+  onHomeRefresh?: (status: { phase: 'manual' | 'prevented'; source: FeedSource }) => void;
   onStrictBufferStatus?: (status: StrictBufferStatus) => void;
   onL1Delta?: (tuples: CompactL1Tuple[], revision: number) => void;
   onL0Sync?: (l0Pairs: Array<[string, string]>, meta?: L0SyncMeta) => void;
@@ -152,6 +155,7 @@ export function registerBridgeCallbacks(callbacks: {
   onPromotedPosts = callbacks.onPromotedPosts || null;
   onTimelineCaptured = callbacks.onTimelineCaptured || null;
   onTimelineFallback = callbacks.onTimelineFallback || null;
+  onHomeRefresh = callbacks.onHomeRefresh || null;
   onStrictBufferStatus = callbacks.onStrictBufferStatus || null;
   onL1Delta = callbacks.onL1Delta || null;
   onL0Sync = callbacks.onL0Sync || null;
@@ -190,6 +194,11 @@ export function setupPageBridgeListeners(): void {
 
     if (msg.type === 'timeline_fallback') {
       onTimelineFallback?.(msg.payload);
+      return;
+    }
+
+    if (msg.type === 'home_refresh' && (msg.payload?.phase === 'manual' || msg.payload?.phase === 'prevented')) {
+      onHomeRefresh?.(msg.payload);
       return;
     }
 

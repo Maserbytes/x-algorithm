@@ -1,3 +1,4 @@
+import type { TimelineTraceSummary } from '../diagnostics/timeline-trace';
 import type { UserPreferences } from '../types/domain';
 
 interface SchedulerStatus {
@@ -13,6 +14,12 @@ export type TimelineStatus = LookupStatus & {
   ok: boolean;
   onFeed: boolean;
   domHidden: number;
+  analyzed: number;
+  kept: number;
+  hidden: number;
+  canRestorePosition: boolean;
+  automaticRefreshesHeld: number;
+  trace?: TimelineTraceSummary;
   preFiltered: number;
   strict: { readyCount: number; pendingCount: number; pausedCursor: boolean };
 };

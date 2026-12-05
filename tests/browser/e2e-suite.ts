@@ -1147,4 +1147,57 @@ async function sessionRestartStop(h: Awaited<ReturnType<typeof launchExtensionHa
 }
 
 await runContentScenarios(DIST_DIR, runTest);
+
+await runTest('Freeze retains Home, passes pagination and manual refresh, and counts unique verdicts', async () => {
+  for (const transport of ['fetch', 'xhr'] as const) {
+    const ordinary = { id: '801', authorId: '901', handle: 'allow_this', text: 'Allowed fixture post' };
+    const blocked = { id: '802', authorId: '902', handle: 'deny_this', text: 'Excluded fixture post' };
+    const pageTwo = { id: '803', authorId: '903', handle: 'also_allow', text: 'Allowed pagination post' };
+    const h = await launchExtensionHarness(DIST_DIR, {
+      batchesByOp: { HomeTimeline: [
+        { cursor: null, nextCursor: 'more', tweets: [ordinary, blocked] },
+        { cursor: 'more', nextCursor: null, terminated: true, tweets: [pageTwo] },
+      ] },
+      aboutResponses: {},
+      htmlOptions: { transport },
+    });
+    try {
+      await h.setPreferences({ filterEnabled: true, freezeTimeline: true,
+        country: { excludedCodes: ['IN'], lookupPlatformMetadata: false, filteringMode: 'smooth' } });
+      await h.seedGeoCache([{ accountId: '902', handle: 'deny_this', accountBasedIn: 'India', locationAccurate: true }]);
+      await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+      await h.page.locator('[data-fixture-id="801"]').waitFor();
+      const call = (requestContext: string, cursor?: string) => h.page.evaluate(async ({ requestContext, cursor, transport }) => {
+        const url = '/i/api/graphql/fixture/HomeTimeline?variables=' + encodeURIComponent(JSON.stringify({ requestContext, cursor }));
+        const data = transport === 'fetch' ? await (await fetch(url)).json() : await new Promise<any>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('GET', url);
+          xhr.responseType = 'json';
+          xhr.onload = () => resolve(xhr.response);
+          xhr.onerror = reject;
+          xhr.send();
+        });
+        return data.data.home.home_timeline_urt.instructions;
+      }, { requestContext, cursor, transport });
+      assert.deepEqual(await call('background_refresh'), [], 'Recognized unsolicited Home responses must be a no-op');
+      assert.ok((await call('ptr')).length > 0, 'Manual refresh must pass normally');
+      assert.ok((await call('auto', 'more')).length > 0, 'A real cursor is always pagination');
+      assert.ok((await call('launch')).length > 0, 'Unknown request intent passes through');
+      await h.page.waitForTimeout(200);
+      const stats = await h.getTimelineStatus();
+      assert.equal(stats.automaticRefreshesHeld, 1);
+      assert.equal(stats.analyzed, 3);
+      assert.equal(stats.kept + stats.hidden, stats.analyzed);
+      assert.equal(stats.hidden, 1);
+      assert.equal(await h.page.locator('[data-xa-frozen]').count(), 0);
+      assert.equal(await h.page.locator('[data-fixture-id="802"]').count(), 0);
+      await h.page.reload({ waitUntil: 'domcontentloaded' });
+      await h.page.locator('[data-fixture-id="801"]').waitFor();
+      assert.equal((await h.getTimelineStatus()).canRestorePosition, false, 'Do not claim a browser-reload snapshot');
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
 console.log('ALL BROWSER E2E TESTS PASSED');

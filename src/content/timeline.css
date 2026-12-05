@@ -52,8 +52,7 @@ html[data-xa-theme='dim'] {
   transform: scale(0.97);
 }
 
-[data-testid="tweet"][data-xa-hidden='1'],
-[data-testid="tweet"][data-xa-frozen='1'] {
+[data-testid="tweet"][data-xa-hidden='1'] {
   display: none !important;
 }
 
