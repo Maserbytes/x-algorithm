@@ -19,6 +19,9 @@ export type TimelineTraceSummary = {
   snapshots: number;
   restores: number;
   automaticUpdatesHeld: number;
+  paginationRequests: number;
+  manualRequests: number;
+  unclassifiedRequests: number;
 };
 
 /** On-demand, bounded, aggregate-only instrumentation. No post text or IDs leave this function. */
@@ -35,6 +38,7 @@ export function beginTimelineTrace(identity: (article: HTMLElement) => string | 
     active: true, ms: 0, frames: 0, slowFrames: 0, inserted: 0, removed: 0, recycled: 0,
     visibilityChanges: 0, reversals: 0, reversalPaths: {}, scrollReversals: 0, layoutShifts: 0,
     stationaryLayoutShifts: 0, mutationBatches: 0, snapshots: 0, restores: 0, automaticUpdatesHeld: 0,
+    paginationRequests: 0, manualRequests: 0, unclassifiedRequests: 0,
   };
   function observeIdentity(article: HTMLElement) {
     const id = identity(article);
@@ -122,7 +126,7 @@ export function beginTimelineTrace(identity: (article: HTMLElement) => string | 
     noteVisibilityWrite(article: HTMLElement, hidden: boolean, cause: string) {
       if (summary.active) writes.set(article, { hidden, cause });
     },
-    count(event: 'snapshots' | 'restores' | 'automaticUpdatesHeld') { if (summary.active) summary[event]++; },
+    count(event: 'snapshots' | 'restores' | 'automaticUpdatesHeld' | 'paginationRequests' | 'manualRequests' | 'unclassifiedRequests') { if (summary.active) summary[event]++; },
     snapshot(): TimelineTraceSummary {
       return { ...summary, reversalPaths: { ...summary.reversalPaths }, ms: summary.active ? Math.round(performance.now() - started) : summary.ms };
     },

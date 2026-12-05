@@ -134,7 +134,8 @@ export interface StrictBufferStatus {
 let onPromotedPosts: ((ids: string[]) => void) | null = null;
 let onTimelineCaptured: ((payload: TimelineCapturedPayload) => void) | null = null;
 let onTimelineFallback: ((info: { source: FeedSource; opName: string }) => void) | null = null;
-let onHomeRefresh: ((status: { phase: 'manual' | 'prevented'; source: FeedSource }) => void) | null = null;
+type HomeRefreshEvent = { phase: 'manual' | 'prevented' | 'pagination' | 'unclassified'; source: FeedSource };
+let onHomeRefresh: ((status: HomeRefreshEvent) => void) | null = null;
 let onStrictBufferStatus: ((status: StrictBufferStatus) => void) | null = null;
 let onL1Delta: ((tuples: CompactL1Tuple[], revision: number) => void) | null = null;
 let onL0Sync: ((l0Pairs: Array<[string, string]>, meta?: L0SyncMeta) => void) | null = null;
@@ -145,7 +146,7 @@ export function registerBridgeCallbacks(callbacks: {
   onPromotedPosts?: (ids: string[]) => void;
   onTimelineCaptured?: (payload: TimelineCapturedPayload) => void;
   onTimelineFallback?: (info: { source: FeedSource; opName: string }) => void;
-  onHomeRefresh?: (status: { phase: 'manual' | 'prevented'; source: FeedSource }) => void;
+  onHomeRefresh?: (status: HomeRefreshEvent) => void;
   onStrictBufferStatus?: (status: StrictBufferStatus) => void;
   onL1Delta?: (tuples: CompactL1Tuple[], revision: number) => void;
   onL0Sync?: (l0Pairs: Array<[string, string]>, meta?: L0SyncMeta) => void;
@@ -197,7 +198,7 @@ export function setupPageBridgeListeners(): void {
       return;
     }
 
-    if (msg.type === 'home_refresh' && (msg.payload?.phase === 'manual' || msg.payload?.phase === 'prevented')) {
+    if (msg.type === 'home_refresh' && ['manual', 'prevented', 'pagination', 'unclassified'].includes(msg.payload?.phase)) {
       onHomeRefresh?.(msg.payload);
       return;
     }

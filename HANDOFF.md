@@ -4,6 +4,14 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Freeze-on and Feed verification - December 5, 2026
+
+Kept 27c673fa606bec665d2d8f6fbd18a838c1bf8c05 as the verified neural flicker checkpoint and backed up its unpacked desktop build. No changes to neural content identity, inference, or country-filter decisions. The popup switches now have accessible names. The local timeline trace also distinguishes manual, cursor-based and unclassified Home requests; it does not record request URLs, post IDs, content, or account information.
+
+On the existing signed-in Chrome profile, a full Freeze-On trace recorded 2,265 frames across 40 seconds and nine confirmed scroll steps. Three posts entered the DOM, and two normal visibility changes occurred, with zero same-post or scroll reversals and zero stationary shifts. Two general layout shifts registered; no blank section was observed in the sampled viewport. The popup displayed 36 unique verdicts: 19 kept and 17 hidden. No classified automatic, manual or cursor request was observed in that measured interval, so these live data confirm browsing stability, not refresh interception or deep pagination. Chrome refused further live gestures when the page's targets changed. Freeze was returned to its starting Off setting; the updated and enabled unpacked build remained installed.
+
+The isolated Chrome fixture exercises both fetch and XHR: automatic updates were held, an intentional Show posts gesture and an explicit manual request passed, a real cursor appended the next allowed post, and restoration returned to the previous pixel offset when its allowed anchor remained. Evicted anchors are unavailable and a browser reload clears the saved position. A country-excluded post never reached the DOM. Replayed responses did not inflate the exact 15 analyzed / 14 kept / 1 hidden totals. Typecheck, 16 targeted tests, the expanded browser scenario and both 44-file package contracts passed. Both packages are suffixed freeze-verified.
+
 ### Live neural visibility flicker - December 5, 2026
 
 Reproduced the signed-in For You flicker with Freeze Off: one 20-second trace saw 69 same-post reversals. An aggregate-only attribution build then recorded 178 same-post reversals in 40 seconds during and after scrolling, all attributable to a neural hide alternating with the DOM rescan invalidating the neural input (91 hides followed by a reveal and 87 reveals followed by a hide). Freeze did not hold, capture or restore anything in that run.

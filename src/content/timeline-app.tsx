@@ -1791,8 +1791,15 @@ registerBridgeCallbacks({
   onHomeRefresh: ({ phase, source }) => {
     if (!enabled || !prefs?.freezeTimeline || source !== activeSource()) return;
     currentStats();
-    if (phase === 'manual') captureFeedPosition();
-    else { automaticRefreshesHeld++; timelineTrace?.count('automaticUpdatesHeld'); }
+    if (phase === 'manual') {
+      timelineTrace?.count('manualRequests');
+      captureFeedPosition();
+    } else if (phase === 'prevented') {
+      automaticRefreshesHeld++;
+      timelineTrace?.count('automaticUpdatesHeld');
+    } else {
+      timelineTrace?.count(phase === 'pagination' ? 'paginationRequests' : 'unclassifiedRequests');
+    }
   },
   onStrictBufferStatus: (status) => {
     strictStatus = status;

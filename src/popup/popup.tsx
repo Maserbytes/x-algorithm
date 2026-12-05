@@ -62,12 +62,13 @@ function SieveStatusLine({ selected, status }: { selected: AiImageModel; status:
   return <p class="xa-row-desc" role="status">{label}{reason ? ' · ' + reason : ''}</p>;
 }
 
-function Switch({ checked, onClick }: { checked: boolean; onClick: () => void }) {
+function Switch({ label, checked, onClick }: { label: string; checked: boolean; onClick: () => void }) {
   return (
     <button
       type="button"
       class={`xa-switch ${checked ? 'is-on' : ''}`}
       role="switch"
+      aria-label={label}
       aria-checked={checked}
       onClick={onClick}
     >
@@ -504,6 +505,7 @@ function PopupApp() {
                 <div class="xa-row-desc">Hide posts you don't want in For You / Following</div>
               </div>
               <Switch
+                label="Filter my feed"
                 checked={prefs.filterEnabled}
                 onClick={() => void commit({ ...prefs, filterEnabled: !prefs.filterEnabled })}
               />
@@ -514,6 +516,7 @@ function PopupApp() {
                 <div class="xa-row-desc">Hold detected automatic Home updates. Scrolling and manual refresh still work.</div>
               </div>
               <Switch
+                label="Freeze timeline"
                 checked={prefs.freezeTimeline}
                 onClick={() =>
                   void commit(
@@ -572,6 +575,9 @@ function PopupApp() {
                 {' '}layout shifts {tabFeed.status.trace.layoutShifts} · stationary shifts {tabFeed.status.trace.stationaryLayoutShifts} ·
                 {' '}mutation batches {tabFeed.status.trace.mutationBatches} · snapshots {tabFeed.status.trace.snapshots} ·
                 {' '}restores {tabFeed.status.trace.restores} · automatic updates held {tabFeed.status.trace.automaticUpdatesHeld}
+              </p>}
+              {tabFeed.status.trace && <p class="xa-note">
+                Home requests: pagination {tabFeed.status.trace.paginationRequests} · manual {tabFeed.status.trace.manualRequests} · unclassified {tabFeed.status.trace.unclassifiedRequests}
               </p>}
               {Object.entries(tabFeed.status.trace?.reversalPaths ?? {}).map(([path, count]) =>
                 <p key={path} class="xa-note">{path}: {count}</p>
@@ -848,6 +854,7 @@ function PopupApp() {
                 <div class="xa-row-desc">Collapse or hide posts according to each category’s action</div>
               </div>
               <Switch
+                label="Ragebait shield"
                 checked={prefs.ragebait.enabled}
                 onClick={() =>
                   void commit({ ...prefs, ragebait: { ...prefs.ragebait, enabled: !prefs.ragebait.enabled } })
@@ -998,7 +1005,7 @@ function PopupApp() {
                 <div class="xa-row-title">Passive learning</div>
                 <div class="xa-row-desc">Learn from your own likes and replies</div>
               </div>
-              <Switch checked={prefs.learning.enabled} onClick={() => void commit({ ...prefs, learning: { ...prefs.learning, enabled: !prefs.learning.enabled } })} />
+              <Switch label="Learning" checked={prefs.learning.enabled} onClick={() => void commit({ ...prefs, learning: { ...prefs.learning, enabled: !prefs.learning.enabled } })} />
             </div>
             <Slider label="Learning strength" value={prefs.learning.strength} onChange={(v) => void commit({ ...prefs, learning: { ...prefs.learning, strength: v } })} />
           </div>

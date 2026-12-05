@@ -270,9 +270,10 @@ import type { FeedSource } from '../types/domain';
   function homeKind(info: NonNullable<ReturnType<typeof parseGraphqlOp>>): HomeRequestKind {
     if (!/^\/home\/?$/i.test(location.pathname)) return 'unrelated';
     const kind = classifyHomeRequest(info.opName, info.url, initializedHome.has(info.opName), Date.now() <= manualRefreshUntil);
-    if (kind === 'manual') {
-      manualRefreshUntil = 0;
-      if (freezeHome && filterConfig?.filterEnabled) emit('home_refresh', { phase: 'manual', source: info.source });
+    if (kind === 'manual') manualRefreshUntil = 0;
+    if (freezeHome && filterConfig?.filterEnabled && (kind === 'manual' ||
+        (diagnostics.enabled && (kind === 'pagination' || kind === 'unclassified')))) {
+      emit('home_refresh', { phase: kind, source: info.source });
     }
     return kind;
   }
