@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { locationBlock } from '../src/filters/filter-engine';
 import { buildGeoMetadata } from '../src/geo/countries';
-import { L1CountryCache, toL1GeoEntry } from '../src/geo/country-cache';
+import { createDefaultPreferences } from '../src/presets/defaults';
+import { evaluatePostPreRender, extractPreRenderConfig, L1CountryCache, L0BlockedAccounts, toL1GeoEntry } from '../src/geo/country-cache';
 import {
+  currentCountryAuditLocation,
   enrichCountryAuditRecord,
   formatBlockedLocationSummary,
   formatBlockedStageLabel,
@@ -72,4 +75,62 @@ describe('country audit attribution', () => {
     expect(preserveRecordedCountryAudit(ranked, live)).toBe(false);
     expect(preserveRecordedCountryAudit(earlier, ranked)).toBe(false);
   });
+});
+
+it.each([['Ukraine', 'UA'], ['Africa', 'RAW:africa']])(
+  'treats an inaccurate %s label as uncertainty and clears it when reliable evidence arrives',
+  (label, code) => {
+    const prefs = createDefaultPreferences();
+    prefs.filterEnabled = true;
+    prefs.country = { ...prefs.country, blockedRegions: ['south_asia'], excludedCodes: [],
+      filteringMode: 'smooth', unknownPolicy: 'neutral', requireConfirmedLocation: true, lookupPlatformMetadata: true };
+    const geo = new L1CountryCache();
+    const l0 = new L0BlockedAccounts();
+    const now = Date.now();
+    const author = { id: '100', handle: 'example' };
+    const makeEntry = (accurate: boolean, observedAt: number, platformLocation = label) =>
+      toL1GeoEntry(buildGeoMetadata({ accountId: author.id, handle: author.handle,
+        platformLocation, locationAccurate: accurate, observedAt }));
+    const verdict = () => evaluatePostPreRender({ id: '1', isPromoted: false, authors: [author] },
+      extractPreRenderConfig(prefs), geo, now + 2, l0).verdict;
+    geo.set(makeEntry(false, now));
+    expect(geo.peek(author.id)?.code).toBe(code);
+    expect(verdict()).toBe('allow');
+    expect(locationBlock(buildGeoMetadata({ accountId: author.id, handle: author.handle,
+      platformLocation: label, locationAccurate: false }), prefs)).toBeNull();
+    prefs.country = { ...prefs.country, unknownPolicy: 'hide' };
+    expect(verdict()).toBe('block_country');
+    prefs.country = { ...prefs.country, unknownPolicy: 'neutral' };
+    prefs.country = { ...prefs.country, filteringMode: 'strict' };
+    expect(verdict()).toBe('block_country');
+    l0.updateFromEntry(geo.set(makeEntry(true, now + 1)), prefs.country);
+    expect(verdict()).toBe('allow');
+    l0.updateFromEntry(geo.set(makeEntry(false, now + 2, 'India')), prefs.country);
+    expect(verdict()).toBe('block_country');
+    prefs.country = { ...prefs.country, filteringMode: 'smooth' };
+    expect(verdict()).toBe('block_country');
+    expect(locationBlock(buildGeoMetadata({ accountId: author.id, handle: author.handle,
+      platformLocation: 'India', locationAccurate: true }), prefs)).toBe('Blocked region: South Asia');
+  },
+);
+
+it('keeps a captured quote location and reason separate from the current policy outcome', () => {
+  const geo = cache();
+  const now = Date.now();
+  geo.set(toL1GeoEntry(buildGeoMetadata({ accountId: '200', handle: 'quoted', platformLocation: 'Ukraine',
+    locationAccurate: false, observedAt: now + 1 })));
+  const record = { ...earlier, matchedHandle: 'quoted', matchedLocationCode: 'IN', matchedLocationLabel: 'India' };
+  const p = createDefaultPreferences();
+  p.filterEnabled = true;
+  p.country = { ...p.country, excludedCodes: [], blockedRegions: ['south_asia'], filteringMode: 'smooth',
+    unknownPolicy: 'neutral', requireConfirmedLocation: true };
+  const l0 = new L0BlockedAccounts();
+  const historical = enrichCountryAuditRecord(record, post, (id, handle) => geo.peek(id, handle));
+  expect(historical).toMatchObject({ matchedLocationCode: 'IN', matchedLocationLabel: 'India', reasons: earlier.reasons });
+  const current = () => currentCountryAuditLocation(historical, post, extractPreRenderConfig(p), geo, l0, now + 2);
+  expect(current()).toMatchObject({ label: 'Ukraine', accurate: false, status: 'allowed', reason: null });
+  p.country = { ...p.country, filteringMode: 'strict' };
+  expect(current()).toMatchObject({ label: 'Ukraine', status: 'excluded' });
+  expect(currentCountryAuditLocation(historical, { ...post, quotedPost: { ...post.quotedPost!, authorId: '999' } },
+    extractPreRenderConfig(p), geo, l0, now + 2)).toBeUndefined();
 });

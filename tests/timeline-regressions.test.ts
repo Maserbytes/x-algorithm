@@ -71,7 +71,8 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
           const image = payload.posts.find((post: { id: string }) => post.id === '142');
           if (payload.detector === 'image' && image?.media[0]) {
             scoredImages.add(image.media[0].url);
-            callback({ ok: true, matches: [{ id: '142', reason: 'Likely AI-generated image' }] });
+            const fixture = image.media[0].url.includes('/media/fixture?');
+            callback({ ok: true, matches: fixture ? [{ id: '142', reason: 'Likely AI-generated image' }] : [] });
           } else {
             callback({ ok: true, matches: [] });
           }
@@ -107,6 +108,32 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
     expect(document.querySelector('#post-142')?.getAttribute('data-xa-reason')).toBe('Likely AI-generated image'),
   );
   expect(scoredImages.size).toBe(1);
+
+  // X may rewrite text independently of the evaluated image. Keep the same hide
+  // while the rescan evaluates the card, without a visible intermediate frame.
+  const imagePost = document.querySelector<HTMLElement>('#post-142')!;
+  const hiddenChanges: MutationRecord[] = [];
+  const visibilityObserver = new MutationObserver((records) => hiddenChanges.push(...records));
+  visibilityObserver.observe(imagePost, { attributes: true, attributeFilter: ['data-xa-hidden'] });
+  for (const text of ['Updated display text', 'Updated display text again', 'Yet another rendering']) {
+    imagePost.querySelector('[data-testid="tweetText"]')!.textContent = text;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    expect(imagePost.getAttribute('data-xa-reason')).toBe('Likely AI-generated image');
+  }
+  visibilityObserver.disconnect();
+  expect(imagePost.getAttribute('data-xa-reason')).toBe('Likely AI-generated image');
+  expect(hiddenChanges).toHaveLength(0);
+
+  const picture = imagePost.querySelector('img')!;
+  picture.src = 'https://pbs.twimg.com/media/replaced?format=jpg';
+  await vi.waitFor(() => expect(imagePost.hasAttribute('data-xa-hidden')).toBe(false));
+  picture.src = 'https://pbs.twimg.com/media/fixture?format=jpg';
+  await vi.waitFor(() => expect(imagePost.getAttribute('data-xa-reason')).toBe('Likely AI-generated image'));
+  imagePost.querySelector<HTMLAnchorElement>('a[href="/account/status/142"]')!.href = '/account/status/242';
+  await vi.waitFor(() => {
+    expect(seenContentIds.has('242')).toBe(true);
+    expect(imagePost.hasAttribute('data-xa-hidden')).toBe(false);
+  });
 
   // Known blocked author from L1 cache is hidden immediately in DOM fallback
   const preblocked = document.createElement('article');

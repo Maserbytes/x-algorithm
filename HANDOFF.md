@@ -4,6 +4,14 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Filter recovery checkpoint · December 5, 2026
+
+Recovered Codex's 12 unfinished source and test files in a separate, recoverable local checkpoint. Kept its model diagnostics, quoted-text handling, Blocked Posts search and timeline changes. The live and stateless location paths now both let uncertain, nonexcluded evidence pass under Smooth / Leave them alone. Strict retains its confirmation policy; known direct, regional and overlapping exclusions still take priority. The historical audit keeps the original reason and location, separates current cached evidence, and shows the actual current location-policy outcome for the recorded numeric account identity. It does not rewrite old events.
+
+Repeated DOM rescans leave a valid neural hide intact, including text-only changes to an image-scored card. Replacing the evaluated photo or recycling the card for a different post clears the old hide. The fixture checks for zero hidden-attribute mutations during repeated rescans. Diagnostics record which model/input, inference or cache, score and threshold produced a new AI block. Local replay of the reported example produced two above-threshold Sieve scores (~0.9964 and ~0.9987); image provenance was not established. This is not evidence to change thresholds or degradation guards.
+
+Windows verification: targeted suite 38 passed / 1 skipped before the full run. Full suite 123 passed / 5 skipped (optional model/evaluation inputs), including the mixed-country fixture; typecheck, desktop/Android builds and both 44-file package contracts passed. Fresh development archives are suffixed filter-fixes to preserve the earlier packages. The signed-in Chrome candidate was staged temporarily, but popup access required foreground control, so individual account and real-feed flicker retests are not counted. The original desktop files and the enabled state were restored. No raw signed-in records or private model weights are included.
+
 ### Final validation checkpoint
 
 The integration branch includes 09f58d1, the reviewed Sieve Auto precheck adapted from Dot's 3dc0b25. Both Sieve modes reuse the prepared-image path. The unchanged runtime source passed 123 tests with one optional test skipped, typecheck, builds and both package contracts. The development ZIPs are in release under the 1.3.0 desktop and Edge Android names. Keep WASM single-threaded and Sieve Auto, ModernBERT and Potion opt-in.

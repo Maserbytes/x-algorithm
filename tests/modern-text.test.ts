@@ -79,3 +79,13 @@ it.runIf(process.env.XALG_LOCAL_MODERNBERT === '1')('compares actual JS tokeniza
   } finally { await tmr.release(); }
   console.info(JSON.stringify(observations));
 }, 120000);
+
+it('uses commentary for text eligibility without treating attributed dialogue as the author’s prose', () => {
+  const excerpt = 'This deliberate passage has enough fluent words to make the original post eligible once combined with the short comment about a model output in the conversation.';
+  const withText = (text: string) => ({ text, language: 'en' } as PostCandidate);
+  expect(textForAiDetection(withText('Sonnet shared this response: “' + excerpt + '”'))).toBeNull();
+  expect(textForAiDetection(withText('Sonnet shared this response:\n> ' + excerpt))).toBeNull();
+  const own = 'I tried the newest version at work today and honestly found the older version much easier to use because I had already learned where the settings were and could fix a small mistake without reading the full documentation.';
+  expect(textForAiDetection(withText(own + ' “' + excerpt + '”'))).toBe(own);
+  expect(textForAiDetection(withText(own + ' I called it “a useful surprise”.'))).toContain('“a useful surprise”');
+});

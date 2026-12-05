@@ -1,4 +1,4 @@
-import type { PostCandidate } from '../types/domain';
+import type { AiBlockEvidence, PostCandidate } from '../types/domain';
 
 export const AI_TEXT_WORD_MINIMUM = 35;
 export const AI_TEXT_THRESHOLD = 0.98;
@@ -52,6 +52,7 @@ export type AiImageTrace = {
 };
 export type AiDetectionResult = {
   imageTrace?: AiImageTrace[];
+  evidence?: Record<string, AiBlockEvidence>;
   outcomes: Array<{ id: string; outcome: AiOutcome }>;
   cacheHits: number;
   inferences: number;
@@ -143,6 +144,19 @@ export function aiModelMeta(kind: AiDetectorKind, model: AiModelChoice = 'legacy
     : AI_MODELS_META[kind];
 }
 
+export function aiBlockEvidence(
+  kind: AiDetectorKind, choice: AiModelChoice, value: string, inputKey: string, score: number,
+  source: AiBlockEvidence['source'], trace?: AiImageTrace,
+): AiBlockEvidence {
+  const model = aiModelMeta(kind, choice);
+  const detector = choice === 'sieve-auto' ? 'Sieve WebGPU FP16' : choice === 'sieve-q8' ? 'Sieve WASM QUInt8' :
+    choice === 'modernbert-q8' ? 'ModernBERT Q8' : kind === 'text' ? 'TMR Q8' : 'Tamarillo Image Tiny';
+  const rawLogits = trace?.first === undefined ? undefined : trace.second === undefined
+    ? [trace.first] : [trace.first, trace.second];
+  return { kind, detector, revision: model.revision, score, threshold: model.threshold, source,
+    input: kind === 'text' ? value.slice(0, 220) : value, inputKey, rawLogits };
+}
+
 export async function aiInputKey(kind: AiDetectorKind, value: string, modelChoice?: AiModelChoice): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -158,11 +172,13 @@ export function resolveCachedAiOutcomes(
   modelChoice?: AiModelChoice,
 ): {
   resolvedOutcomes: Map<string, AiOutcome>;
+  evidence: Record<string, AiBlockEvidence>;
   uncachedItems: AiInput[];
   cacheHits: number;
 } {
   const threshold = aiModelMeta(kind, modelChoice).threshold;
   const resolvedOutcomes = new Map<string, AiOutcome>();
+  const evidence: Record<string, AiBlockEvidence> = Object.create(null);
   const uncachedItems: AiInput[] = [];
   let cacheHits = 0;
 
@@ -178,7 +194,10 @@ export function resolveCachedAiOutcomes(
       }
       itemHits++;
       bestScore = Math.max(bestScore, score);
-      if (bestScore >= threshold) break;
+      if (bestScore >= threshold) {
+        evidence[item.id] = aiBlockEvidence(kind, modelChoice ?? 'legacy', value, keys.get(value)!, score, 'service-cache');
+        break;
+      }
     }
     if (bestScore >= threshold) {
       cacheHits += itemHits;
@@ -191,7 +210,7 @@ export function resolveCachedAiOutcomes(
     }
   }
 
-  return { resolvedOutcomes, uncachedItems, cacheHits };
+  return { resolvedOutcomes, uncachedItems, cacheHits, evidence };
 }
 
 const attachedAiCaption = /^(?:(?:my |an? )?AI[- ]generated (?:art(?:work)?|illustration|image|photo|portrait)s?|(?:artwork|illustration|image|photo|portrait) generated (?:with|by|using) (?:AI|Midjourney|Stable Diffusion|FLUX|DALL[·-]?E|Nano Banana))[.!]?$/i;
@@ -234,7 +253,13 @@ export function neuralAiEnabled(filters: { hideAiGeneratedContent: boolean; aiGe
 
 export function textForAiDetection(post: PostCandidate): string | null {
   if (!/^en(?:-|$)/i.test(post.language)) return null;
-  const text = post.text.replace(/https?:\/\/\S+|(?<!\w)@[a-z0-9_]+/gi, '').trim().slice(0, 3500);
+  // X quote-post text is already separate. Exclude explicitly marked in-body excerpts
+  // before eligibility, while preserving ordinary short quoted phrases in the author's prose.
+  const ownText = post.text
+    .replace(/^[ \t]*>[^\r\n]*(?:\r?\n|$)/gm, ' ')
+    .replace(/“[^”]+”|"[^"]+"/g, (excerpt) =>
+      (excerpt.match(/[a-z]+(?:'[a-z]+)?/gi)?.length ?? 0) >= 12 ? ' ' : excerpt);
+  const text = ownText.replace(/https?:\/\/\S+|(?<!\w)@[a-z0-9_]+/gi, '').trim().slice(0, 3500);
   const letters = text.match(/\p{L}/gu)?.length ?? 0;
   const latinLetters = text.match(/\p{Script=Latin}/gu)?.length ?? 0;
   if (latinLetters < letters * 0.9) return null;

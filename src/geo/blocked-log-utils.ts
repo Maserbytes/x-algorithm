@@ -1,5 +1,6 @@
 import type { FilteredPostRecord, GeoMetadata, PostCandidate } from '../types/domain';
 import { COUNTRIES, formatGeoProvenanceLabel, relatedLocationAuthors } from './countries';
+import { evaluatePostPreRender, type L0BlockedAccounts, type L1CountryCache, type PreRenderFilterConfig } from './country-cache';
 
 export function formatBlockedStageLabel(stage?: FilteredPostRecord['blockedStage']): string {
   switch (stage) {
@@ -64,6 +65,26 @@ export function enrichCountryAuditRecord(
       matchedLocationLabel: cachedGeo.label,
       matchedProvenance: cachedGeo.provenance,
     } : {}),
+  };
+}
+
+export function currentCountryAuditLocation(
+  rec: FilteredPostRecord, post: PostCandidate | undefined, config: PreRenderFilterConfig,
+  cache: L1CountryCache, blocked: L0BlockedAccounts, now = Date.now(),
+): FilteredPostRecord['currentLocation'] {
+  if (!post) return;
+  const matched = [{ id: post.authorId, handle: post.authorHandle }, ...relatedLocationAuthors(post)]
+    .find(({ id, handle }) => /^\d+$/.test(id) && handle.toLowerCase() === rec.matchedHandle);
+  if (!matched) return;
+  const entry = cache.peek(matched.id, matched.handle);
+  if (!entry || entry.accountId !== matched.id) return;
+  const decision = evaluatePostPreRender({ id: post.id, authors: [matched] }, {
+    ...config, blockedHandles: [], blockedOverrideHandles: [],
+  }, cache, now, blocked);
+  return {
+    label: entry.label ?? entry.code, provenance: entry.provenance, accurate: entry.locationAccurate,
+    status: decision.verdict === 'block_country' ? 'excluded' : decision.verdict === 'withhold_strict' ? 'withheld' : 'allowed',
+    reason: decision.reason,
   };
 }
 

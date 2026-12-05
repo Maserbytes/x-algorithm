@@ -23,7 +23,7 @@ import {
   type PreRenderFilterConfig,
 } from '../geo/country-cache';
 import { liveFilterSettings } from '../geo/feed-country-plan';
-import { hasStandaloneAiMediaCredit, neuralAiEnabled, textForAiDetection, photosForAiDetection, type AiDetectionResult } from '../ml/ai-content';
+import { hasStandaloneAiMediaCredit, neuralAiEnabled, textForAiDetection, photosForAiDetection, selectedAiImageModel, type AiDetectionResult, type AiDetectorKind } from '../ml/ai-content';
 import { L1_GEO_STORAGE_KEY, PREFS_KEY } from '../storage/db';
 import type { FeedSource, PostCandidate, PostFormat, PostMedia, UserPreferences } from '../types/domain';
 import { isNativeAd } from './native-ads';
@@ -50,6 +50,7 @@ const ARTICLE = '[data-testid="tweet"]';
 const COLUMN = ':is([data-testid="primaryColumn"], main, [role="main"])';
 const AD_WIDGET = '[data-testid="trend"], [data-testid="eventHero"], [data-testid="UserCell"]';
 const HIDDEN_ATTR = 'data-xa-hidden';
+const neuralHides = new WeakMap<HTMLElement, { id: string; detector: AiDetectorKind; inputs: string }>();
 const LOCATION_HIDDEN = 'data-xa-location-blocked';
 const FROZEN_ATTR = 'data-xa-frozen';
 const MAX_CONTENT_BATCH = 20;
@@ -574,7 +575,14 @@ function indexArticleAuthors(article: HTMLElement, newAuthors: string[], oldAuth
   }
 }
 
+function neuralInputs(post: PostCandidate, detector: AiDetectorKind): string {
+  return detector === 'text'
+    ? textForAiDetection(post) ?? ''
+    : JSON.stringify(photosForAiDetection(post, selectedAiImageModel(prefs!.filters)).sort());
+}
+
 function restoreArticle(article: HTMLElement): void {
+  neuralHides.delete(article);
   article.removeAttribute(HIDDEN_ATTR);
   article.removeAttribute(LOCATION_HIDDEN);
   article.removeAttribute('data-xa-reason');
@@ -602,20 +610,23 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
   if (!verdict.collapseReason) article.removeAttribute('data-xa-user-revealed');
   if (verdict.collapseReason && article.hasAttribute('data-xa-user-revealed')) return;
 
-  article.setAttribute(HIDDEN_ATTR, '1');
+  if (!article.hasAttribute(HIDDEN_ATTR)) article.setAttribute(HIDDEN_ATTR, '1');
   article.toggleAttribute('data-xa-hard-decision', Boolean(verdict.hard) ||
     verdict.category === 'country' || verdict.category === 'account');
   article.toggleAttribute('data-xa-neural-decision', Boolean(verdict.neural));
+  if (!verdict.neural) neuralHides.delete(article);
   domHiddenPostIds.add(verdict.id);
   if (domHiddenPostIds.size > 5000) domHiddenPostIds.delete(domHiddenPostIds.values().next().value!);
   article.toggleAttribute(LOCATION_HIDDEN, verdict.category === 'country');
-  article.setAttribute('data-xa-reason', reason || 'Hidden by X Algorithm');
+  const label = reason || 'Hidden by X Algorithm';
+  if (article.getAttribute('data-xa-reason') !== label) article.setAttribute('data-xa-reason', label);
   if (verdict.collapseReason && !previous?.matches('.xa-reveal')) {
     const reveal = document.createElement('button');
     reveal.type = 'button';
     reveal.className = 'xa-filter-toggle xa-reveal';
     reveal.textContent = 'Show post · ' + reason;
     reveal.addEventListener('click', () => {
+      if (identityOf(article)?.id !== verdict.id || reveal.nextElementSibling !== article) return;
       restoreArticle(article);
       article.setAttribute('data-xa-user-revealed', '1');
       updateStatusControls();
@@ -999,6 +1010,7 @@ function drainAiContent(preferred?: keyof typeof aiPending): void {
           !article.hasAttribute('data-xa-hard-decision') &&
           !(prefs?.filters.hideAdsPromotions && article.hasAttribute('data-xa-native-ad'))) {
         applyDecision(article, { id, keep: false, reasons: [reason], category: 'spam_safety', detector: 'ai', neural: true });
+        neuralHides.set(article, { id, detector, inputs: neuralInputs(work.state.post, detector) });
       }
       if (detector === 'image' && diagnostics.enabled && identityOf(article)?.id === id) {
         article.setAttribute('data-xa-ai-trace', JSON.stringify({
@@ -1340,10 +1352,13 @@ function evaluateSingleArticle(
     return unknownToQueue;
   }
 
+  const neuralHide = neuralHides.get(article);
+  const neuralInputChanged = neuralHide && (neuralHide.id !== id ||
+    (prev?.sig !== sig && neuralHide.inputs !== neuralInputs(post, neuralHide.detector)));
   if (
     article.hasAttribute('data-xa-hard-decision') ||
     (!shouldRunContent && article.hasAttribute(HIDDEN_ATTR)) ||
-    (prev?.sig !== sig && article.hasAttribute('data-xa-neural-decision'))
+    neuralInputChanged
   ) {
     queueWrite(() => restoreArticle(article));
   }
@@ -2077,6 +2092,10 @@ function attachTimelineObserver(): void {
             collect(image, false, true);
           }
         }
+        continue;
+      }
+      const changedNodes = [...record.addedNodes, ...record.removedNodes];
+      if (changedNodes.length && changedNodes.every((node) => node instanceof Element && node.matches('.xa-reveal'))) {
         continue;
       }
       collect(record.target, false, true);

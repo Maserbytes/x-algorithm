@@ -454,6 +454,18 @@ export interface RankedPost {
   explanationSummary: string;
 }
 
+export interface AiBlockEvidence {
+  kind: 'text' | 'image';
+  detector: string;
+  revision: string;
+  score: number;
+  threshold: number;
+  source: 'service-cache' | 'worker-cache' | 'worker';
+  input: string;
+  inputKey: string;
+  rawLogits?: number[];
+}
+
 export interface FilteredPostRecord {
   postId: string;
   authorHandle: string;
@@ -462,6 +474,9 @@ export interface FilteredPostRecord {
   reasons: string[];
   category: 'topic' | 'country' | 'ragebait' | 'format' | 'account' | 'language' | 'spam_safety';
   detector?: 'ragebait' | 'ai';
+  aiEvidence?: AiBlockEvidence;
+  /** Viewer-only status of the account that matched the historical event. */
+  currentLocation?: { label: string | null; provenance: GeoProvenance; accurate: boolean | null; status: 'allowed' | 'excluded' | 'withheld'; reason: string | null };
   contentFingerprint?: string;
   sources: FeedSource[];
   timestamp: number;

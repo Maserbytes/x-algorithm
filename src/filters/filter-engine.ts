@@ -8,7 +8,7 @@ import type {
   UserPreferences,
 } from '../types/domain';
 import { RAGEBAIT_CATEGORIES } from '../presets/defaults';
-import { checkLocationRule } from '../geo/country-cache';
+import { checkLocationBlock } from '../geo/country-cache';
 import { organicPromotionReason } from './promotion';
 
 export interface FilterEvaluation {
@@ -51,7 +51,7 @@ function blocked(category: FilteredPostRecord['category'], reason: string): Filt
 }
 
 export function locationBlock(geo: GeoMetadata | null, prefs: UserPreferences): string | null {
-  return checkLocationRule(geo, prefs.country);
+  return checkLocationBlock(geo, prefs.country);
 }
 
 type RelatedLocation = { handle: string; geo: GeoMetadata | null };

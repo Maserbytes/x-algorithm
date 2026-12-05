@@ -475,6 +475,9 @@ describe('v1.3.0 integration audit regressions', () => {
     expect(res.cacheHits).toBe(2);
     expect(res.resolvedOutcomes.get('1')).toBe('likely');
     expect(res.resolvedOutcomes.get('2')).toBe('no_evidence');
+    expect(res.evidence['1']).toMatchObject({ detector: 'TMR Q8', revision: AI_MODELS_META.text.revision,
+      score: AI_MODELS_META.text.threshold, threshold: AI_MODELS_META.text.threshold, source: 'service-cache', inputKey: k1 });
+    expect(res.evidence['2']).toBeUndefined();
     expect(res.uncachedItems.map((i) => i.id)).toEqual(['3']);
   });
 

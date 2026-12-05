@@ -2,7 +2,7 @@ import type { Pixels } from './sieve/pixels.js';
 import { readAiScores, writeAiScores } from '../storage/db';
 import {
   AI_MODELS_META,
-  aiInputKey, aiModelMeta, type AiModelChoice, type AiImageTrace,
+  aiBlockEvidence, aiInputKey, aiModelMeta, type AiModelChoice, type AiImageTrace,
   type AiDetectionResult,
   type AiDetectorKind,
   type AiInput,
@@ -12,7 +12,7 @@ import {
 
 export type { AiDetectionResult, AiDetectorKind, AiInput, AiOutcome } from './ai-content';
 
-type Score = { label: string; score: number };
+type Score = { label: string; score: number; rawLogits?: number[] };
 type Detector = {
   classify(value: string, isObsolete: () => boolean, onImageLoad: (ms: number) => void, signal?: AbortSignal, trace?: AiImageTrace): Promise<Score[] | 'abstained' | null>;
   classifyPrepared?(image: Pixels, isObsolete: () => boolean, signal?: AbortSignal, trace?: AiImageTrace): Promise<Score[] | 'abstained' | null>;
@@ -152,11 +152,22 @@ export async function detectAiBatch(
     const key = cacheKey(value);
     return key === undefined ? undefined : scored.get(key) ?? cached.get(key);
   };
+  const recordHit = (id: string, value: string, score: number, trace?: AiImageTrace, rawLogits?: number[]) => {
+    const key = cacheKey(value);
+    if (!key) return;
+    const choice = adaptive && key !== fp16Keys!.get(value) ? 'sieve-q8' : modelChoice;
+    result.evidence ??= Object.create(null);
+    const hit = aiBlockEvidence(kind, choice, value, key, score, trace ? 'worker' : 'worker-cache', trace);
+    if (rawLogits) hit.rawLogits = rawLogits;
+    result.evidence![id] = hit;
+  };
   let loadFailed = false;
   for (const { id, values } of items) {
     // A score completed by an earlier job can resolve the entire post. Do not
     // evict the resident model just to score a sibling photo unnecessarily.
-    if (values.some((value) => (getScore(value) ?? 0) >= model.threshold)) {
+    const cachedMatch = values.find((value) => (getScore(value) ?? 0) >= model.threshold);
+    if (cachedMatch !== undefined) {
+      recordHit(id, cachedMatch, getScore(cachedMatch)!);
       result.cacheHits++;
       if (traces) for (const url of values) {
         const score = getScore(url);
@@ -169,6 +180,8 @@ export async function detectAiBatch(
     let incomplete: 'failed' | 'deferred' | 'abstained' | undefined;
     for (const value of values) {
       let score = getScore(value);
+      let inferenceTrace: AiImageTrace | undefined;
+      let rawLogits: number[] | undefined;
       if (score !== undefined) {
         result.cacheHits++;
         traces?.push({ id, url: value, stage: 'worker-cache', score });
@@ -183,7 +196,7 @@ export async function detectAiBatch(
         continue;
       } else {
         let prepared: Pixels | undefined;
-        const trace: AiImageTrace | undefined = traces && { id, url: value, stage: 'worker' };
+        const trace: AiImageTrace = { id, url: value, stage: 'worker' };
         if (trace) traces?.push(trace);
         const recordImageLoad = (ms: number) => { result.imageLoadMs += ms; if (trace) trace.imageMs = ms; };
         if (!detector) {
@@ -246,7 +259,10 @@ export async function detectAiBatch(
           result.cacheHits++;
           traces?.push({ id, url: value, stage: 'worker-cache', score: known });
           bestScore = Math.max(bestScore, known);
-          if (bestScore >= model.threshold) break;
+          if (bestScore >= model.threshold) {
+            recordHit(id, value, known);
+            break;
+          }
           continue;
         }
         const started = performance.now();
@@ -264,11 +280,14 @@ export async function detectAiBatch(
             incomplete ??= 'abstained';
             continue;
           }
-          score = scores.find((entry) => entry.label.toLowerCase() === model.label)?.score;
+          const match = scores.find((entry) => entry.label.toLowerCase() === model.label);
+          score = match?.score;
+          rawLogits = match?.rawLogits;
           if (score === undefined || !Number.isFinite(score) || score < 0 || score > 1) {
             throw new Error('Missing expected AI classification score');
           }
-          if (trace) trace.score = score;
+          trace.score = score;
+          inferenceTrace = trace;
           const key = cacheKey(value);
           if (key !== undefined) scored.set(key, score);
           result.inferences++;
@@ -287,7 +306,10 @@ export async function detectAiBatch(
         }
       }
       bestScore = Math.max(bestScore, score);
-      if (bestScore >= model.threshold) break;
+      if (bestScore >= model.threshold) {
+        recordHit(id, value, score, inferenceTrace, rawLogits);
+        break;
+      }
     }
     const outcome = bestScore >= model.threshold ? 'likely' : incomplete ??
       (bestScore >= 0.8 ? 'ambiguous' : 'no_evidence');

@@ -130,6 +130,7 @@ function PopupApp() {
   const [recentBlocks, setRecentBlocks] = useState<{ items: FilteredPostRecord[]; totalCount: number } | null>(null);
   const [recentBlocksLoading, setRecentBlocksLoading] = useState(false);
   const [recentBlocksError, setRecentBlocksError] = useState(false);
+  const [blockedQuery, setBlockedQuery] = useState('');
   const [showCountryBlocked, setShowCountryBlocked] = useState(false);
   const [blockedPosts, setBlockedPosts] = useState<FilteredPostRecord[]>([]);
   const [blockedTotal, setBlockedTotal] = useState(0);
@@ -161,7 +162,7 @@ function PopupApp() {
     setRecentBlocksError(false);
     try {
       const result = await sendBg<{ ok: boolean; items: FilteredPostRecord[]; totalCount: number }>(
-        'xalg:get_blocked_posts', { limit: 60 },
+        'xalg:get_blocked_posts', { limit: 60, query: blockedQuery },
       );
       if (result.ok) setRecentBlocks(result);
       else setRecentBlocksError(true);
@@ -695,6 +696,12 @@ function PopupApp() {
 
         {section === 'blocked' && (
           <div class="xa-section">
+            <form onSubmit={(event) => { event.preventDefault(); void loadRecentBlocks(); }}>
+              <input class="xa-search" type="search" aria-label="Search blocked posts"
+                placeholder="Search account, post ID or text" maxLength={100} value={blockedQuery}
+                onInput={(event) => setBlockedQuery(event.currentTarget.value)} />
+              <button type="submit" class="xa-chip" disabled={recentBlocksLoading}>Search</button>
+            </form>
             <div class="xa-blocked-toolbar">
               <span>{recentBlocks ? `Showing ${recentBlocks.items.length} of ${recentBlocks.totalCount} logged` : 'AI and country filters'}</span>
               <button type="button" class="xa-chip" disabled={recentBlocksLoading} onClick={() => void loadRecentBlocks()}>
@@ -703,10 +710,15 @@ function PopupApp() {
             </div>
             {recentBlocksError && <p role="alert" class="xa-note">Could not load blocked posts.</p>}
             {recentBlocks?.items.length === 0 && !recentBlocksLoading && !recentBlocksError &&
-              <p class="xa-note">No AI or country blocks have been logged yet.</p>}
+              <p class="xa-note">No AI or country blocks match this view.</p>}
+            <p class="xa-note">These entries record past filtering decisions.</p>
             <div class="xa-blocked-list">
               {recentBlocks?.items.map((post) => {
                 const geo = post.category === 'country' ? formatBlockedLocationSummary(post) : null;
+                const current = post.currentLocation;
+                const ai = post.aiEvidence;
+                const locationStatus = current?.status === 'excluded' ? 'Blocked by current location rules' :
+                  current?.status === 'withheld' ? 'Awaiting verification' : 'Not blocked by current location rules';
                 return (
                   <article key={`${post.postId}-${post.category}-${post.timestamp}`} class="xa-blocked-card">
                     <div class="xa-blocked-head">
@@ -715,9 +727,32 @@ function PopupApp() {
                     </div>
                     <div class="xa-blocked-badges">
                       <span class={`xa-blocked-pill${geo ? ' is-geo' : ''}`}>{geo ? 'Country / region' : 'AI'}</span>
-                      {geo && <span class="xa-blocked-pill">{geo.locationText}</span>}
+                      {geo && <span class="xa-blocked-pill">At block · {post.locationFromCurrentCache ? 'Not recorded' : geo.locationText}</span>}
+                      {ai && <span class="xa-blocked-pill">{ai.detector}</span>}
                     </div>
                     <div class="xa-blocked-reason">{post.reasons.join(' · ')}</div>
+                    {geo && <div class="xa-blocked-snippet">
+                      @{geo.matchedHandle}{post.locationFromCurrentCache ? '' : ' · ' + geo.provenanceText}
+                    </div>}
+                    {!current && geo && post.locationFromCurrentCache && <div class="xa-blocked-snippet">
+                      Current cache · {geo.locationText}
+                    </div>}
+                    {current && <div class="xa-blocked-snippet">
+                      Current location · {current.label ?? 'Unknown'} · {locationStatus}
+                      {current.accurate === false ? ' · X marked the location as inaccurate' : ''}
+                      {current.reason ? ' · ' + current.reason : ''}
+                    </div>}
+                    {ai && <details class="xa-blocked-snippet">
+                      <summary>Score {ai.score.toFixed(4)} · threshold {ai.threshold.toFixed(2)} · {
+                        ai.source === 'worker' ? 'inference' : ai.source === 'service-cache' ? 'background cache' : 'worker cache'
+                      }</summary>
+                      <div>Model revision {ai.revision}</div>
+                      <div>{ai.rawLogits ? 'Raw logits ' + ai.rawLogits.map((logit) => logit.toFixed(4)).join(', ') : 'Raw logits unavailable'}</div>
+                      <div style={{ overflowWrap: 'anywhere' }}>{ai.kind === 'text' ? 'Evaluated text preview · ' : 'Evaluated image · '}{ai.input}</div>
+                      <div style={{ overflowWrap: 'anywhere' }}>Input SHA-256 {ai.inputKey.split(':').at(-1)}</div>
+                    </details>}
+                    {!geo && !ai && post.reasons.some((reason) => reason.startsWith('Likely AI-generated')) &&
+                      <div class="xa-blocked-snippet">Model and score were unavailable for this event.</div>}
                     {post.textSnippet && <div class="xa-blocked-snippet">{post.textSnippet}</div>}
                     <div class="xa-blocked-links">
                       <a href={buildPostUrl(post.authorHandle, post.postId)} target="_blank" rel="noreferrer">View on X ↗</a>

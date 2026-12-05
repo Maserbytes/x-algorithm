@@ -51,7 +51,8 @@ export async function loadModernTextDetector(wasmBaseUrl?: string) {
       });
       if (signal?.aborted || isObsolete()) return null;
       if (logits?.type !== 'float32' || logits.dims.join() !== '1,2') throw new Error('Invalid ModernBERT output tensor');
-      return [{ label: 'ai_generated', score: modernTextProbability(logits.data as Float32Array) }];
+      const rawLogits = Array.from(logits.data as Float32Array);
+      return [{ label: 'ai_generated', score: modernTextProbability(rawLogits), rawLogits }];
     },
     dispose: () => session.release(),
   };

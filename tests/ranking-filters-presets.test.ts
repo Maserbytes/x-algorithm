@@ -239,7 +239,7 @@ describe('Ranking, Filtering, Presets & Analytics', () => {
 });
 
 
-it('clears only confirmed locations when country exclusions are active', () => {
+it('honors Smooth leave-alone and Strict confirmation in ranked and fallback location checks', () => {
   const prefs = createDefaultPreferences();
   prefs.country.excludedCodes = ['IN'];
   const post = makePost('9', 'A regular update');
@@ -250,6 +250,9 @@ it('clears only confirmed locations when country exclusions are active', () => {
   prefs.accountOverrides[post.authorHandle] = { handle: post.authorHandle, mode: 'whitelist_bypass', weightOffset: 100, updatedAt: 1 };
   expect(evaluateHardFilters(post, geo('India'), prefs)?.reasons).toContain('Excluded country/region (India)');
   expect(evaluateHardFilters(post, geo('Japan'), prefs)).toBeNull();
+  expect(evaluateHardFilters(post, geo('Japan', false), prefs)).toBeNull();
+  expect(evaluateHardFilters(post, null, prefs)).toBeNull();
+  prefs.country.filteringMode = 'strict';
   expect(evaluateHardFilters(post, geo('Japan', false), prefs)?.passed).toBe(false);
   expect(evaluateHardFilters(post, geo('South Asia'), prefs)?.passed).toBe(false);
   expect(evaluateHardFilters(post, geo('East Asia'), prefs)).toBeNull();

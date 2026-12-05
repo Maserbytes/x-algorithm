@@ -308,6 +308,30 @@ function checkUmbrellaOverlap(
   return { umbrella, overlapsBlocked };
 }
 
+function matchesExplicitLocationExclusion(
+  code: string | null, region: string | null, umbrellaOverlaps: boolean | undefined, rules: CompiledCountryRules,
+): boolean {
+  return Boolean((region && rules.blockedRegionsSet.has(region)) ||
+    (region && code?.startsWith('REG:') && rules.requireConfirmed && rules.overlappingRegionsSet.has(region)) ||
+    (code && rules.excludedSet.has(code)) || umbrellaOverlaps);
+}
+
+// The stateless fallback/ranking path has no pending lookup state. In Smooth
+// neutral mode a lack of confirmation is not a hard exclusion anywhere.
+export function checkLocationBlock(
+  geo: Parameters<typeof checkLocationRule>[0], country: CountrySettings,
+): string | null {
+  const reason = checkLocationRule(geo, country);
+  if (!reason || country.filteringMode === 'strict' || country.unknownPolicy === 'hide') return reason;
+  const rules = compileCountryRules(country);
+  const raw = normalizeCountryCode(geo?.code);
+  const code = raw && !raw.startsWith('RAW:') ? raw : null;
+  const region = code ? getAuthoritativeRegionForCode(code) ??
+    (code.startsWith('REG:') ? normalizeRegionId(geo?.macroRegion) : null) : null;
+  return matchesExplicitLocationExclusion(code, region, raw?.startsWith('RAW:') ?
+    checkUmbrellaOverlap(raw, rules)?.overlapsBlocked : false, rules) ? reason : null;
+}
+
 export function checkLocationRule(
   geo: Pick<L1GeoEntry, 'code' | 'label' | 'macroRegion' | 'provenance' | 'locationAccurate'> | null,
   country: CountrySettings,
@@ -344,6 +368,9 @@ export function checkLocationRule(
       (geo.provenance === 'platform_inferred' ||
         (!rules.lookupPlatform && geo.provenance === 'profile_self_reported')),
   );
+  if (code?.startsWith('REG:') && authoritativeRegion && rules.overlappingRegionsSet.has(authoritativeRegion)) {
+    return 'Broad region overlaps excluded country/region (' + (REGION_LABEL_MAP.get(authoritativeRegion) ?? authoritativeRegion) + ')';
+  }
   if (trusted && code && getCountryByCode(code)) {
     return null;
   }
@@ -643,13 +670,10 @@ export class L1CountryCache {
     const ruleReason = checkLocationRule(entry, country);
     const normCode = normalizeCountryCode(entry.code);
     const code = normCode && !normCode.startsWith('RAW:') ? normCode : null;
-    const authRegion = code ? getAuthoritativeRegionForCode(code) ?? normalizeRegionId(entry.macroRegion) : null;
+    const authRegion = code ? getAuthoritativeRegionForCode(code) ??
+      (code.startsWith('REG:') ? normalizeRegionId(entry.macroRegion) : null) : null;
     const umbrellaCheck = normCode?.startsWith('RAW:') ? checkUmbrellaOverlap(normCode, rules) : null;
-    const isExplicitCountryOrRegionBlock = Boolean(
-      (authRegion && rules.blockedRegionsSet.has(authRegion)) ||
-      (code && rules.excludedSet.has(code)) ||
-      umbrellaCheck?.overlapsBlocked,
-    );
+    const isExplicitCountryOrRegionBlock = matchesExplicitLocationExclusion(code, authRegion, umbrellaCheck?.overlapsBlocked, rules);
 
     // Explicitly excluded country/region or un-clearable overlapping region stays blocked even while stale/re-verifying
     if (ruleReason) {
@@ -661,22 +685,14 @@ export class L1CountryCache {
           needsLookup: canLookup && !isFreshPlatform && !isNegativelyCached && !isTempFailed && !this.isPending(normHandle, now),
         };
       }
-      if (entry.provenance === 'platform_inferred' && (code || umbrellaCheck)) {
-        // Keep previously flagged platform records excluded across cache refresh without exposing them in Smooth mode
-        return {
-          status: 'excluded',
-          entry,
-          reason: ruleReason,
-          needsLookup: canLookup && !isFreshPlatform && !isNegativelyCached && !isTempFailed && !this.isPending(normHandle, now),
-        };
-      }
-      if (isFreshPlatform && normCode?.startsWith('RAW:')) {
-        // Fresh platform metadata returned an unmapped non-ISO string; avoid re-querying X until nextRefreshAt
+      if (entry.provenance === 'platform_inferred' && (code || umbrellaCheck || isFreshPlatform && normCode?.startsWith('RAW:'))) {
+        // A platform label may be marked inaccurate or too broad to clear the rules.
+        // Apply the uncertainty policy; only explicit matches above are exclusions.
         return {
           status: 'unavailable',
           entry,
           reason: ruleReason,
-          needsLookup: false,
+          needsLookup: canLookup && !isFreshPlatform && !isNegativelyCached && !isTempFailed && !this.isPending(normHandle, now),
         };
       }
       if (validHandle && this.isPending(normHandle, now)) {

@@ -1,5 +1,5 @@
 import { matchMediaTile, type MediaTileIdentity } from '../ml/search-media';
-import { enrichCountryAuditRecord, hasRecordedLocation } from '../geo/blocked-log-utils';
+import { currentCountryAuditLocation, enrichCountryAuditRecord, hasRecordedLocation } from '../geo/blocked-log-utils';
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
 import {
   aiInputKey, aiModelMeta, selectedAiImageModel, selectedAiTextModel, type AiImageTrace, type SieveBackendStatus, type AiModelChoice,
@@ -1838,7 +1838,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const distinctValues = modelChoice === 'sieve-auto' ? [] : [...new Set(items.flatMap(({ values }) => values))];
       const keys = new Map(await Promise.all(distinctValues.map(async (value) => [value, await aiInputKey(kind, value, modelChoice)] as const)));
       const cachedScores = keys.size ? await readAiScores([...keys.values()]).catch(() => new Map<string, number>()) : new Map<string, number>();
-      const { resolvedOutcomes, uncachedItems, cacheHits: swCacheHits } = resolveCachedAiOutcomes(kind, items, keys, cachedScores, modelChoice);
+      const { resolvedOutcomes, uncachedItems, cacheHits: swCacheHits, evidence } = resolveCachedAiOutcomes(kind, items, keys, cachedScores, modelChoice);
       if (imageTrace) for (const item of items) for (const url of item.values) {
         const score = cachedScores.get(keys.get(url)!);
         if (resolvedOutcomes.has(item.id)) imageTrace.push({ id: item.id, url, stage: score === undefined ? 'skipped' : 'service-cache', score });
@@ -1874,6 +1874,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return { ok: false, matches: gridMatches, gridChecked, status: state, error: result?.error, imageTrace };
         }
         const workerRes = result.result as AiDetectionResult;
+        Object.assign(evidence, workerRes.evidence);
         queueWaitMs = typeof result.queueWaitMs === 'number' && Number.isFinite(result.queueWaitMs) ? result.queueWaitMs : 0;
         if (workerRes.imageTrace) imageTrace?.push(...workerRes.imageTrace.map((row) => ({ ...row, queueMs: queueWaitMs })));
         const workerOutcomes = new Map(workerRes.outcomes.map((row) => [row.id, row.outcome]));
@@ -1929,7 +1930,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (matchedPosts.length) {
         logged = await saveFilteredLog(matchedPosts.map((post) => ({
           postId: post.id, authorHandle: post.authorHandle, reasons: [reason], category: 'spam_safety',
-          detector: 'ai', contentFingerprint: contentFingerprint(post, 'ai'), textSnippet: post.text.slice(0, 220),
+          detector: 'ai', aiEvidence: evidence[post.id],
+          contentFingerprint: contentFingerprint(post, 'ai'), textSnippet: post.text.slice(0, 220),
           sources: post.sources, timestamp: Date.now(),
         }))).then(() => diagnostics ? matchedPosts.map(({ id }) => id) : undefined, () => undefined);
       }
@@ -1976,12 +1978,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const includeAi = type === 'xalg:get_blocked_posts';
       await ensureL1Hydrated();
       const limit = Math.max(1, Math.min(500, Number(message.payload?.limit) || 200));
+      const query = includeAi && typeof message.payload?.query === 'string'
+        ? message.payload.query.trim().replace(/^@/, '').toLowerCase().slice(0, 100) : '';
       const allLog = await getFilteredLog().catch(() => [] as FilteredPostRecord[]);
       const matches = allLog
-        .filter((row) => row.category === 'country' || (includeAi && row.detector === 'ai'))
+        .filter((row) => (row.category === 'country' || (includeAi && row.detector === 'ai')) &&
+          (!query || [row.postId, row.authorHandle, row.matchedHandle, row.textSnippet]
+            .some((value) => value?.toLowerCase().includes(query))))
         .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
       const sliced = matches.slice(0, limit);
-      const lookupIds = sliced.filter((rec) => !rec.textSnippet || (rec.category === 'country' && !hasRecordedLocation(rec))).map((rec) => rec.postId);
+      const auditConfig = includeAi ? extractPreRenderConfig(await getPrefs()) : null;
+      const lookupIds = sliced.filter((rec) => !rec.textSnippet ||
+        (rec.category === 'country' && (auditConfig || !hasRecordedLocation(rec)))).map((rec) => rec.postId);
       const postLookup = new Map<string, PostCandidate>();
       if (lookupIds.length) {
         const foundPosts = await getPostsById(lookupIds).catch(() => []);
@@ -1991,9 +1999,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       const enriched = sliced.map((rec) => {
         const post = postLookup.get(rec.postId);
-        return rec.category === 'country'
-          ? enrichCountryAuditRecord(rec, post, (id, handle) => swL1Cache.get(id, handle))
-          : { ...rec, textSnippet: rec.textSnippet || post?.text.slice(0, 220) };
+        if (rec.category !== 'country') return { ...rec, textSnippet: rec.textSnippet || post?.text.slice(0, 220) };
+        const historical = enrichCountryAuditRecord(rec, post, (id, handle) => swL1Cache.peek(id, handle));
+        if (!auditConfig) return historical;
+        const currentLocation = currentCountryAuditLocation(historical, post, auditConfig, swL1Cache, swL0Blocked);
+        return currentLocation ? { ...historical, currentLocation } : historical;
       });
       return { ok: true, totalCount: matches.length, items: enriched };
     }
