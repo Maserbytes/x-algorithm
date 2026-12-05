@@ -481,6 +481,8 @@ export interface FilteredPostRecord {
   sources: FeedSource[];
   timestamp: number;
   matchedHandle?: string;
+  /** Viewer-only role inferred from the saved post, when its relationship is still available. */
+  matchedAccountRole?: 'quoted' | 'reposter';
   matchedLocationCode?: string | null;
   matchedLocationLabel?: string | null;
   matchedProvenance?: GeoProvenance;

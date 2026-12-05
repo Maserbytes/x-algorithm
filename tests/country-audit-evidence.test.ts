@@ -35,9 +35,24 @@ describe('country audit attribution', () => {
     expect(geo.get(post.authorId, 'quoted')?.code).toBe('JP'); // The previous call mixed two different accounts.
     const audit = enrichCountryAuditRecord(earlier, post, (id, handle) => geo.get(id, handle));
     expect(audit).toMatchObject({ matchedHandle: 'quoted', matchedLocationCode: 'IN', locationFromCurrentCache: true });
+    expect(formatBlockedLocationSummary(audit)).toMatchObject({ matchedAccountLabel: 'Quoted author', isDifferentAccount: true });
     expect(formatBlockedLocationSummary(audit).provenanceText).toMatch(/^Current cache/);
     expect(audit.blockedStage).toBeUndefined();
     expect(formatBlockedStageLabel(audit.blockedStage)).toBe('Stage not recorded');
+  });
+
+  it('distinguishes original and reposting accounts without guessing missing or ambiguous roles', () => {
+    const show = (row: FilteredPostRecord, candidate?: PostCandidate) =>
+      formatBlockedLocationSummary(enrichCountryAuditRecord(row, candidate, () => null));
+    expect(show(earlier)).toMatchObject({
+      matchedHandle: 'quoted', matchedAccountLabel: 'Related account', isDifferentAccount: true,
+    });
+    expect(show(earlier, { ...post, quotedPost: null, repostedByHandle: 'quoted' }).matchedAccountLabel).toBe('Reposted by');
+    expect(show(earlier, { ...post, repostedByHandle: 'quoted' }).matchedAccountLabel).toBe('Related account');
+    expect(show(earlier, { ...post, id: '21' }).matchedAccountLabel).toBe('Related account');
+    expect(show({ ...earlier, matchedHandle: 'outer' }, post)).toMatchObject({
+      matchedAccountLabel: 'Post author', isDifferentAccount: false,
+    });
   });
 
   it('does not blend captured unknown or partial evidence with the current cache', () => {

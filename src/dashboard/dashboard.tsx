@@ -909,14 +909,14 @@ function DashboardApp() {
                             <div key={`${rec.postId}-${rec.timestamp}`} class="xa-blocked-audit-item">
                               <div class="xa-row-between" style={{ flexWrap: 'wrap', gap: '8px' }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                                  <strong>@{rec.authorHandle}</strong>
+                                  <strong>Post author: @{rec.authorHandle}</strong>
                                   {rec.authorName ? (
                                     <span style={{ color: 'var(--xa-text-secondary)', fontSize: '12px' }}>
                                       {rec.authorName}
                                     </span>
                                   ) : null}
                                   <span class="xa-code-pill">{formatBlockedStageLabel(rec.blockedStage)}</span>
-                                  <span class="xa-code-pill xa-code-pill-danger">{geo.locationText}</span>
+                                  <span class="xa-code-pill xa-code-pill-danger">{rec.locationFromCurrentCache ? 'Matched account current cache: ' : 'Matched account at block: '}{geo.locationText}</span>
                                 </div>
                                 <span style={{ color: 'var(--xa-text-secondary)', fontSize: '12px' }}>
                                   {formatBlockedTimestamp(rec.timestamp)}
@@ -924,9 +924,7 @@ function DashboardApp() {
                               </div>
 
                               <div style={{ fontSize: '12px', color: 'var(--xa-text-secondary)' }}>
-                                {geo.isDifferentAccount
-                                  ? `Matched account: @${geo.matchedHandle} (quoted/reposted in post) · `
-                                  : `Matched account: @${geo.matchedHandle} · `}
+                                <strong>Country rule matched: @{geo.matchedHandle}</strong> ({geo.matchedAccountLabel}) ·
                                 Source: <strong>{geo.provenanceText}</strong> · Feed: <code>{rec.sources.join(', ')}</code>
                               </div>
 

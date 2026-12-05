@@ -44,9 +44,16 @@ export function enrichCountryAuditRecord(
   lookup: (accountId: string, handle: string) =>
     Pick<GeoMetadata, 'handle' | 'code' | 'label' | 'provenance'> | null,
 ): FilteredPostRecord {
-  const normalize = (value: string | undefined) => (value ?? '').replace(/^@/, '').toLowerCase();
+  const normalize = (value: string | null | undefined) => (value ?? '').replace(/^@/, '').toLowerCase();
   const reasonMention = rec.reasons.map((reason) => /\(@([a-z0-9_]{1,15})\)/i.exec(reason)?.[1]).find(Boolean);
   const matchedHandle = normalize(rec.matchedHandle || reasonMention || rec.authorHandle);
+  // Do not guess the subtype from different handles alone. A historical row
+  // can outlive its saved post, and the same account may have both roles.
+  const samePost = post?.id === rec.postId && normalize(post?.authorHandle) === normalize(rec.authorHandle);
+  const distinct = Boolean(matchedHandle && matchedHandle !== normalize(rec.authorHandle));
+  const quoted = samePost && distinct && normalize(post?.quotedPost?.authorHandle) === matchedHandle;
+  const reposted = samePost && distinct && normalize(post?.repostedByHandle) === matchedHandle;
+  const matchedAccountRole = quoted === reposted ? undefined : quoted ? 'quoted' : 'reposter';
   let cachedGeo: ReturnType<typeof lookup> = null;
   if (post && matchedHandle && !hasRecordedLocation(rec)) {
     const author = [{ id: post.authorId, handle: post.authorHandle }, ...relatedLocationAuthors(post)]
@@ -59,6 +66,7 @@ export function enrichCountryAuditRecord(
     authorName: rec.authorName || post?.authorName,
     textSnippet: rec.textSnippet || post?.text?.replace(/\s+/g, ' ').trim().slice(0, 220) || undefined,
     matchedHandle: matchedHandle || rec.authorHandle,
+    matchedAccountRole,
     ...(cachedGeo ? {
       locationFromCurrentCache: true,
       matchedLocationCode: cachedGeo.code,
@@ -93,6 +101,7 @@ export function formatBlockedLocationSummary(rec: FilteredPostRecord): {
   provenanceText: string;
   matchedHandle: string;
   isDifferentAccount: boolean;
+  matchedAccountLabel: string;
 } {
   const matchedHandle = (rec.matchedHandle || rec.authorHandle || '').replace(/^@/, '').toLowerCase();
   const authorHandle = (rec.authorHandle || '').replace(/^@/, '').toLowerCase();
@@ -121,6 +130,9 @@ export function formatBlockedLocationSummary(rec: FilteredPostRecord): {
       formatGeoProvenanceLabel(rec.matchedProvenance ?? 'unknown'),
     matchedHandle,
     isDifferentAccount: Boolean(matchedHandle && authorHandle && matchedHandle !== authorHandle),
+    matchedAccountLabel: rec.matchedAccountRole === 'quoted' ? 'Quoted author' :
+      rec.matchedAccountRole === 'reposter' ? 'Reposted by' :
+      matchedHandle && authorHandle && matchedHandle !== authorHandle ? 'Related account' : 'Post author',
   };
 }
 

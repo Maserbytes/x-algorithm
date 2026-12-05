@@ -739,18 +739,17 @@ function PopupApp() {
                         <div key={`${rec.postId}-${rec.timestamp}`} class="xa-blocked-card">
                           <div class="xa-blocked-head">
                             <span class="xa-blocked-author">
-                              @{rec.authorHandle}
+                              Post author: @{rec.authorHandle}
                               {rec.authorName ? ` · ${rec.authorName}` : ''}
                             </span>
                             <span class="xa-blocked-time">{formatBlockedTimestamp(rec.timestamp)}</span>
                           </div>
                           <div class="xa-blocked-badges">
                             <span class="xa-blocked-pill">{formatBlockedStageLabel(rec.blockedStage)}</span>
-                            <span class="xa-blocked-pill is-geo">{geo.locationText}</span>
+                            <span class="xa-blocked-pill is-geo">{rec.locationFromCurrentCache ? 'Matched account current cache: ' : 'Matched account at block: '}{geo.locationText}</span>
                           </div>
                           <div class="xa-blocked-evidence">
-                            {geo.isDifferentAccount ? `Triggered via @${geo.matchedHandle} · ` : ''}
-                            {geo.provenanceText}
+                            Country rule matched: @{geo.matchedHandle} ({geo.matchedAccountLabel}) · {geo.provenanceText}
                           </div>
                           <div class="xa-blocked-reason">{rec.reasons[0] || 'Country/region filter match'}</div>
                           <div class="xa-blocked-snippet">
@@ -804,23 +803,24 @@ function PopupApp() {
                 return (
                   <article key={`${post.postId}-${post.category}-${post.timestamp}`} class="xa-blocked-card">
                     <div class="xa-blocked-head">
-                      <strong class="xa-blocked-author">@{post.authorHandle}</strong>
+                      <strong class="xa-blocked-author">{geo ? 'Post author: ' : ''}@{post.authorHandle}</strong>
                       <time class="xa-blocked-time">{formatBlockedTimestamp(post.timestamp)}</time>
                     </div>
                     <div class="xa-blocked-badges">
                       <span class={`xa-blocked-pill${geo ? ' is-geo' : ''}`}>{geo ? 'Country / region' : 'AI'}</span>
-                      {geo && <span class="xa-blocked-pill">At block · {post.locationFromCurrentCache ? 'Not recorded' : geo.locationText}</span>}
+
                       {ai && <span class="xa-blocked-pill">{ai.detector}</span>}
                     </div>
                     <div class="xa-blocked-reason">{post.reasons.join(' · ')}</div>
                     {geo && <div class="xa-blocked-snippet">
-                      @{geo.matchedHandle}{post.locationFromCurrentCache ? '' : ' · ' + geo.provenanceText}
+                      <strong>Country rule matched: @{geo.matchedHandle}</strong> ({geo.matchedAccountLabel})
+                      <br />Matched account location at block: {post.locationFromCurrentCache ? 'Not recorded' : geo.locationText + ' · ' + geo.provenanceText}
                     </div>}
                     {!current && geo && post.locationFromCurrentCache && <div class="xa-blocked-snippet">
-                      Current cache · {geo.locationText}
+                      Matched account current cache · {geo.locationText}
                     </div>}
                     {current && <div class="xa-blocked-snippet">
-                      Current location · {current.label ?? 'Unknown'} · {locationStatus}
+                      Matched account current location · {current.label ?? 'Unknown'} · {locationStatus}
                       {current.accurate === false ? ' · X marked the location as inaccurate' : ''}
                       {current.reason ? ' · ' + current.reason : ''}
                     </div>}

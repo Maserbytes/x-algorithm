@@ -1,5 +1,5 @@
 import { matchMediaTile, type MediaTileIdentity } from '../ml/search-media';
-import { currentCountryAuditLocation, enrichCountryAuditRecord, hasRecordedLocation } from '../geo/blocked-log-utils';
+import { currentCountryAuditLocation, enrichCountryAuditRecord } from '../geo/blocked-log-utils';
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
 import {
   aiInputKey, aiModelMeta, selectedAiImageModel, selectedAiTextModel, type AiImageTrace, type SieveBackendStatus, type AiModelChoice,
@@ -1989,7 +1989,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const sliced = matches.slice(0, limit);
       const auditConfig = includeAi ? extractPreRenderConfig(await getPrefs()) : null;
       const lookupIds = sliced.filter((rec) => !rec.textSnippet ||
-        (rec.category === 'country' && (auditConfig || !hasRecordedLocation(rec)))).map((rec) => rec.postId);
+        rec.category === 'country').map((rec) => rec.postId);
       const postLookup = new Map<string, PostCandidate>();
       if (lookupIds.length) {
         const foundPosts = await getPostsById(lookupIds).catch(() => []);

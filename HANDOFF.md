@@ -4,6 +4,14 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Country audit author and match attribution - December 5, 2026
+
+Verified a reported historical South Asia entry against its linked post in signed-in Chrome. The outer author quoted the different account identified in the recorded rule reason; the recorded location referred to that quoted account. No country filtering, account cache identity, or preferences were changed.
+
+The popup and full country audit now separately label the post author, matching account, and whose location was recorded at block time. Where the saved post identifies a clear quote or repost role, the matched account is labeled accordingly. Older rows without that context say Related account rather than guessing. The exact reported row was re-opened in the installed build and showed separate author and match labels, with the location explicitly attached to the match. Existing historical versus current-cache tagging is preserved.
+
+Typecheck, 20 targeted tests and both 44-file package contracts passed; the installed page and DOM filtering bundles were byte-identical to the previous checkpoint. Both packages are suffixed audit-roles.
+
 ### Freeze-on and Feed verification - December 5, 2026
 
 Kept 27c673fa606bec665d2d8f6fbd18a838c1bf8c05 as the verified neural flicker checkpoint and backed up its unpacked desktop build. No changes to neural content identity, inference, or country-filter decisions. The popup switches now have accessible names. The local timeline trace also distinguishes manual, cursor-based and unclassified Home requests; it does not record request URLs, post IDs, content, or account information.
