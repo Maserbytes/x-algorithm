@@ -31,7 +31,7 @@ const SECTIONS: Array<{ id: SectionId; label: string }> = [
   { id: 'feed', label: 'Feed' },
   { id: 'countries', label: 'Countries' },
   { id: 'filters', label: 'Filters' },
-  { id: 'blocked', label: 'Blocked posts' },
+  { id: 'blocked', label: 'Blocked' },
   { id: 'ranking', label: 'Ranking' },
   { id: 'advanced', label: 'More' },
 ];
@@ -594,9 +594,8 @@ function PopupApp() {
         ) : null}
 
         {section === 'countries' ? (
-          <div class="xa-section">
-            <p class="xa-note">Country checks: {formatCountryCheckStatus(prefs, lookupStatus, tabFeed?.status.strict)}</p>
-            <div class="xa-subhead">Block whole regions</div>
+          <div class="xa-section xa-countries">
+            <div class="xa-subhead">Block regions</div>
             <div class="xa-grid">
               {MACRO_REGIONS.map((region) => (
                 <Check
@@ -850,17 +849,31 @@ function PopupApp() {
           <div class="xa-section">
             <div class="xa-row">
               <div>
-                <div class="xa-row-title">Ragebait shield</div>
-                <div class="xa-row-desc">Collapse or hide posts according to each category’s action</div>
+                <div class="xa-row-title">Block ragebaits</div>
+                <div class="xa-row-desc">Choose what happens to detected ragebait.</div>
               </div>
               <Switch
-                label="Ragebait shield"
+                label="Block ragebaits"
                 checked={prefs.ragebait.enabled}
                 onClick={() =>
                   void commit({ ...prefs, ragebait: { ...prefs.ragebait, enabled: !prefs.ragebait.enabled } })
                 }
               />
             </div>
+            <label class="xa-select-row">
+              <span>Ragebait restriction</span>
+              <select value={prefs.ragebait.restrictionMode ?? ''} onChange={(event) => {
+                const value = event.currentTarget.value;
+                if (value === 'mild' || value === 'full') {
+                  void commit({ ...prefs, ragebait: { ...prefs.ragebait, restrictionMode: value } });
+                }
+              }}>
+                <option value="" disabled hidden>Saved category actions</option>
+                <option value="mild">Mild restriction</option>
+                <option value="full">Full restriction</option>
+              </select>
+            </label>
+            <p class="xa-note">Mild collapses posts with a reveal option. Full hides them.</p>
             <Slider
               label="Ragebait sensitivity"
               value={prefs.ragebait.globalSensitivity}

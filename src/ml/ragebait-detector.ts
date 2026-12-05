@@ -427,6 +427,11 @@ export function assessRagebait(params: {
     explanation = `Preserved (${Math.round(overallScore * 100)}% net): ${benignReason}.`;
   }
 
+  // Restriction is applied after classification. In particular it does not
+  // change a legacy category's evidence gate, sensitivity or score.
+  const mode = settings.restrictionMode;
+  const recommendedAction = dominantAction === 'none' ? 'none'
+    : mode === 'mild' ? 'collapse' : mode === 'full' ? 'hide' : dominantAction;
   return {
     overallScore,
     rawHostilityScore,
@@ -435,7 +440,7 @@ export function assessRagebait(params: {
     categories,
     triggeredCategories,
     recommendedCategory: selectedCat,
-    recommendedAction: settings.enabled ? dominantAction : 'none',
+    recommendedAction: settings.enabled ? recommendedAction : 'none',
     explanation,
   };
 }

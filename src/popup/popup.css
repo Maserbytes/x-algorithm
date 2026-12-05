@@ -24,9 +24,10 @@ html[data-xa-theme='dim'] {
 }
 
 * { box-sizing: border-box; }
+body { margin: 0; }
 
 .xa-popup {
-  width: 380px;
+  width: min(380px, 100vw);
   max-height: 600px;
   overflow: auto;
   background: var(--xa-bg);
@@ -63,17 +64,25 @@ html[data-xa-theme='dim'] {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 2px;
-  padding: 0 10px 8px;
+  padding: 0 6px 8px;
   border-bottom: 1px solid var(--xa-border);
 }
 
 .xa-tabs button {
-  padding: 7px 2px;
+  display: grid;
+  min-width: 0;
+  min-height: 34px;
+  place-items: center;
+  padding: 6px 0;
+  white-space: nowrap;
   border: 0;
   border-bottom: 2px solid transparent;
   background: none;
   color: var(--xa-text-secondary);
-  font: 700 10px/1.2 inherit;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
   cursor: pointer;
 }
 
@@ -163,6 +172,8 @@ html[data-xa-theme='dim'] {
   text-transform: uppercase;
   color: var(--xa-text-secondary);
 }
+
+.xa-countries > .xa-subhead:first-child { margin-top: 0; }
 
 .xa-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
 

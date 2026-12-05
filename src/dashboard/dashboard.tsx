@@ -975,10 +975,17 @@ function DashboardApp() {
               <div>
                 <h2 class="xa-card-title">Semantic Ragebait & Manipulation Shield</h2>
                 <p class="xa-card-desc" style={{ marginBottom: 0 }}>
-                  Choose a sensitivity and action for each category. The native X timeline supports collapse and hide. Reduced ranking applies to the local ranking preview.
+                  {prefs.ragebait.restrictionMode ? 'The popup restriction mode overrides what happens to detected posts. Category actions are saved for when you switch back.' : 'Choose a sensitivity and action for each category. The native X timeline supports collapse and hide. Reduced ranking applies to the local ranking preview.'}
                 </p>
               </div>
               <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
+                {prefs.ragebait.restrictionMode && <button type="button" class="xa-btn" onClick={() => {
+                  const ragebait = { ...prefs.ragebait };
+                  delete ragebait.restrictionMode;
+                  void commitPrefs({ ...prefs, activePresetId: 'custom', ragebait });
+                }}>
+                  Use saved category actions
+                </button>}
                 <label class="xa-check-row">
                   <input
                     type="checkbox"
@@ -991,7 +998,7 @@ function DashboardApp() {
                       })
                     }
                   />
-                  <span>Enable Ragebait Shield</span>
+                  <span>Block ragebaits</span>
                 </label>
                 <label class="xa-check-row">
                   <input

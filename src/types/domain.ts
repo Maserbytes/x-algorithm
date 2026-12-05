@@ -349,6 +349,8 @@ export interface RagebaitRule {
 
 export interface RagebaitSettings {
   enabled: boolean;
+  /** When unset, retain the existing per-category actions. */
+  restrictionMode?: 'mild' | 'full';
   globalSensitivity: number; // 0..100
   preserveSatireAndCriticism: boolean;
   categories: Record<RagebaitCategory, RagebaitRule>;

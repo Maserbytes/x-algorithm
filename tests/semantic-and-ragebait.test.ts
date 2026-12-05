@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { evaluateContentFilters, needsRagebaitContentCheck } from '../src/filters/filter-engine';
+import { assessRagebait } from '../src/ml/ragebait-detector';
 import { createDefaultPreferences } from '../src/presets/defaults';
 import { analyzePostLocally, buildCustomInterestVectors } from '../src/ml/semantic-engine';
 import { discoverEmergingClusters } from '../src/ml/clustering';
@@ -45,6 +47,39 @@ function makePost(id: string, text: string, overrides: Partial<PostCandidate> = 
     ...overrides,
   };
 }
+
+it('separates ragebait evidence from the chosen presentation and keeps the toggle independent', () => {
+  const prefs = createDefaultPreferences();
+  for (const rule of Object.values(prefs.ragebait.categories)) {
+    rule.action = 'demote';
+    rule.sensitivity = 75;
+  }
+  const post = makePost('modes', 'Anyone who disagrees with me is brainwashed. Stay mad.');
+  const assess = () => assessRagebait({ post, settings: prefs.ragebait,
+    postLocalVector: encodeLocalSemanticVector(post.text), recentHashCount: 1, authorRecentRagebaitCount: 0 });
+  const legacy = assess();
+  expect(legacy.triggeredCategories.length).toBeGreaterThan(0);
+  expect(legacy.recommendedAction).toBe('demote');
+  expect(needsRagebaitContentCheck(prefs)).toBe(false);
+  prefs.ragebait.restrictionMode = 'mild';
+  const mild = assess();
+  expect(needsRagebaitContentCheck(prefs)).toBe(true);
+  expect(mild.recommendedAction).toBe('collapse');
+  expect(evaluateContentFilters({ post, prefs, analysis: { topics: [], ragebait: mild } })).toMatchObject({
+    passed: true, collapseReason: mild.explanation,
+  });
+  prefs.ragebait.restrictionMode = 'full';
+  const full = assess();
+  expect(full).toEqual({ ...mild, recommendedAction: 'hide' });
+  expect(evaluateContentFilters({ post, prefs, analysis: { topics: [], ragebait: full } })).toMatchObject({
+    passed: false, collapseReason: null, primaryCategory: 'ragebait',
+  });
+  for (const rule of Object.values(prefs.ragebait.categories)) rule.sensitivity = 0;
+  expect(assess().triggeredCategories).toEqual([]);
+  expect(needsRagebaitContentCheck(prefs)).toBe(false);
+  prefs.ragebait.enabled = false;
+  expect(assess().recommendedAction).toBe('none');
+});
 
 describe('Semantic Topic Intelligence & Ragebait Classification', () => {
   it('matches natural-language custom interests even when exact phrase is absent', () => {

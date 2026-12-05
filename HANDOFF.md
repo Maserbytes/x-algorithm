@@ -4,6 +4,14 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Ragebait restriction and popup layout - December 5, 2026
+
+The popup uses six equal-width single-row tabs, including the shortened Blocked label. The Countries page keeps Block countries, shortens Block regions and no longer repeats the country check status; Feed still shows it. Tested both packaged popups at 320, 360 and 380 CSS pixels in Chromium. The Android package was built and tested at mobile widths, not on a physical phone.
+
+Filters now shows Block ragebaits with Mild restriction (collapse with reveal) and Full restriction (hide). The mode selects the action after classification; the two choices do not change detector scores or sensitivity, and there is no new model. Preferences without a mode keep their existing category actions. The Dashboard can restore those saved actions if a mode was selected. A ragebait-only setting change keeps independent visibility decisions during reevaluation; a revealable collapse still receives eligible neural AI checks and cannot replace an existing AI hide.
+
+Typecheck and 37 targeted tests passed, including the rerun of the strengthened neural-identity regression. The packaged browser checks confirmed legacy and new modes, reveal, off, and unchanged AI disclosures, native ads, affiliate and country exclusions. Both 44-file install packages are suffixed ragebait-ui. Installed the desktop build in place, verified the new Blocked tab, and preserved existing preferences, models and Chrome extension identity.
+
 ### Country audit author and match attribution - December 5, 2026
 
 Verified a reported historical South Asia entry against its linked post in signed-in Chrome. The outer author quoted the different account identified in the recorded rule reason; the recorded location referred to that quoted account. No country filtering, account cache identity, or preferences were changed.

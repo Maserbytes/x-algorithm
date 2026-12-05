@@ -1148,6 +1148,47 @@ async function sessionRestartStop(h: Awaited<ReturnType<typeof launchExtensionHa
 
 await runContentScenarios(DIST_DIR, runTest);
 
+await runTest('Ragebait popup and six tabs fit desktop and Android package widths', async () => {
+  for (const dist of [DIST_DIR, path.resolve(DIST_DIR, '../dist-edge-android')]) {
+    const h = await launchExtensionHarness(dist, { batchesByOp: {}, aboutResponses: {} });
+    try {
+      const before = (await h.sendExtMessage('xalg:get_prefs')).prefs;
+      await h.page.goto('chrome-extension://' + h.extensionId + '/popup.html');
+      const nav = h.page.locator('.xa-tabs button');
+      for (const width of [320, 360, 380]) {
+        await h.page.setViewportSize({ width, height: 650 });
+        assert.deepEqual(await nav.allTextContents(), ['Feed', 'Countries', 'Filters', 'Blocked', 'Ranking', 'More']);
+        assert.ok(await nav.evaluateAll((buttons) => {
+          const boxes = buttons.map((button) => button.getBoundingClientRect());
+          return boxes.every((box) => box.top === boxes[0]!.top && box.height === boxes[0]!.height &&
+            box.right <= window.innerWidth && box.left >= 0);
+        }), 'All tabs should be the same height on one line');
+      }
+      await h.page.getByText('Country checks:', { exact: false }).first().waitFor();
+      await h.page.getByRole('button', { name: 'Countries', exact: true }).click();
+      await h.page.getByText('Block regions', { exact: true }).waitFor();
+      await h.page.getByText('Block countries', { exact: true }).waitFor();
+      assert.equal(await h.page.getByText('Country checks:', { exact: false }).count(), 0);
+      await h.page.getByRole('button', { name: 'Filters', exact: true }).click();
+      await h.page.getByRole('switch', { name: 'Block ragebaits' }).waitFor();
+      const mode = h.page.locator('label').filter({ hasText: 'Ragebait restriction' }).locator('select');
+      assert.deepEqual(await mode.locator('option').allTextContents(), ['Saved category actions', 'Mild restriction', 'Full restriction']);
+      await mode.selectOption('full');
+      let after: any;
+      for (let i = 0; i < 5; i++) {
+        after = (await h.sendExtMessage('xalg:get_prefs')).prefs;
+        if (after.ragebait.restrictionMode === 'full') break;
+        await h.page.waitForTimeout(150);
+      }
+      assert.deepEqual(after.ragebait, { ...before.ragebait, restrictionMode: 'full' });
+      assert.deepEqual(after.country, before.country);
+      assert.deepEqual(after.filters, before.filters);
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
 await runTest('Freeze retains Home, passes pagination and manual refresh, and counts unique verdicts', async () => {
   for (const transport of ['fetch', 'xhr'] as const) {
     const ordinary = { id: '801', authorId: '901', handle: 'allow_this', text: 'Allowed fixture post' };

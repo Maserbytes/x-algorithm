@@ -4,6 +4,7 @@ import { expect, it, vi } from 'vitest';
 import { encodeL1Tuples, toL1GeoEntry } from '../src/geo/country-cache';
 import { buildGeoMetadata, countryRuleSignature } from '../src/geo/countries';
 import { createDefaultPreferences } from '../src/presets/defaults';
+import { PREFS_KEY } from '../src/storage/db';
 
 it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blocks ads/AI, and restores on disable', async () => {
   history.replaceState(null, '', '/home');
@@ -17,6 +18,8 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
   const messages: Array<(message: unknown) => void> = [];
   const seenContentIds = new Set<string>();
   const scoredImages = new Set<string>();
+  let ragebaitOnImage = true;
+  const storageUpdates: Array<(changes: Record<string, { newValue: unknown }>, area: string) => void> = [];
   const enqueuedHandles = new Set<string>();
   const enqueuedStaleItems = new Map<string, string | undefined>();
 
@@ -30,6 +33,7 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
   ]);
 
   vi.stubGlobal('chrome', {
+    storage: { onChanged: { addListener: (fn: typeof storageUpdates[number]) => storageUpdates.push(fn) } },
     runtime: {
       id: 'fixture',
       getManifest: () => ({ version: '1.3.0' }),
@@ -66,6 +70,7 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
               id: post.id,
               keep: true,
               reasons: [],
+              ...(ragebaitOnImage && post.id === '142' ? { collapseReason: 'Ragebait fixture', detector: 'ragebait' } : {}),
             })),
           });
         } else if (type === 'xalg:evaluate_ai_content') {
@@ -121,6 +126,16 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
   const hiddenChanges: MutationRecord[] = [];
   const visibilityObserver = new MutationObserver((records) => hiddenChanges.push(...records));
   visibilityObserver.observe(imagePost, { attributes: true, attributeFilter: ['data-xa-hidden'] });
+  // The original AI check must run through a revealable ragebait collapse,
+  // and reevaluating only ragebait must not restore the now-confirmed AI hide.
+  expect(imagePost.previousElementSibling?.classList.contains('xa-reveal')).not.toBe(true);
+  for (const restrictionMode of ['mild', 'full'] as const) {
+    const next = { ...prefs, ragebait: { ...prefs.ragebait, restrictionMode } };
+    storageUpdates.forEach((listener) => listener({ [PREFS_KEY]: { newValue: next } }, 'local'));
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    expect(imagePost.getAttribute('data-xa-reason')).toBe('Likely AI-generated image');
+  }
+  ragebaitOnImage = false;
   for (const text of ['Updated display text', 'Updated display text again', 'Yet another rendering']) {
     imagePost.querySelector('[data-testid="tweetText"]')!.textContent = text;
     await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));

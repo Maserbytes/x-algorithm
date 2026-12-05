@@ -52,7 +52,7 @@ export async function runContentScenarios(
     }
   });
 
-  await runTest('14. AI disclosures, contextual ragebait and reversible corrections alongside country filtering', async () => {
+  await runTest('14. Ragebait restrictions, AI disclosures and reversible corrections alongside country filtering', async () => {
     const tweets: FixtureTweetSpec[] = [
       { id: '99501', authorId: '99511', handle: 'fixture_dom_ai', text: 'The night sky', hasMedia: 'photo', aiDisclosure: 'dom' },
       { id: '99502', authorId: '99512', handle: 'fixture_gql_ai', text: 'Red hills', hasMedia: 'photo', aiDisclosure: 'metadata' },
@@ -62,6 +62,8 @@ export async function runContentScenarios(
       { id: '99506', authorId: '99516', handle: 'fixture_quote', text: 'Targeting people for disagreeing is wrong.',
         quoted: { id: '99604', authorId: '99614', handle: 'fixture_other', text: 'Anyone who disagrees is brainwashed. Stay mad.' } },
       { id: '99507', authorId: '99517', handle: 'fixture_country', text: 'Ordinary post from an excluded country' },
+      { id: '99508', authorId: '99518', handle: 'fixture_ad', text: 'A paid X placement', isPromoted: true },
+      { id: '99509', authorId: '99519', handle: 'fixture_affil', text: 'Affiliate links: here are the supplies I used.' },
     ];
     const h = await launchExtensionHarness(distDir, {
       batchesByOp: { HomeTimeline: [{ cursor: null, nextCursor: null, terminated: true, tweets }] },
@@ -75,26 +77,53 @@ export async function runContentScenarios(
       const settings = {
         ...onlyNativeAndPromotions, ragebait,
         country: { ...onlyNativeAndPromotions.country, excludedCodes: ['IN'] },
-        filters: { ...onlyNativeAndPromotions.filters, hideAiGeneratedContent: true, aiGeneratedEvidence: 'disclosed_only' },
+        filters: { ...onlyNativeAndPromotions.filters, hideAiGeneratedContent: true, aiGeneratedEvidence: 'disclosed_only',
+          organicPromotions: { sponsorship: true, affiliate: true, spam: true } },
       };
       await h.setPreferences(settings);
       await h.seedGeoCache([{ accountId: '99517', handle: 'fixture_country', accountBasedIn: 'India' }]);
       await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
       const hidden = (id: string) => h.page.locator('[data-fixture-id="' + id + '"][data-xa-hidden]');
-      for (const id of ['99501', '99502', '99504']) await hidden(id).waitFor({ state: 'attached', timeout: 12000 });
+      for (const id of ['99501', '99504']) await hidden(id).waitFor({ state: 'attached', timeout: 12000 });
+      const gqlAi = h.page.locator('[data-fixture-id="99502"]');
       const showPost = h.page.getByRole('button', { name: /Show post.*Potential Ragebait/ });
       assert.equal(await showPost.count(), 1);
       for (const id of ['99503', '99505', '99506']) {
         await h.page.locator('[data-fixture-id="' + id + '"]').waitFor({ state: 'attached' });
         assert.equal(await hidden(id).count(), 0);
       }
-      assert.equal(await h.page.locator('[data-fixture-id="99507"]').count(), 0);
+      const assertIndependent = async () => {
+        assert.equal(await hidden('99501').count(), 1);
+        assert.equal(await gqlAi.isVisible(), false, 'Metadata-disclosed AI remains excluded');
+        assert.equal(await affiliate.isVisible(), false, 'Affiliate remains excluded in every ragebait mode');
+        for (const id of ['99507', '99508']) assert.equal(await h.page.locator('[data-fixture-id="' + id + '"]').count(), 0);
+      };
+      const affiliate = h.page.locator('[data-fixture-id="99509"]');
+      await h.page.waitForFunction(() => {
+        const affiliate = document.querySelector('[data-fixture-id="99509"]');
+        return !affiliate || affiliate.hasAttribute('data-xa-hidden');
+      });
+      await assertIndependent();
+      await h.setPreferences({ ...settings, ragebait: { ...ragebait, restrictionMode: 'full' } });
+      await showPost.waitFor({ state: 'detached' });
+      assert.equal(await hidden('99504').count(), 1);
+      await assertIndependent();
+      await h.setPreferences({ ...settings, ragebait: { ...ragebait, enabled: false, restrictionMode: 'full' } });
+      await hidden('99504').waitFor({ state: 'detached' });
+      await assertIndependent();
+      await h.setPreferences({ ...settings, ragebait: { ...ragebait, restrictionMode: 'mild' } });
+      await showPost.waitFor();
+      await showPost.click();
+      await hidden('99504').waitFor({ state: 'detached' });
+      await assertIndependent();
+      await h.setPreferences(settings);
       assert.equal((await h.sendExtMessage('xalg:set_content_feedback', { id: '99504', detector: 'ragebait', action: 'allow' })).ok, true);
       assert.equal((await h.sendExtMessage('xalg:set_content_feedback', { id: '99501', detector: 'ai', action: 'allow' })).ok, true);
       for (const id of ['99501', '99504']) await hidden(id).waitFor({ state: 'detached' });
       await h.stopServiceWorkers();
       await h.page.reload({ waitUntil: 'domcontentloaded' });
-      await hidden('99502').waitFor({ state: 'attached' });
+      await h.page.locator('[data-fixture-id="99503"]').waitFor({ state: 'attached' });
+      await gqlAi.waitFor({ state: 'hidden' });
       for (const id of ['99501', '99504']) assert.equal(await hidden(id).count(), 0);
       assert.equal((await h.sendExtMessage('xalg:set_content_feedback', { id: '99504', detector: 'ragebait', action: 'undo' })).ok, true);
       await hidden('99504').waitFor({ state: 'attached' });

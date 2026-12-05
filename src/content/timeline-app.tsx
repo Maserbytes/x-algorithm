@@ -614,6 +614,9 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
   if (!isHardCategory && (article.hasAttribute('data-xa-hard-decision') || article.hasAttribute(LOCATION_HIDDEN))) {
     return;
   }
+  // Ragebait presentation must not replace a confirmed independent AI hide.
+  if (verdict.detector === 'ragebait' && article.hasAttribute(HIDDEN_ATTR) &&
+      neuralHides.get(article)?.id === verdict.id) return;
   if (verdict.keep && !verdict.collapseReason) {
     if (enabled) currentStats().record(verdict.id, 'dom', 'kept');
     restoreArticle(article, 'allow-decision');
@@ -833,8 +836,9 @@ async function flushContentPending(): Promise<void> {
           restoreArticle(article, 'background-allow');
         }
         if (!article.hasAttribute(HIDDEN_ATTR)) currentStats().record(state.post.id, 'dom', 'kept');
-        aiCandidates.push(state.post);
       }
+      // A revealable ragebait collapse is not permission to bypass AI checks.
+      if (verdict.keep) aiCandidates.push(state.post);
     }
     updateFilterDiagnostics();
     if (prefs?.filters.hideAiGeneratedContent && aiCandidates.length) {
@@ -1320,15 +1324,15 @@ function unhideAll(): void {
 
 const mediaGrid = createMediaGridController(PAGE_SESSION_ID, () => enabled && isSearchMediaGrid(location), () => diagnostics.enabled);
 
-function refreshCards(): void {
+function refreshCards(keepExistingDecisions = false): void {
   cancelAiContent();
-  mediaGrid.reset();
+  if (!keepExistingDecisions) mediaGrid.reset();
   prefsRevision++;
   cardStates = new WeakMap();
   contentPending.clear();
   articlesByHandle.clear();
   articlesByPostId.clear();
-  unhideAll();
+  if (!keepExistingDecisions) unhideAll();
   dirtyCards.clear();
   for (const card of visibleTimelineArticles()) {
     domMutatedCards.add(card);
@@ -1401,6 +1405,8 @@ function markNativeAd(card: HTMLElement, postId?: string): void {
 function applyPreferences(next: UserPreferences): void {
   const nextFilterRuleKey = liveFilterSettings(next);
   const refilter = !prefs || nextFilterRuleKey !== filterRuleKey;
+  const ragebaitOnly = Boolean(prefs && refilter &&
+    liveFilterSettings({ ...next, ragebait: prefs.ragebait }) === filterRuleKey);
   const adSettingChanged =
     !prefs || prefs.filterEnabled !== next.filterEnabled || prefs.filters.hideAdsPromotions !== next.filters.hideAdsPromotions;
   const wasEnabled = enabled;
@@ -1438,7 +1444,7 @@ function applyPreferences(next: UserPreferences): void {
       contentPending.clear();
       unhideAll();
     } else {
-      refreshCards();
+      refreshCards(ragebaitOnly);
     }
   }
   updateFilterDiagnostics();

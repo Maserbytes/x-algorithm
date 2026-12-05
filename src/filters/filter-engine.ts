@@ -37,9 +37,10 @@ export function needsRagebaitContentCheck(prefs: UserPreferences): boolean {
   if (!prefs.ragebait?.enabled) return false;
   const categories = prefs.ragebait.categories;
   if (!categories) return true;
-  return Object.values(categories).some(
-    (c) => c.sensitivity > 0 && (c.action === 'hide' || c.action === 'collapse'),
-  );
+  const mode = prefs.ragebait.restrictionMode;
+  return Object.values(categories).some((c) => c.sensitivity > 0 &&
+    (c.action === 'hide' || c.action === 'collapse' ||
+      ((mode === 'mild' || mode === 'full') && c.action === 'demote')));
 }
 
 export function needsSpecialContentCheck(filters: UserPreferences['filters']): boolean {
