@@ -510,39 +510,6 @@ function PopupApp() {
                 onClick={() => void commit({ ...prefs, filterEnabled: !prefs.filterEnabled })}
               />
             </div>
-            <div class="xa-row">
-              <div>
-                <div class="xa-row-title">Freeze timeline</div>
-                <div class="xa-row-desc">Hold detected automatic Home updates. Scrolling and manual refresh still work.</div>
-              </div>
-              <Switch
-                label="Freeze timeline"
-                checked={prefs.freezeTimeline}
-                onClick={() =>
-                  void commit(
-                    { ...prefs, freezeTimeline: !prefs.freezeTimeline },
-                    prefs.freezeTimeline ? 'Timeline unfrozen' : 'Timeline frozen'
-                  )
-                }
-              />
-            </div>
-            <button
-              type="button"
-              class="xa-action"
-              disabled={!prefs.freezeTimeline || !tabFeed?.status.canRestorePosition}
-              onClick={() => {
-                if (!tabFeed) return;
-                void chrome.tabs.sendMessage(tabFeed.tabId, { type: 'xalg:restore_timeline' }).then((result) =>
-                  setStatus(result?.ok ? 'Returned to your previous feed position' : result?.error || 'Previous position unavailable'),
-                  () => setStatus('Previous position unavailable'));
-              }}
-            >
-              Return to previous feed position
-            </button>
-            {prefs.freezeTimeline && <p class="xa-note">
-              Works only while the earlier posts are still in this tab. A browser reload clears the saved position.
-              {tabFeed?.status.automaticRefreshesHeld ? ` Held ${tabFeed.status.automaticRefreshesHeld} automatic updates.` : ''}
-            </p>}
             {tabFeed && ((!prefs.filterEnabled && tabFeed.status.preFiltered > 0) ||
               (prefs.filterEnabled && prefs.country.filteringMode === 'strict' && tabFeed.status.strict.readyCount > 0)) && (
               <button type="button" class="xa-action" onClick={() => void chrome.tabs.reload(tabFeed.tabId)
@@ -550,14 +517,16 @@ function PopupApp() {
                 {!prefs.filterEnabled ? 'Reload feed to restore pre-filtered posts' : 'Refresh feed to show verified posts'}
               </button>
             )}
-            <p class="xa-note">Country checks: {formatCountryCheckStatus(prefs, lookupStatus, tabFeed?.status.strict)}</p>
-            <p class="xa-note">Current feed in this X tab · resets when you reload or switch feeds</p>
+            <div class="xa-feed-meta">
+              <p class="xa-note">Country checks: {formatCountryCheckStatus(prefs, lookupStatus, tabFeed?.status.strict)}</p>
+              <p class="xa-note">Current feed in this X tab · resets when you reload or switch feeds</p>
+            </div>
             <div class="xa-stats" aria-label="Current X feed statistics">
               <div><b>{tabFeed?.status.onFeed ? tabFeed.status.analyzed : '-'}</b><span>Analyzed</span></div>
               <div><b>{tabFeed?.status.onFeed ? tabFeed.status.kept : '-'}</b><span>Kept</span></div>
               <div><b>{tabFeed?.status.onFeed ? tabFeed.status.hidden : '-'}</b><span>Hidden</span></div>
             </div>
-            {!tabFeed?.status.onFeed && <p class="xa-note">Open an X feed to see these counts. Blocked posts shows historical records.</p>}
+            {!tabFeed?.status.onFeed && <p class="xa-note">Open an X feed to see these counts. The Blocked tab shows historical records.</p>}
             {prefs.engine.diagnosticsEnabled && tabFeed?.status.onFeed && <details>
               <summary class="xa-subhead">Timeline stability diagnostics</summary>
               <button type="button" class="xa-action" disabled={tabFeed.status.trace?.active}
@@ -573,11 +542,7 @@ function PopupApp() {
                 {' '}recycled {tabFeed.status.trace.recycled} · visibility changes {tabFeed.status.trace.visibilityChanges} ·
                 {' '}same-post reversals {tabFeed.status.trace.reversals} · scroll reversals {tabFeed.status.trace.scrollReversals} ·
                 {' '}layout shifts {tabFeed.status.trace.layoutShifts} · stationary shifts {tabFeed.status.trace.stationaryLayoutShifts} ·
-                {' '}mutation batches {tabFeed.status.trace.mutationBatches} · snapshots {tabFeed.status.trace.snapshots} ·
-                {' '}restores {tabFeed.status.trace.restores} · automatic updates held {tabFeed.status.trace.automaticUpdatesHeld}
-              </p>}
-              {tabFeed.status.trace && <p class="xa-note">
-                Home requests: pagination {tabFeed.status.trace.paginationRequests} · manual {tabFeed.status.trace.manualRequests} · unclassified {tabFeed.status.trace.unclassifiedRequests}
+                {' '}mutation batches {tabFeed.status.trace.mutationBatches}
               </p>}
               {Object.entries(tabFeed.status.trace?.reversalPaths ?? {}).map(([path, count]) =>
                 <p key={path} class="xa-note">{path}: {count}</p>

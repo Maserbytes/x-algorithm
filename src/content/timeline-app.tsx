@@ -1,4 +1,3 @@
-import { isManualHomeControl } from '../injected/home-refresh';
 import { beginTimelineTrace } from '../diagnostics/timeline-trace';
 import { FeedSessionStats } from './feed-session';
 import { createMediaGridController, isSearchMediaGrid } from './search-media-grid';
@@ -193,8 +192,6 @@ let lastScrollAt = 0;
 
 let feedStats = new FeedSessionStats();
 let statsScope = '';
-let savedFeedPosition: { scope: string; capturedAt: number; anchors: Array<{ id: string; offset: number }> } | null = null;
-let automaticRefreshesHeld = 0;
 let timelineTrace: ReturnType<typeof beginTimelineTrace> | null = null;
 
 function currentStats(): FeedSessionStats {
@@ -202,8 +199,6 @@ function currentStats(): FeedSessionStats {
   if (scope !== statsScope) {
     statsScope = scope;
     feedStats = new FeedSessionStats();
-    savedFeedPosition = null;
-    automaticRefreshesHeld = 0;
   }
   return feedStats;
 }
@@ -1341,50 +1336,6 @@ function refreshCards(keepExistingDecisions = false): void {
   scheduleScan();
 }
 
-function captureFeedPosition(): void {
-  currentStats();
-  const now = performance.now();
-  if (savedFeedPosition && now - savedFeedPosition.capturedAt < 500) return;
-  const anchors: Array<{ id: string; offset: number }> = [];
-  for (const article of visibleTimelineArticles()) {
-    if (article.hasAttribute(HIDDEN_ATTR) || article.hasAttribute('data-xa-native-ad')) continue;
-    const box = article.getBoundingClientRect();
-    if (box.height <= 0 || box.bottom <= 0 || box.top >= window.innerHeight) continue;
-    const id = articleIdOf(article);
-    if (id) anchors.push({ id, offset: box.top });
-    if (anchors.length === 8) break;
-  }
-  if (anchors.length) {
-    savedFeedPosition = { scope: statsScope, capturedAt: now, anchors };
-    timelineTrace?.count('snapshots');
-  }
-}
-
-function restorableFeedAnchor(): { article: HTMLElement; offset: number } | null {
-  currentStats();
-  if (!enabled || !prefs?.freezeTimeline || savedFeedPosition?.scope !== statsScope ||
-      !/^\/home\/?$/i.test(location.pathname)) return null;
-  const articles = visibleTimelineArticles();
-  for (const { id, offset } of savedFeedPosition.anchors) {
-    const article = articles.find((candidate) => articleIdOf(candidate) === id);
-    if (article && !article.hasAttribute(HIDDEN_ATTR) &&
-        !(prefs.filters.hideAdsPromotions && article.hasAttribute('data-xa-native-ad')) &&
-        article.getBoundingClientRect().height > 0) return { article, offset };
-  }
-  return null;
-}
-
-function restoreFrozenTimeline(): boolean {
-  const anchor = restorableFeedAnchor();
-  if (!anchor) return false;
-  // X owns its virtualized nodes. Never reinsert a card, clear a verdict or
-  // change which posts are visible; only return to an existing allowed anchor.
-  window.scrollTo({ top: window.scrollY + anchor.article.getBoundingClientRect().top - anchor.offset,
-    behavior: 'instant' });
-  timelineTrace?.count('restores');
-  return true;
-}
-
 function syncTheme(): void {
   const theme = prefs?.themeOverride && prefs.themeOverride !== 'auto' ? prefs.themeOverride : 'dark';
   document.documentElement.setAttribute('data-xa-theme', theme);
@@ -1426,7 +1377,7 @@ function applyPreferences(next: UserPreferences): void {
     strictStatus = { readyCount: 0, pendingCount: 0, pausedCursor: false };
   }
 
-  sendConfigUpdateToPage(filterConfig, Boolean(next.engine?.diagnosticsEnabled), Boolean(next.freezeTimeline));
+  sendConfigUpdateToPage(filterConfig, Boolean(next.engine?.diagnosticsEnabled));
 
   document.documentElement?.toggleAttribute('data-xa-ads-off', !enabled || !next.filters.hideAdsPromotions);
   if (adSettingChanged && enabled && next.filters.hideAdsPromotions) {
@@ -1434,7 +1385,6 @@ function applyPreferences(next: UserPreferences): void {
       .querySelectorAll<HTMLElement>(ARTICLE + ', ' + AD_WIDGET)
       .forEach((card) => markNativeAd(card, articleIdOf(card) ?? undefined));
   }
-  if (!enabled || !next.freezeTimeline) savedFeedPosition = null;
   if (!enabled) currentStats().resetDomWhenDisabled();
   syncTheme();
   if (refilter) {
@@ -1794,19 +1744,6 @@ registerBridgeCallbacks({
       if (anyWoken) scheduleScan();
     }
   },
-  onHomeRefresh: ({ phase, source }) => {
-    if (!enabled || !prefs?.freezeTimeline || source !== activeSource()) return;
-    currentStats();
-    if (phase === 'manual') {
-      timelineTrace?.count('manualRequests');
-      captureFeedPosition();
-    } else if (phase === 'prevented') {
-      automaticRefreshesHeld++;
-      timelineTrace?.count('automaticUpdatesHeld');
-    } else {
-      timelineTrace?.count(phase === 'pagination' ? 'paginationRequests' : 'unclassifiedRequests');
-    }
-  },
   onStrictBufferStatus: (status) => {
     strictStatus = status;
     updateFilterDiagnostics();
@@ -1860,7 +1797,7 @@ function hydrateFastFromLocalStorage(): void {
               { ruleSig },
             );
           } else {
-            sendConfigUpdateToPage(cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled), Boolean(storedPrefs.freezeTimeline));
+            sendConfigUpdateToPage(cfg, Boolean(storedPrefs.engine?.diagnosticsEnabled));
           }
           applyPreferences(storedPrefs);
         }
@@ -2064,10 +2001,6 @@ function attachTimelineObserver(): void {
 function bootstrap(): void {
   attachNativeInteractionObserver(() => prefs, identityOf);
   window.addEventListener('popstate', scheduleScan);
-  document.addEventListener('click', (event) => {
-    if (event.isTrusted && enabled && prefs?.freezeTimeline && /^\/home\/?$/i.test(location.pathname) &&
-        isManualHomeControl(event.target)) captureFeedPosition();
-  }, true);
   window.addEventListener('pageshow', scheduleScan);
   window.addEventListener('scroll', () => {
     lastScrollAt = Date.now();
@@ -2146,8 +2079,6 @@ function bootstrap(): void {
         onFeed,
         domHidden: document.querySelectorAll(ARTICLE + '[' + HIDDEN_ATTR + ']').length,
         ...currentStats().snapshot(),
-        canRestorePosition: Boolean(restorableFeedAnchor()),
-        automaticRefreshesHeld,
         trace: timelineTrace?.snapshot(),
         strict: strictStatus,
         rateLimitedUntil,
@@ -2166,11 +2097,6 @@ function bootstrap(): void {
         }
       }
       scheduleScan();
-      return;
-    }
-    if (message?.type === 'xalg:restore_timeline') {
-      const ok = restoreFrozenTimeline();
-      reply({ ok, error: ok ? undefined : 'The previous post is no longer available in this tab' });
       return;
     }
     if (message?.type === 'xalg:get_diagnostics') {
@@ -2195,7 +2121,6 @@ function bootstrap(): void {
 
   document.getElementById('x-algorithm-filter-toggle')?.remove();
   document.getElementById('x-algorithm-status-pill')?.remove();
-  document.querySelectorAll('[data-xa-frozen]').forEach((card) => card.removeAttribute('data-xa-frozen'));
   attachTimelineObserver();
   scheduleScan();
 }

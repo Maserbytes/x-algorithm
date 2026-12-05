@@ -47,11 +47,18 @@ export function createDefaultRagebaitSettings(
   };
 }
 
+/** Strip the retired setting from older stored preferences and portable presets. */
+export function withoutRetiredFreeze<T extends object>(value: T): T {
+  if (!Object.prototype.hasOwnProperty.call(value, 'freezeTimeline')) return value;
+  const copy = { ...value } as T & { freezeTimeline?: unknown };
+  delete copy.freezeTimeline;
+  return copy;
+}
+
 export function createDefaultPreferences(): UserPreferences {
   return {
     version: 1,
     filterEnabled: true,
-    freezeTimeline: false,
     activePresetId: 'balanced',
     topicPreferences: {},
     strictExcludedTopics: [],
@@ -157,7 +164,6 @@ function makePresetConfig(
   const {
     version: _v,
     filterEnabled: _f,
-    freezeTimeline: _fr,
     activePresetId: _p,
     accountOverrides: _a,
     themeOverride: _t,
@@ -395,12 +401,11 @@ export function buildShareablePayload(
   const {
     version: _v,
     filterEnabled: _f,
-    freezeTimeline: _fr,
     activePresetId: _a,
     accountOverrides: _ao,
     themeOverride: _to,
     ...rest
-  } = prefs;
+  } = withoutRetiredFreeze(prefs);
   const sanitized: AlgorithmPreset['config'] = structuredClone(rest);
   sanitized.filters.blockedHandles = [];
   sanitized.engine.selectedAccounts = [];
@@ -465,7 +470,6 @@ export async function decodeAlgorithmCode(input: string): Promise<ShareableAlgor
   const {
     version: _v,
     filterEnabled: _f,
-    freezeTimeline: _fr,
     activePresetId: _a,
     accountOverrides: _ao,
     themeOverride: _to,
@@ -473,7 +477,7 @@ export async function decodeAlgorithmCode(input: string): Promise<ShareableAlgor
   } = base;
   const mergedConfig: AlgorithmPreset['config'] = {
     ...baseConfig,
-    ...parsed.config,
+    ...withoutRetiredFreeze(parsed.config),
     rankingWeights: { ...baseConfig.rankingWeights, ...(parsed.config.rankingWeights || {}) },
     formatPreferences: { ...baseConfig.formatPreferences, ...(parsed.config.formatPreferences || {}) },
     filters: {

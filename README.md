@@ -12,7 +12,7 @@ No backend, no subscription, no paid API, and no dependency on X Analytics, X Pu
 
 1. An in-page bridge (`x-bridge.ts`) intercepts X's GraphQL `fetch` and `XMLHttpRequest` timeline responses and filters out confirmed excluded countries, blocked handles, and paid ads **before X renders them**, using a hydrated in-memory L1 country cache.
 2. In **Smooth mode** (default), unknown authors pass cleanly without stalling native scrolling while a coordinated background scheduler resolves their `Account Based In` metadata and syncs updates (`L1`/`L2`) across all open X tabs. In **Strict mode**, unverified posts are withheld from rendering in a candidate buffer with pagination-loop protection.
-3. A slim DOM companion (`timeline-app.tsx`) handles Smooth-mode newly resolved exclusions via targeted handle indexes, unsupported-schema fallbacks, AI-content/ragebait checks, and freeze/restore.
+3. A slim DOM companion (`timeline-app.tsx`) handles Smooth-mode newly resolved exclusions via targeted handle indexes, unsupported-schema fallbacks, and AI-content/ragebait checks.
 4. Turning the switch off restores DOM-hidden posts immediately and offers a one-click reload hint if posts were stripped pre-render.
 
 The engine is the same local stack as before — semantic encoder, 11-category ragebait shield, country rules, adaptive learner — but the UI is deliberately small.
@@ -26,7 +26,7 @@ The engine is the same local stack as before — semantic encoder, 11-category r
 1. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
 2. Click **Load unpacked** and select `dist/` (or extract `x-algorithm-<version>-chrome-edge-desktop.zip`).
 3. Sign in to X and open `https://x.com/home`.
-4. Click the **X Algorithm** pill beside the For You / Following tabs. It starts **On** by default.
+4. Open the extension from the browser toolbar. **Filter my feed** starts on by default.
 
 ### Microsoft Edge on Android
 
@@ -54,14 +54,13 @@ npm run package
 
 ## Using it
 
-- **Header pill** — `On` means filtering is active and shows how many posts are hidden; `Off` means X's feed is untouched. One click toggles.
-- **Popup** — the whole extension in one window, organized into five sections: **Feed**, **Countries**, **Filters**, **Ranking**, and **More**. No separate panel or extra tab.
-  - **Feed**: master On/Off, Freeze timeline, Bring back timeline before refresh, counts, and Re-rank now.
+- **Popup** — the whole extension in one window, organized into six sections: **Feed**, **Countries**, **Filters**, **Blocked**, **Ranking**, and **More**.
+  - **Feed**: main filtering toggle, country-check status, analyzed/kept/hidden counts, and Re-rank now.
   - **Countries**: region blocks (one-click **South Asia**), searchable country blocks, and unknown-location policy.
   - **Filters**: ragebait shield, sensitivity, ad, giveaway, AI engagement spam, AI-generated content, repost, and reply toggles, and blocked accounts.
+  - **Blocked**: review recent AI and country-filter decisions.
   - **Ranking**: presets and the main 0–100 sliders, plus passive learning strength.
   - **More**: performance mode, model choice, WebGPU, retention, prune/benchmark, and the before/after table.
-- **Freeze / restore** — freezing snapshots the posts currently on screen. When X tries to auto-refresh with new posts, they are hidden rather than replacing your view; the restore button re-applies the snapshot and scroll position.
 - **Dashboard (optional)** — topic weights, bipolar 0–100 sliders, country groups, ragebait categories, content filters, presets, shareable preset codes, adaptive learning, local model benchmarks, analytics, and retention controls.
 - **Ads and promotions** — **Paid ads on X** removes recognized placements before rendering. You can independently hide disclosed paid partnerships, affiliate marketing, and promotional spam. Prior settings carry forward to those controls until you set them individually.
 - **AI-generated content** — choose **Disclosures only** or **Disclosures and strong model signals**. Explicit X labels and author disclosures also cover video and GIFs. Desktop models check English text with at least 35 words and supported X photos. First use can download about 214 MB. Short, unsupported, ambiguous, failed, and deferred checks leave posts visible. On the Edge Android build, explicit disclosures remain available.
@@ -78,7 +77,7 @@ The default configuration filters paid ads, selected promotions, suspected engag
 |---|---|---|
 | Pre-render network filter | `src/injected/x-bridge.ts`, `src/injected/timeline-transformer.ts` | Intercepts `fetch` & `XHR`, transforms GraphQL timeline payloads from L1 cache pre-render, handles Strict candidate buffer |
 | Country metadata & scheduler | `src/geo/country-cache.ts`, `src/geo/lookup-scheduler.ts`, `src/geo/countries.ts` | L1/L2/L3 cache state machine, O(1) compiled rules, coordinated multi-tab adaptive lookup scheduler |
-| DOM companion & bridge | `src/content/timeline-app.tsx`, `src/content/page-bridge.ts`, `src/content/timeline.css`, `src/content/native-ads.ts` | Fast `chrome.storage` L1 hydration, scoped observer, O(1) handle-indexed DOM updates, AI/ragebait/ad controls, On/Off pill |
+| DOM companion & bridge | `src/content/timeline-app.tsx`, `src/content/page-bridge.ts`, `src/content/timeline.css`, `src/content/native-ads.ts` | Fast `chrome.storage` L1 hydration, scoped observer, O(1) handle-indexed DOM updates, AI/ragebait/ad controls |
 | Diagnostics | `src/diagnostics/perf-diagnostics.ts` | Opt-in Performance API timings, long-task observer, cache & pagination telemetry |
 | Candidate parser | `src/collector/graphql-parser.ts` | Normalizes X GraphQL payloads |
 | Local database | `src/storage/db.ts` | IndexedDB stores (`XAlgorithmDB`) + compact `chrome.storage.local` L1 geo mirror |

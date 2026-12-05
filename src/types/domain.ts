@@ -399,7 +399,6 @@ export interface EngineSettings {
 export interface UserPreferences {
   version: number;
   filterEnabled: boolean;
-  freezeTimeline: boolean;
   activePresetId: string;
   topicPreferences: Record<string, number>; // topicId -> 0..100
   strictExcludedTopics: string[];
@@ -427,7 +426,6 @@ export interface AlgorithmPreset {
     UserPreferences,
     | 'version'
     | 'filterEnabled'
-    | 'freezeTimeline'
     | 'activePresetId'
     | 'accountOverrides'
     | 'themeOverride'

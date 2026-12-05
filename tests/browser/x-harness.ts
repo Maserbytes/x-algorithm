@@ -697,7 +697,7 @@ export async function launchExtensionHarness(
   setPreferences: (prefsPatch: Record<string, unknown>) => Promise<void>;
   seedGeoCache: (records: any[]) => Promise<void>;
   sendExtMessage: (type: string, payload?: unknown) => Promise<any>;
-  getTimelineStatus: (type?: 'xalg:get_timeline_status' | 'xalg:restore_timeline' | 'xalg:start_timeline_trace') => Promise<any>;
+  getTimelineStatus: (type?: 'xalg:get_timeline_status' | 'xalg:start_timeline_trace') => Promise<any>;
   stopServiceWorkers: () => Promise<void>;
   cleanup: () => Promise<void>;
 }> {
@@ -868,7 +868,7 @@ export async function launchExtensionHarness(
     return res;
   };
 
-  const getTimelineStatus = async (type: 'xalg:get_timeline_status' | 'xalg:restore_timeline' | 'xalg:start_timeline_trace' = 'xalg:get_timeline_status') => {
+  const getTimelineStatus = async (type: 'xalg:get_timeline_status' | 'xalg:start_timeline_trace' = 'xalg:get_timeline_status') => {
     if (!extensionId) return null;
     const extPage = await context.newPage();
     try {

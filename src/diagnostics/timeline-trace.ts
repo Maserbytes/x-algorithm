@@ -1,5 +1,5 @@
 const TWEET = '[data-testid="tweet"]';
-const MARKS = ['data-xa-hidden', 'data-xa-frozen'] as const;
+const HIDDEN = 'data-xa-hidden';
 
 export type TimelineTraceSummary = {
   active: boolean;
@@ -16,12 +16,6 @@ export type TimelineTraceSummary = {
   layoutShifts: number;
   stationaryLayoutShifts: number;
   mutationBatches: number;
-  snapshots: number;
-  restores: number;
-  automaticUpdatesHeld: number;
-  paginationRequests: number;
-  manualRequests: number;
-  unclassifiedRequests: number;
 };
 
 /** On-demand, bounded, aggregate-only instrumentation. No post text or IDs leave this function. */
@@ -37,8 +31,7 @@ export function beginTimelineTrace(identity: (article: HTMLElement) => string | 
   const summary: TimelineTraceSummary = {
     active: true, ms: 0, frames: 0, slowFrames: 0, inserted: 0, removed: 0, recycled: 0,
     visibilityChanges: 0, reversals: 0, reversalPaths: {}, scrollReversals: 0, layoutShifts: 0,
-    stationaryLayoutShifts: 0, mutationBatches: 0, snapshots: 0, restores: 0, automaticUpdatesHeld: 0,
-    paginationRequests: 0, manualRequests: 0, unclassifiedRequests: 0,
+    stationaryLayoutShifts: 0, mutationBatches: 0,
   };
   function observeIdentity(article: HTMLElement) {
     const id = identity(article);
@@ -67,8 +60,8 @@ export function beginTimelineTrace(identity: (article: HTMLElement) => string | 
         const article = record.target.closest<HTMLElement>(TWEET);
         if (!article) continue;
         const id = observeIdentity(article);
-        if (!id || !MARKS.some(mark => mark === record.attributeName)) continue;
-        const hidden = article.hasAttribute('data-xa-hidden') || article.hasAttribute('data-xa-frozen');
+        if (!id || record.attributeName !== HIDDEN) continue;
+        const hidden = article.hasAttribute(HIDDEN);
         const at = performance.now(), previous = visibility.get(article);
         if (previous?.id === id && previous.hidden === hidden) continue;
         if (!previous && Boolean(record.oldValue) === hidden) continue;
@@ -86,7 +79,7 @@ export function beginTimelineTrace(identity: (article: HTMLElement) => string | 
     }
   });
   mutations.observe(root, { childList: true, subtree: true, attributes: true,
-    attributeOldValue: true, attributeFilter: [...MARKS, 'href'] });
+    attributeOldValue: true, attributeFilter: [HIDDEN, 'href'] });
   const layout = typeof PerformanceObserver === 'undefined' ? null : new PerformanceObserver((entries) => {
     for (const entry of entries.getEntries()) {
       summary.layoutShifts++;
@@ -126,7 +119,6 @@ export function beginTimelineTrace(identity: (article: HTMLElement) => string | 
     noteVisibilityWrite(article: HTMLElement, hidden: boolean, cause: string) {
       if (summary.active) writes.set(article, { hidden, cause });
     },
-    count(event: 'snapshots' | 'restores' | 'automaticUpdatesHeld' | 'paginationRequests' | 'manualRequests' | 'unclassifiedRequests') { if (summary.active) summary[event]++; },
     snapshot(): TimelineTraceSummary {
       return { ...summary, reversalPaths: { ...summary.reversalPaths }, ms: summary.active ? Math.round(performance.now() - started) : summary.ms };
     },

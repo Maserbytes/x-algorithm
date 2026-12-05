@@ -1,4 +1,3 @@
-import { classifyHomeRequest, isManualHomeControl, suppressAutomaticHomeUpdate, type HomeRequestKind } from './home-refresh';
 import {
   parseAboutAccountPayload,
   parseTimelinePayload,
@@ -256,33 +255,6 @@ import type { FeedSource } from '../types/domain';
     } catch {
       return null;
     }
-  }
-
-  let freezeHome = false;
-  let manualRefreshUntil = 0;
-  const initializedHome = new Set<string>();
-
-  document.addEventListener('click', (event) => {
-    if (!event.isTrusted || !/^\/home\/?$/i.test(location.pathname) || !(event.target instanceof Element)) return;
-    if (isManualHomeControl(event.target)) manualRefreshUntil = Date.now() + 3000;
-  }, true);
-
-  function homeKind(info: NonNullable<ReturnType<typeof parseGraphqlOp>>): HomeRequestKind {
-    if (!/^\/home\/?$/i.test(location.pathname)) return 'unrelated';
-    const kind = classifyHomeRequest(info.opName, info.url, initializedHome.has(info.opName), Date.now() <= manualRefreshUntil);
-    if (kind === 'manual') manualRefreshUntil = 0;
-    if (freezeHome && filterConfig?.filterEnabled && (kind === 'manual' ||
-        (diagnostics.enabled && (kind === 'pagination' || kind === 'unclassified')))) {
-      emit('home_refresh', { phase: kind, source: info.source });
-    }
-    return kind;
-  }
-
-  function filterAutomaticHome(payload: any, info: NonNullable<ReturnType<typeof parseGraphqlOp>>, kind: HomeRequestKind) {
-    if (!freezeHome || !filterConfig?.filterEnabled || kind !== 'automatic') return false;
-    const suppressed = suppressAutomaticHomeUpdate(payload, info.opName);
-    if (suppressed) emit('home_refresh', { phase: 'prevented', source: info.source });
-    return suppressed;
   }
 
   function needsGraphQLBody(urlStr: string): boolean {
@@ -682,7 +654,6 @@ import type { FeedSource } from '../types/domain';
     const method = init?.method || (input instanceof Request ? input.method : 'GET');
     const reqHeaders = extractHeaders(init?.headers || (input instanceof Request ? input.headers : undefined));
     const tNet0 = performance.now();
-    const refresh = homeKind(info);
     const fetchPromise = nativeFetch(input, init);
 
     // Supported timeline response: transform synchronously before X parses/renders it
@@ -695,7 +666,6 @@ import type { FeedSource } from '../types/domain';
           return res;
         }
         if (!res.ok) return res;
-        if (refresh === 'initial') initializedHome.add(info.opName);
 
         // Wait briefly for initial extension L1 hydration on cold startup so first timeline batch pre-filters cleanly
         // (0ms delay on warm loads or when disabled; waits up to 2.5s only on cold SW + cleared storage mirror)
@@ -727,15 +697,6 @@ import type { FeedSource } from '../types/domain';
         try {
           const observedAt = Date.now();
           const rawText = await res.text();
-          if (refresh === 'automatic' && freezeHome && filterConfig?.filterEnabled) {
-            const payload = JSON.parse(rawText);
-            if (filterAutomaticHome(payload, info, refresh)) {
-              const headers = new Headers(res.headers);
-              headers.delete('content-length');
-              headers.delete('content-encoding');
-              return new Response(JSON.stringify(payload), { status: res.status, statusText: res.statusText, headers });
-            }
-          }
           const outcome = runPreRenderTransform(null, rawText, info.source!, info.opName, nativeMs);
           scheduleAsyncTimelineIngest(info.source!, info.opName, outcome.payload, null, outcome.result, outcome.fallbackNeeded, observedAt);
 
@@ -828,7 +789,6 @@ import type { FeedSource } from '../types/domain';
     headers: Record<string, string>;
     info: ReturnType<typeof parseGraphqlOp>;
     startedAt: number;
-    refresh?: HomeRequestKind;
     transformed?: { text: string | null; json: any; finalized: boolean };
   }
   const xhrMeta = new WeakMap<XMLHttpRequest, XhrMeta>();
@@ -860,14 +820,6 @@ import type { FeedSource } from '../types/domain';
       const observedAt = Date.now();
       const rawJson = descResponse?.get?.call(xhr);
       try {
-        if (meta.refresh === 'initial') initializedHome.add(meta.info.opName);
-        if (meta.refresh === 'automatic' && freezeHome && filterConfig?.filterEnabled) {
-          const payload = structuredClone(rawJson);
-          if (filterAutomaticHome(payload, meta.info, meta.refresh)) {
-            meta.transformed = { text: null, json: payload, finalized: true };
-            return meta.transformed;
-          }
-        }
         // Clone top-level structure safely inside transformTimelinePayload when modifying
         const outcome = runPreRenderTransform(rawJson, null, meta.info.source, meta.info.opName, nativeMs);
         scheduleAsyncTimelineIngest(meta.info.source, meta.info.opName, outcome.payload, null, outcome.result, outcome.fallbackNeeded, observedAt);
@@ -883,15 +835,6 @@ import type { FeedSource } from '../types/domain';
       const observedAt = Date.now();
       const rawText = descResponseText?.get?.call(xhr) ?? '';
       try {
-        if (meta.refresh === 'initial') initializedHome.add(meta.info.opName);
-        if (meta.refresh === 'automatic' && freezeHome && filterConfig?.filterEnabled) {
-          const payload = JSON.parse(rawText);
-          if (filterAutomaticHome(payload, meta.info, meta.refresh)) {
-            const text = JSON.stringify(payload);
-            meta.transformed = { text, json: text, finalized: true };
-            return meta.transformed;
-          }
-        }
         const outcome = runPreRenderTransform(null, rawText, meta.info.source, meta.info.opName, nativeMs);
         scheduleAsyncTimelineIngest(
           meta.info.source,
@@ -966,7 +909,6 @@ import type { FeedSource } from '../types/domain';
       meta.startedAt = performance.now();
       if (meta.info) {
         const info = meta.info;
-        meta.refresh = homeKind(info);
         const isNativeAbout = !info.source && info.opName === 'AboutAccountQuery';
         const nativeReqId = isNativeAbout ? `nat_${++nativeReqSeq}` : '';
         let nativeStatus = 0;
@@ -1198,12 +1140,10 @@ import type { FeedSource } from '../types/domain';
     }
 
     if (msg.type === 'update_config') {
-      const { config, diagnosticsEnabled, freezeHome: nextFreeze } = msg.payload as {
-        freezeHome?: boolean;
+      const { config, diagnosticsEnabled } = msg.payload as {
         config: PreRenderFilterConfig;
         diagnosticsEnabled?: boolean;
       };
-      freezeHome = nextFreeze === true;
       filterConfig = config;
       lastRuleSig = countryRuleSignature(config.country);
       l1Cache.setProtectedCountry(config.country);

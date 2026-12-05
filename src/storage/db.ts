@@ -21,7 +21,7 @@ import type {
   SemanticAnalysis,
   UserPreferences,
 } from '../types/domain';
-import { BUILTIN_PRESETS, createDefaultPreferences } from '../presets/defaults';
+import { BUILTIN_PRESETS, createDefaultPreferences, withoutRetiredFreeze } from '../presets/defaults';
 
 const DB_NAME = 'XAlgorithmDB';
 const DB_VERSION = 3;
@@ -1023,7 +1023,7 @@ export async function loadPreferences(): Promise<UserPreferences> {
   if (!stored) return defaults;
   return {
     ...defaults,
-    ...stored,
+    ...withoutRetiredFreeze(stored),
     rankingWeights: { ...defaults.rankingWeights, ...(stored.rankingWeights || {}) },
     formatPreferences: { ...defaults.formatPreferences, ...(stored.formatPreferences || {}) },
     filters: { ...defaults.filters, ...(stored.filters || {}) },
@@ -1039,10 +1039,11 @@ export async function loadPreferences(): Promise<UserPreferences> {
 }
 
 export async function savePreferences(prefs: UserPreferences): Promise<void> {
+  const current = withoutRetiredFreeze(prefs);
   if (hasChromeStorage()) {
-    await chrome.storage.local.set({ [PREFS_KEY]: prefs });
+    await chrome.storage.local.set({ [PREFS_KEY]: current });
   } else if (typeof localStorage !== 'undefined') {
-    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    localStorage.setItem(PREFS_KEY, JSON.stringify(current));
   }
 }
 

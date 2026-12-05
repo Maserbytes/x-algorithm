@@ -4,6 +4,13 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Freeze Timeline retirement - December 5, 2026
+
+Removed the toggle, previous position controls, saved anchors, and freeze-only diagnostics and refresh branches. Existing stored Freeze settings are ignored on read and omitted on write. Country and content preprocessing, native timeline pagination, and the general visibility stability trace remain. Existing open X tabs must reload once after upgrading, as with other content-script changes.
+
+The controlled fetch and XHR tests seeded an old enabled setting and verified ordinary background/manual responses, pagination, country exclusions, and deduplicated counts. Typecheck and 23 targeted tests passed.
+
+
 ### Actual Chrome toolbar popup width hotfix - December 5, 2026
 
 Compared d804f2b with the working 0e9f92f popup. The regression replaced the fixed intrinsic 380 px width with a viewport-based width inside a Chrome toolbar popup whose viewport depends on the document's preferred size. Reproduced an actual toolbar popup only 25 px wide; the regular tab fixture had a pre-sized viewport and had not detected it. The popup body now supplies a 380 px preferred width capped by its containing block, while the app fills the body and only scrolls vertically when needed. The six-tab grid and all Countries and ragebait controls are unchanged.

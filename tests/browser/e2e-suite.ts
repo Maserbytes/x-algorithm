@@ -1171,6 +1171,11 @@ await runTest('Ragebait popup and six tabs fit desktop and Android package width
         }), 'All tabs should be the same height on one line');
       }
       await h.page.getByText('Country checks:', { exact: false }).first().waitFor();
+      await h.page.getByRole('switch', { name: 'Filter my feed' }).waitFor();
+      await h.page.locator('[aria-label="Current X feed statistics"]').waitFor();
+      await h.page.getByRole('button', { name: 'Re-rank now' }).waitFor();
+      assert.equal(await h.page.getByText('Freeze timeline', { exact: false }).count(), 0);
+      assert.equal(await h.page.getByText('Return to previous feed position', { exact: false }).count(), 0);
       await h.page.getByRole('button', { name: 'Countries', exact: true }).click();
       await h.page.getByText('Block regions', { exact: true }).waitFor();
       await h.page.getByText('Block countries', { exact: true }).waitFor();
@@ -1195,7 +1200,7 @@ await runTest('Ragebait popup and six tabs fit desktop and Android package width
   }
 });
 
-await runTest('Freeze retains Home, passes pagination and manual refresh, and counts unique verdicts', async () => {
+await runTest('Home updates pass with legacy Freeze disabled, while pagination and filtering remain intact', async () => {
   for (const transport of ['fetch', 'xhr'] as const) {
     const ordinary = { id: '801', authorId: '901', handle: 'allow_this', text: 'Allowed fixture post' };
     const blocked = { id: '802', authorId: '902', handle: 'deny_this', text: 'Excluded fixture post' };
@@ -1213,6 +1218,20 @@ await runTest('Freeze retains Home, passes pagination and manual refresh, and co
       await h.setPreferences({ filterEnabled: true, freezeTimeline: true, engine: { diagnosticsEnabled: true },
         country: { excludedCodes: ['IN'], lookupPlatformMetadata: false, filteringMode: 'smooth' } });
       await h.seedGeoCache([{ accountId: '902', handle: 'deny_this', accountBasedIn: 'India', locationAccurate: true }]);
+      // Reproduce a profile upgraded while the removed setting was enabled.
+      const legacyPage = await h.context.newPage();
+      try {
+        await legacyPage.goto('chrome-extension://' + h.extensionId + '/popup.html');
+        await legacyPage.evaluate(async () => {
+          const key = 'x_algorithm_preferences_v1';
+          const state = await chrome.storage.local.get(key);
+          await chrome.storage.local.set({ [key]: { ...state[key] as object, freezeTimeline: true } });
+        });
+      } finally {
+        await legacyPage.close();
+      }
+      await h.stopServiceWorkers();
+      assert.equal('freezeTimeline' in (await h.sendExtMessage('xalg:get_prefs')).prefs, false);
       await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
       await h.page.locator('[data-fixture-id="801"]').waitFor();
       const call = (requestContext: string, cursor?: string) => h.page.evaluate(async ({ requestContext, cursor, transport }) => {
@@ -1233,24 +1252,7 @@ await runTest('Freeze retains Home, passes pagination and manual refresh, and co
         if (!traceStarted) await h.page.waitForTimeout(150);
       }
       assert.ok(traceStarted, 'Diagnostics should start once the feed preferences hydrate');
-      assert.deepEqual(await call('background_refresh'), [], 'Recognized unsolicited Home responses must be a no-op');
-      await h.page.evaluate(() => {
-        window.scrollTo(0, 320);
-        const refresh = document.createElement('button');
-        refresh.textContent = 'Show 7 posts';
-        refresh.style.cssText = 'position:fixed;top:60px;right:12px;z-index:9999';
-        document.body.append(refresh);
-      });
-      const savedY = await h.page.evaluate(() => window.scrollY);
-      assert.ok(savedY > 100, 'Fixture must have scrollable earlier posts');
-      await h.page.getByRole('button', { name: 'Show 7 posts' }).click();
-      assert.ok((await call('launch')).length > 0, 'A trusted Show posts gesture must allow a normal Home response');
-      const afterGesture = await h.getTimelineStatus();
-      assert.ok(afterGesture.canRestorePosition, 'Manual refresh must save available allowed anchors');
-      assert.equal(afterGesture.trace.manualRequests, 1, 'Trusted Show posts intent must be recognized even without a manual request context');
-      await h.page.evaluate(() => window.scrollTo(0, 0));
-      assert.equal((await h.getTimelineStatus('xalg:restore_timeline')).ok, true);
-      assert.ok(Math.abs(await h.page.evaluate(() => window.scrollY) - savedY) < 3, 'Restore returns to the original pixel offset');
+      assert.ok((await call('background_refresh')).length > 0, 'Legacy setting must not suppress background refreshes');
       await h.page.locator('#sentinel').scrollIntoViewIfNeeded();
       await h.page.locator('[data-fixture-id="803"]').waitFor();
       assert.ok((await call('ptr')).length > 0, 'Manual refresh must pass normally');
@@ -1258,22 +1260,16 @@ await runTest('Freeze retains Home, passes pagination and manual refresh, and co
       assert.ok((await call('launch')).length > 0, 'Unknown request intent passes through');
       await h.page.waitForTimeout(200);
       const stats = await h.getTimelineStatus();
-      assert.equal(stats.automaticRefreshesHeld, 1);
+      assert.equal('automaticRefreshesHeld' in stats, false);
       assert.equal(stats.analyzed, 15);
       assert.equal(stats.kept, 14);
       assert.equal(stats.hidden, 1);
-      assert.ok(stats.trace.snapshots >= 1);
-      assert.equal(stats.trace.restores, 1);
-      assert.ok(stats.trace.paginationRequests >= 1 && stats.trace.manualRequests >= 1);
       assert.equal(stats.trace.reversals, 0);
       assert.equal(await h.page.locator('[data-xa-frozen]').count(), 0);
       assert.equal(await h.page.locator('[data-fixture-id="802"]').count(), 0);
-      await h.page.locator('#timeline-list').evaluate((list) => list.replaceChildren());
-      assert.equal((await h.getTimelineStatus()).canRestorePosition, false, 'An evicted anchor cannot be restored');
-      assert.equal((await h.getTimelineStatus('xalg:restore_timeline')).ok, false);
       await h.page.reload({ waitUntil: 'domcontentloaded' });
       await h.page.locator('[data-fixture-id="801"]').waitFor();
-      assert.equal((await h.getTimelineStatus()).canRestorePosition, false, 'Do not claim a browser-reload snapshot');
+      assert.equal(await h.page.locator('[data-fixture-id="802"]').count(), 0);
     } finally {
       await h.cleanup();
     }

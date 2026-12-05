@@ -1675,14 +1675,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return { ok: true, rateLimitedUntil };
     }
 
-    if (type === 'xalg:refresh_sources' || type === 'xalg:restore_timeline') {
-      const refreshSources = type === 'xalg:refresh_sources';
-      if (refreshSources && Date.now() < timelineRateLimitUntil) return { ok: false, error: 'X has paused requests temporarily' };
+    if (type === 'xalg:refresh_sources') {
+      if (Date.now() < timelineRateLimitUntil) return { ok: false, error: 'X has paused requests temporarily' };
       const tabs = await chrome.tabs.query({ url: ['https://x.com/*', 'https://twitter.com/*'] });
       const tab = tabs.find((candidate) => candidate.active) ?? tabs[0];
       if (tab?.id == null) return { ok: false, error: 'Open an X feed to use this control' };
       return await chrome.tabs.sendMessage(tab.id, {
-        type: refreshSources ? 'xalg:collect_sources' : 'xalg:restore_timeline',
+        type: 'xalg:collect_sources',
       });
     }
 
@@ -2274,14 +2273,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         preferWebGPU: message.payload?.preferWebGPU ?? prefs.engine.preferWebGPU,
       });
       return res;
-    }
-
-    if (type === 'xalg:freeze_timeline') {
-      const next = { ...prefs, freezeTimeline: message.payload?.enabled !== false };
-      prefsCache = next;
-      await savePreferences(next);
-      await broadcastToXTabs('xalg:prefs_updated', next);
-      return { ok: true };
     }
 
     return { ok: false, error: `Unknown message type: ${type}` };

@@ -155,6 +155,9 @@ body {
 .xa-action:disabled { opacity: 0.45; cursor: default; }
 .xa-action-small { width: auto; margin: 0; }
 
+.xa-feed-meta { display: grid; gap: 4px; margin-top: 8px; }
+.xa-feed-meta .xa-note { margin: 0; }
+
 .xa-stats {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

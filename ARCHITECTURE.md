@@ -21,7 +21,7 @@ X native React virtualizer renders clean feed
    ├── Background ingest (`xalg:ingest_timeline_bg`) ──► Deduplicated IDB persistence
    ├── Coordinated L3 `GeoLookupScheduler` ──► Broadcasts `xalg:l1_delta` to all tabs
    └── Scoped DOM companion (`timeline-app.tsx`) ──► Targeted handle->article updates,
-                                                       ads, AI labels, freeze/restore
+                                                       ads and AI labels
 ```
 
 ## Key Subsystems

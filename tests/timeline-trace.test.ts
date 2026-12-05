@@ -20,9 +20,7 @@ it('records repeat visibility changes, recycling, and DOM churn without exposing
     article.after(next);
     article.remove();
     await Promise.resolve();
-    trace.count('snapshots');
-    trace.count('restores');
-    expect(trace.snapshot()).toMatchObject({ visibilityChanges: 2, reversals: 1, recycled: 1, inserted: 1, removed: 1, snapshots: 1, restores: 1 });
+    expect(trace.snapshot()).toMatchObject({ visibilityChanges: 2, reversals: 1, recycled: 1, inserted: 1, removed: 1 });
     expect(trace.snapshot().reversalPaths).toEqual({ 'country-hide to hard-cleared': 1 });
     expect(trace.snapshot()).not.toHaveProperty('posts');
   } finally {

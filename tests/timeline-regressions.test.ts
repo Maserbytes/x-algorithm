@@ -363,36 +363,27 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
   expect(organic.hasAttribute('data-xa-native-ad')).toBe(false);
   expect(getComputedStyle(organic).display).not.toBe('none');
 
-  // Freeze must not hide later or recycled cards. Restoration is only a scroll to a retained allowed anchor.
-  const frozen = { ...prefs, freezeTimeline: true };
-  messages.forEach((listener) => listener({ type: 'xalg:prefs_updated', payload: frozen }));
+  // Legacy storage and bridge data cannot stop late posts or restore a previous position.
+  const legacyPrefs = { ...prefs, freezeTimeline: true };
+  storageUpdates.forEach((listener) => listener({ [PREFS_KEY]: { newValue: legacyPrefs } }, 'local'));
   const latePost = document.createElement('article');
   latePost.dataset.testid = 'tweet';
   latePost.innerHTML = '<a href="/account/status/301"><time datetime="2026-11-01"></time></a>';
   document.querySelector('[data-testid="primaryColumn"]')!.append(latePost);
   await vi.waitFor(() => expect(seenContentIds.has('301')).toBe(true));
   expect(latePost.hasAttribute('data-xa-frozen')).toBe(false);
-  const anchor = document.querySelector<HTMLElement>('#post-100')!;
-  let top = 125;
-  vi.spyOn(anchor, 'getBoundingClientRect').mockImplementation(() => ({
-    top, bottom: top + 200, height: 200, width: 500,
-  }) as DOMRect);
   const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
   window.dispatchEvent(new MessageEvent('message', { source: window, origin: location.origin, data: {
     channel: 'x-algorithm-bridge', from: 'page', type: 'home_refresh', payload: { phase: 'manual', source: 'for_you' },
   } }));
-  top = 180;
   const requestStatus = (type: string) => {
     let result: any;
     messages.forEach((listener) => (listener as Function)({ type }, {}, (value: unknown) => { result = value; }));
     return result;
   };
-  expect(requestStatus('xalg:get_timeline_status').canRestorePosition).toBe(true);
-  expect(requestStatus('xalg:restore_timeline').ok).toBe(true);
-  expect(scroll).toHaveBeenLastCalledWith({ top: 55, behavior: 'instant' });
-  anchor.setAttribute('data-xa-hidden', '1');
-  expect(requestStatus('xalg:restore_timeline').ok).toBe(false);
-  expect(anchor.getAttribute('data-xa-hidden')).toBe('1');
+  expect(requestStatus('xalg:get_timeline_status')).not.toHaveProperty('canRestorePosition');
+  expect(requestStatus('xalg:restore_timeline')).toBeUndefined();
+  expect(scroll).not.toHaveBeenCalled();
   expect(preblocked.getAttribute('data-xa-hidden')).toBe('1');
   scroll.mockRestore();
 
@@ -422,7 +413,7 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
     }),
   );
 
-  messages.forEach((listener) => listener({ type: 'xalg:prefs_updated', payload: { ...frozen, filterEnabled: false } }));
+  storageUpdates.forEach((listener) => listener({ [PREFS_KEY]: { newValue: { ...legacyPrefs, filterEnabled: false } } }, 'local'));
   expect(document.querySelectorAll('article[data-xa-hidden]')).toHaveLength(0);
   expect(latePost.hasAttribute('data-xa-frozen')).toBe(false);
   expect(getComputedStyle(paid).display).not.toBe('none');

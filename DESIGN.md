@@ -29,8 +29,8 @@ Three synchronized themes (`data-xa-theme="dark" | "dim" | "light"`), automatica
 
 ## Signature Components
 
-1. **On/Off Filter Control (`#x-algorithm-filter-toggle`)**: A compact pill beside the For You / Following tabs. Muted dot and `Off` when paused; solid X Sky dot, `On` label, and hidden-post count when active. One click toggles the whole extension.
-2. **Five-section Popup**: The extension window itself holds five tabbed sections — Feed, Countries, Filters, Ranking, More — so every control is reachable without opening another page. The Feed section leads with the master On/Off and Freeze switches.
+1. **Filter my feed**: The toolbar popup contains the main toggle and feed counts.
+2. **Toolbar Popup**: Six tabs: Feed, Countries, Filters, Blocked, Ranking, and More. Feed contains the main filtering toggle, country-check status, counts, and Re-rank.
 3. **Before vs. After Composition Diff Table (Dashboard)**: Optional advanced surface contrasting the raw X pool against the personalized result.
 
 ## Motion Grammar

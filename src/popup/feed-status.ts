@@ -17,8 +17,6 @@ export type TimelineStatus = LookupStatus & {
   analyzed: number;
   kept: number;
   hidden: number;
-  canRestorePosition: boolean;
-  automaticRefreshesHeld: number;
   trace?: TimelineTraceSummary;
   preFiltered: number;
   strict: { readyCount: number; pendingCount: number; pausedCursor: boolean };
