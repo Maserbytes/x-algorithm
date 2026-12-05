@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+
+vi.mock('../scripts/bundle-modernbert.mjs', () => ({
+  MODEL_PATH: 'bundled-models/modernbert', MODEL_NOTICES: ['notice.txt'],
+  bundleManifest: { files: { 'model.onnx': { size: 3 } } },
+  verifyBundledBytes: (bytes, spec) => bytes.length === spec.size,
+}));
 import { verifyBothBuilds } from '../scripts/verify-package.mjs';
 
 const opened = new Set();
@@ -28,6 +34,9 @@ function fixture() {
       ...(variant === 'dist' ? ['offscreen.html'] : []),
     ]) put(variant, file);
   }
+  put('dist', 'bundled-models/modernbert/model.onnx', 'foo');
+  put('dist', 'bundled-models/modernbert/notice.txt', 'license');
+  put('dist', 'bundled-models/modernbert/bundle.json', JSON.stringify({ files: { 'model.onnx': { size: 3 } } }));
   function change(variant, changeManifest) {
     const manifest = JSON.parse(fs.readFileSync(path.join(root, variant, 'manifest.json'), 'utf8'));
     changeManifest(manifest);
@@ -43,7 +52,7 @@ afterEach(() => {
 
 it('accepts both expected artifact shapes', () => {
   const { root } = fixture();
-  expect(verifyBothBuilds(root)).toEqual({ desktop: 15, android: 14 });
+  expect(verifyBothBuilds(root)).toEqual({ desktop: 18, android: 14 });
 });
 it('rejects newly added network permissions', () => {
   const { root, change } = fixture();
@@ -63,7 +72,7 @@ it('rejects remote JavaScript in CSP', () => {
 it('rejects missing worker assets and accidental bundled weights', () => {
   const { root, put } = fixture();
   put('dist', 'model.onnx');
-  expect(() => verifyBothBuilds(root)).toThrow('Unexpected packaged model weights');
+  expect(() => verifyBothBuilds(root)).toThrow('Unexpected packaged model artifact');
   fs.rmSync(path.join(root, 'dist', 'model.onnx'));
   fs.rmSync(path.join(root, 'dist', 'ort', 'ort-wasm-simd-threaded.asyncify.wasm'));
   expect(() => verifyBothBuilds(root)).toThrow('Missing referenced artifact');
@@ -72,4 +81,12 @@ it('rejects a different filter implementation across variants', () => {
   const { root, put } = fixture();
   put('dist-edge-android', 'timeline-app.js', 'different code');
   expect(() => verifyBothBuilds(root)).toThrow('Content asset differs between variants');
+});
+
+it('rejects private Sieve in a public build and requires exact Sieve in a private build', () => {
+  const { root, put } = fixture();
+  const model = 'bundled-models/sieve-q8/sieve_w5810_uint8_dyn.onnx';
+  put('dist', model, 'not-the-verified-weight');
+  expect(() => verifyBothBuilds(root)).toThrow('Unexpected packaged model artifact');
+  expect(() => verifyBothBuilds(root, { privateSieve: true })).toThrow('Missing or invalid exact private Sieve weight');
 });

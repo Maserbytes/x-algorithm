@@ -1,10 +1,9 @@
 import modernBundle from '../../models/modernbert.json';
+import sieveBundle from '../../models/sieve-private.json';
+import { bundledSieveBytes } from './bundled-sieve';
 
 // Imported development weights remain private to this extension origin.
-export const SIEVE_Q8 = {
-  name: 'Sieve w5810 QUInt8', size: 23820955,
-  sha: 'e43ea7da0e1d08620062d00152094ab0c670fbdc971918ef7c3307c427a55cd3',
-};
+export const SIEVE_Q8 = { name: sieveBundle.name, size: sieveBundle.size, sha: sieveBundle.sha };
 export const SIEVE_FP16 = {
   name: 'Sieve w5810 FP16', size: 43772286,
   sha: '8392faaf0191c339ed76cf68861b1f4fac15da67e8669fa222e3181c59b2d748',
@@ -89,7 +88,15 @@ export async function verifyStoredWeight(asset: Asset) {
 }
 
 export async function readWeight(asset: Asset) {
+  let bundleError: unknown;
+  if (asset.sha === SIEVE_Q8.sha) {
+    try {
+      const bundled = await bundledSieveBytes();
+      if (bundled) return await verifyWeight(asset, bundled);
+    } catch (error) { bundleError = error; }
+  }
   const file = await getStoredWeight(asset);
+  if (!file && bundleError) throw bundleError;
   if (!file) throw new Error('Import ' + asset.name + ' in Advanced settings.');
   return verifyWeight(asset, file);
 }

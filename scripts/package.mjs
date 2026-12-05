@@ -110,7 +110,8 @@ function writeZip(sourceDir, outputFile) {
   console.log(`${path.basename(outputFile)}: ${files.length} files, ${(fs.statSync(outputFile).size / 1024 / 1024).toFixed(2)} MB`);
 }
 
-const verified = verifyBothBuilds(root);
+const privateSieve = process.argv.includes('--private-sieve');
+const verified = verifyBothBuilds(root, { privateSieve });
 console.log(`Package contract passed: desktop ${verified.desktop} files; Android ${verified.android} files.`);
 
 for (const [dir, label] of [
@@ -119,5 +120,5 @@ for (const [dir, label] of [
 ]) {
   const source = path.join(root, dir);
   if (!fs.existsSync(source)) throw new Error(`Missing ${dir}. Run npm run build first.`);
-  writeZip(source, path.join(releaseDir, `feedsculpt-${version}-${label}.zip`));
+  writeZip(source, path.join(releaseDir, ...(privateSieve ? ['private'] : []), `feedsculpt-${version}-${label}${privateSieve ? '-PRIVATE' : ''}.zip`));
 }

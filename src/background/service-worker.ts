@@ -1,3 +1,4 @@
+import { hasBundledSieve } from '../ml/bundled-sieve';
 import { hasBundledModernBert } from '../ml/bundled-modernbert';
 import { modelCommand, modelInstalled, type ModelCommand } from '../ml/model-manager';
 import { matchMediaTile, type MediaTileIdentity } from '../ml/search-media';
@@ -568,7 +569,8 @@ if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
 
 async function getPrefs(): Promise<UserPreferences> {
   if (!prefsCache) {
-    const loaded = await loadPreferences(await hasBundledModernBert());
+    const [modernBert, sieve] = await Promise.all([hasBundledModernBert(), hasBundledSieve()]);
+    const loaded = await loadPreferences(modernBert, sieve);
     prefsCache ??= loaded;
   }
   return prefsCache;

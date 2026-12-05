@@ -1006,7 +1006,7 @@ function hasChromeStorage(): boolean {
   return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
 }
 
-export async function loadPreferences(preferBundledModernBert = false): Promise<UserPreferences> {
+export async function loadPreferences(preferBundledModernBert = false, preferBundledSieve = false): Promise<UserPreferences> {
   const defaults = createDefaultPreferences();
   let stored: Partial<UserPreferences> | null = null;
   if (hasChromeStorage()) {
@@ -1021,9 +1021,14 @@ export async function loadPreferences(preferBundledModernBert = false): Promise<
     }
   }
   // This choice applies only to new profiles without stored preferences.
-  if (!stored) return preferBundledModernBert
-    ? { ...defaults, filters: { ...defaults.filters, aiTextModel: 'modernbert-q8' } }
-    : defaults;
+  if (!stored) return {
+    ...defaults,
+    filters: {
+      ...defaults.filters,
+      ...(preferBundledModernBert ? { aiTextModel: 'modernbert-q8' } : {}),
+      ...(preferBundledSieve ? { aiImageModel: 'sieve-q8' } : {}),
+    },
+  };
   return {
     ...defaults,
     ...withoutRetiredFreeze(stored),

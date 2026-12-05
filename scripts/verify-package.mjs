@@ -1,6 +1,7 @@
 // Inspect built, unpacked artifacts before producing either release ZIP. This
 // checks the package contract only; it is not a browser installation test.
 import assert from 'node:assert/strict';
+import { PRIVATE_SIEVE_PATH, privateSieveSpec } from './bundle-private-sieve.mjs';
 import { bundleManifest, MODEL_NOTICES, MODEL_PATH, verifyBundledBytes } from './bundle-modernbert.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,7 +20,7 @@ function filesAt(dir, prefix = '') {
   });
 }
 
-export function verifyBuiltVariant(dir, isAndroid) {
+export function verifyBuiltVariant(dir, isAndroid, { privateSieve = false } = {}) {
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
   const files = new Set(filesAt(dir));
   const permissions = [...BASE_PERMISSIONS, ...(isAndroid ? [] : ['offscreen'])];
@@ -79,6 +80,15 @@ export function verifyBuiltVariant(dir, isAndroid) {
       bundledFiles.add(file);
     }
   }
+  if (privateSieve && !isAndroid) {
+    const asset = PRIVATE_SIEVE_PATH + '/' + privateSieveSpec.file;
+    const marker = PRIVATE_SIEVE_PATH + '/bundle.json';
+    const notice = PRIVATE_SIEVE_PATH + '/PRIVATE-NO-REDISTRIBUTION.txt';
+    assert.ok(files.has(asset) && verifyBundledBytes(fs.readFileSync(path.join(dir, asset)), privateSieveSpec), 'Missing or invalid exact private Sieve weight');
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, marker), 'utf8')), privateSieveSpec);
+    assert.ok(files.has(notice) && fs.readFileSync(path.join(dir, notice), 'utf8').includes('PRIVATE'), 'Missing private build notice');
+    for (const file of [asset, marker, notice]) bundledFiles.add(file);
+  }
   for (const file of files) {
     if (file.startsWith('bundled-models/') || NO_WEIGHT_FILE.test(file)) {
       assert.ok(bundledFiles.has(file), 'Unexpected packaged model artifact: ' + file);
@@ -87,11 +97,11 @@ export function verifyBuiltVariant(dir, isAndroid) {
   return { fileCount: files.size, scripts: (manifest.content_scripts ?? []).flatMap((script) => [...(script.js ?? []), ...(script.css ?? [])]) };
 }
 
-export function verifyBothBuilds(root) {
+export function verifyBothBuilds(root, options) {
   const desktop = path.join(root, 'dist');
   const android = path.join(root, 'dist-edge-android');
-  const a = verifyBuiltVariant(desktop, false);
-  const b = verifyBuiltVariant(android, true);
+  const a = verifyBuiltVariant(desktop, false, options);
+  const b = verifyBuiltVariant(android, true, options);
   assert.deepEqual(a.scripts, b.scripts, 'Content script entries differ between variants');
   for (const file of a.scripts) {
     assert.ok(fs.readFileSync(path.join(desktop, file)).equals(fs.readFileSync(path.join(android, file))),
@@ -102,6 +112,6 @@ export function verifyBothBuilds(root) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const root = path.resolve(import.meta.dirname, '..');
-  const verified = verifyBothBuilds(root);
+  const verified = verifyBothBuilds(root, { privateSieve: process.argv.includes('--private-sieve') });
   console.log(`Package contract passed: desktop ${verified.desktop} files; Android ${verified.android} files.`);
 }

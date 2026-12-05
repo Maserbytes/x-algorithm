@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { launchExtensionHarness } from './x-harness.ts';
 
 const android = process.argv.includes('--android');
+const privateSieve = !android && process.argv.includes('--private-sieve');
 const root = path.resolve(import.meta.dirname, android ? '../../dist-edge-android' : '../../dist');
 const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'feedsculpt-native-'));
 const setup = { batchesByOp: {}, aboutResponses: {}, userDataDir };
@@ -47,9 +48,9 @@ try {
   const initial = await command('status');
   console.log('Model status response', initial.ok, initial.error ?? '');
   assert.equal(initial.ok, true, JSON.stringify(initial));
-  const modernCard = panel.getByRole('article', { name: 'ModernBERT Q8' });
   for (const [id, state] of Object.entries(initial.models) as [string, any][]) {
-    if (!android && id === 'modernbert') {
+    if ((!android && id === 'modernbert') || (privateSieve && id === 'sieve')) {
+      const modernCard = panel.getByRole('article', { name: id === 'sieve' ? 'Sieve QUInt8' : 'ModernBERT Q8', exact: true });
       assert.equal(state.bundled, true);
       assert.equal(state.installed, true);
       await modernCard.getByText('Included with FeedSculpt · ready offline').waitFor();
@@ -85,9 +86,9 @@ try {
   assert.equal(await imageAlternative.isVisible(), false);
   await panel.getByRole('article', { name: 'ModernBERT Q8' }).getByText('Recommended', { exact: true }).waitFor();
   const sieve = panel.getByRole('article', { name: 'Sieve QUInt8', exact: true });
-  await sieve.getByText(/Unavailable for download/).waitFor();
+  if (!privateSieve) await sieve.getByText(/Unavailable for download/).waitFor();
   assert.equal(await sieve.getByRole('button', { name: 'Install', exact: true }).count(), 0);
-  assert.equal(await sieve.getByText('Recommended', { exact: true }).count(), 0);
+  assert.equal(await sieve.getByText('Recommended', { exact: true }).count(), privateSieve ? 1 : 0);
   await ensureAdvancedOpen();
   for (const alternative of [textAlternative, imageAlternative]) {
     await alternative.getByRole('button', { name: 'Install', exact: true }).waitFor();
@@ -96,6 +97,16 @@ try {
   await advancedSummary.click();
   console.log('PASS collapsed Advanced models and availability-gated actions');
 
+  if (android) {
+    const capability = await panel.evaluate(async () => ({
+      offscreen: typeof chrome.offscreen?.createDocument === 'function',
+      wasm: (await WebAssembly.instantiate(new Uint8Array([0,97,115,109,1,0,0,0]))).instance instanceof WebAssembly.Instance,
+    }));
+    const status = await h.sendExtMessage('xalg:get_ai_status');
+    assert.deepEqual(capability, { offscreen: false, wasm: true });
+    assert.equal(status.available, false);
+    console.log('PASS Android manifest in desktop Chromium: WASM compiles, offscreen API absent, inference feature gate closed');
+  }
   if (!android && process.argv.includes('--bundled')) {
     const requests: string[] = [];
     h.context.on('request', request => { if (/^https?:/.test(request.url())) requests.push(request.url()); });
@@ -111,10 +122,40 @@ try {
     assert.equal(status.detectors.text.inferences > 0, true);
     assert.deepEqual(requests.filter(url => /huggingface|xethub/.test(url)), []);
     console.log('PASS fresh default ModernBERT ran offline with zero model download');
-    await h.setPreferences({ filters: { aiTextModel: 'legacy' } });
+    if (privateSieve) {
+      const assets = readdirSync(path.join(root, 'assets'));
+      const worker = 'assets/' + assets.find(name => /^ml\.worker-.*\.js$/.test(name));
+      const photo = 'assets/' + assets.find(name => /^sieve-check-photo-.*\.jpg$/.test(name));
+      const image = await panel.evaluate(({ worker, photo }) => new Promise<any>((resolve, reject) => {
+        const inference = new Worker(chrome.runtime.getURL(worker), { type: 'module' });
+        const timeout = setTimeout(() => { inference.terminate(); reject(new Error('Sieve worker timed out')); }, 115_000);
+        inference.onerror = (e) => { clearTimeout(timeout); inference.terminate(); reject(e.message); };
+        inference.onmessage = (e) => { clearTimeout(timeout); inference.terminate(); resolve(e.data); };
+        inference.postMessage({ id: 'bundled-photo', type: 'detect_ai', detector: 'image', imageModel: 'sieve-q8',
+          items: [{ id: 'bundled-local-photo', values: [chrome.runtime.getURL(photo)] }],
+          wasmBaseUrl: chrome.runtime.getURL('ort/'), diagnostics: true });
+      }), { worker, photo });
+      assert.equal(image.ok, true, JSON.stringify(image));
+      assert.equal(image.result.executedImageModel, 'sieve-q8', JSON.stringify(image.result));
+      assert.ok(image.result.inferences > 0, JSON.stringify(image.result));
+      const sie = JSON.parse(readFileSync(path.join(root, 'bundled-models/sieve-q8/bundle.json'), 'utf8'));
+      const bert = JSON.parse(readFileSync(path.join(root, 'bundled-models/modernbert/bundle.json'), 'utf8'));
+      const duplicates = await panel.evaluate(async (hashes) => {
+        const store = await navigator.storage.getDirectory();
+        const cache = await caches.open('xalg-private-weights-v1');
+        return (await Promise.all(hashes.map(async (sha) =>
+          Boolean(await store.getFileHandle(sha).catch(() => null)) ||
+          Boolean(await cache.match(new URL('/private-models/' + sha, location.href).href))))).filter(Boolean).length;
+      }, [sie.sha, ...Object.values(bert.files).map((file: any) => file.sha)]);
+      assert.equal(duplicates, 0);
+      assert.deepEqual(requests.filter(url => /huggingface|xethub/.test(url)), []);
+      console.log('PASS exact bundled Sieve ran real WASM inference on a packaged image offline; no duplicate weights written');
+    }
+    await h.setPreferences({ filters: { aiTextModel: 'legacy', aiImageModel: 'legacy' } });
     await h.cleanup(); h = await start();
     const upgraded = await h.sendExtMessage('xalg:get_popup_state');
     assert.equal(upgraded.prefs.filters.aiTextModel, 'legacy');
+    assert.equal(upgraded.prefs.filters.aiImageModel, 'legacy');
     console.log('PASS persisted TMR selection survived extension reload');
   }
   const fixtures = process.env.FEEDSCULPT_MODEL_FIXTURES;

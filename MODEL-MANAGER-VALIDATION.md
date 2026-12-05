@@ -29,3 +29,15 @@ ModernBERT Q8 is marked Recommended. Existing selections are shown independently
 Desktop builds now bundle the pinned ModernBERT model and tokenizer bytes unchanged, including Apache-2.0 and Ettin MIT notices. Fresh installations select it without a network download. Upgrades do not change the selected detector or delete manual installs. The Android package keeps its existing disclosure-only behavior because it omits the desktop offscreen inference API, and does not carry unused model weights. Sieve QUInt8 and its FP16 upgrade are not redistributed in either package.
 
 The build verifies SHA-256 before bundling and again before writing ZIPs. If packaging offline, set FEEDSCULPT_MODERNBERT_DIR to a directory holding the four exact files in models/modernbert.json. Otherwise the build retrieves them from the pinned upstream revision. No weights are checked into source control.
+
+## Private dual-model desktop release candidate
+
+The private desktop candidate adds the original, verified 23,820,955-byte Sieve w5810 QUInt8 artifact (SHA-256 e43ea7da0e1d08620062d00152094ab0c670fbdc971918ef7c3307c427a55cd3). Set FEEDSCULPT_PRIVATE_SIEVE_ONNX explicitly for the build, then run npm run package -- --private-sieve. Output is separated into release/private and both ZIPs get a -PRIVATE suffix. The ordinary packaging command rejects the private model. Do not distribute these artifacts until the exact weight's redistribution rights are confirmed. The binary is excluded from Git and is not a web-accessible resource.
+
+Fresh desktop installs select bundled ModernBERT Q8 and Sieve QUInt8. Bundled files load and verify directly from the package, without copying them into extension profile storage. Existing stored model preferences and older imported files are not changed or deleted. The AI filtering on/off settings are unchanged. TMR and Tamarillo remain available under Advanced models; Sieve Auto remains an optional GPU upgrade.
+
+### Edge Android investigation
+
+The current Android build strips the offscreen manifest permission, and the background worker refuses to start its inference runner without chrome.offscreen.createDocument. In desktop Chromium with the Android manifest, a real WASM module still instantiates but the offscreen API is absent and FeedSculpt reports its neural runner unavailable. This isolates our package configuration; it is not a phone benchmark. ONNX Runtime lists Android Chrome/Edge WASM CPU support, and Microsoft lists MV3 offscreen as supported on Edge Android. The next phone test is to try a permission-enabled development package on the intended Edge channel and exercise createDocument, a dedicated worker, and real inference. If offscreen fails on that target, test a dedicated worker from an extension-owned visible page instead. The rebuilt Android ZIP keeps the existing permissions and does not include unused weights.
+
+Sources: https://onnxruntime.ai/docs/get-started/with-javascript/web.html and https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/api-support .

@@ -71,7 +71,7 @@ export function ModelPanel({ prefs, commit, advanced }: {
     const available = !item.unavailable;
     const selected = current[id];
     // Never recommend a fresh install unless its pinned download is available.
-    const recommended = id === 'modernbert' || (id === 'sieve' && available);
+    const recommended = id === 'modernbert' || (id === 'sieve' && (available || state?.bundled));
     const choose = () => {
       const filters = { ...prefs.filters };
       if (id === 'tmr' || id === 'modernbert') filters.aiTextModel = id === 'tmr' ? 'legacy' : 'modernbert-q8';

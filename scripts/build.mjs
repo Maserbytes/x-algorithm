@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { bundleModernBert } from './bundle-modernbert.mjs';
+import { bundlePrivateSieve } from './bundle-private-sieve.mjs';
 import path from 'node:path';
 import { build } from 'vite';
 import preact from '@preact/preset-vite';
@@ -149,6 +150,7 @@ async function runBuild() {
 
   // The Android fallback build has no browser offscreen inference API.
   await bundleModernBert(root, distDir);
+  await bundlePrivateSieve(distDir, process.env.FEEDSCULPT_PRIVATE_SIEVE_ONNX);
 
   console.log('Build complete: dist/ (Chrome & Edge Desktop) and dist-edge-android/ (Edge on Android)');
 }
