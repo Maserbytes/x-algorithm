@@ -11,6 +11,7 @@
     "test:browser": "node tests/browser/e2e-suite.ts",
     "test:stress": "node tests/browser/stress-suite.ts",
     "test:models": "node tests/browser/model-suite.ts",
+    "test:model-manager": "node tests/browser/native-model-suite.ts",
     "bench:content": "node scripts/bench-content.mjs"
   },
   "dependencies": {

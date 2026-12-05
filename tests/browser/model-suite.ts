@@ -1,3 +1,4 @@
+import type { ModelReply, ModelStatus } from '../../src/ml/model-manager.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -67,6 +68,20 @@ try {
   assert.equal(unsupported.unsupported, 2);
   assert.deepEqual(unsupported.matches, []);
 
+  for (const id of ['tmr', 'tamarillo'] as const) {
+    const setup = await h.sendExtMessage('xalg:model_manager', { action: 'start', id });
+    assert.equal(setup?.ok, true, JSON.stringify(setup));
+    const deadline = Date.now() + 20 * 60_000;
+    for (;;) {
+      const status: ModelReply = await h.sendExtMessage('xalg:model_manager', { action: 'status' });
+      const state: ModelStatus | undefined = status?.models?.[id];
+      assert.ok(state, JSON.stringify(status));
+      if (state.installed) break;
+      assert.equal(state.error, undefined, state.error);
+      assert.ok(Date.now() < deadline, 'Native installer timed out: ' + id);
+      await new Promise(resolve => setTimeout(resolve, 750));
+    }
+  }
   const results = new Map<string, string>();
   const timings = [];
   for (let i = 0; i < texts.length; i += 8) {

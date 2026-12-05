@@ -70,9 +70,20 @@ async function loadDetector(kind: AiDetectorKind, modelChoice: AiModelChoice, wa
     // initializes a detector, have discovery and loading share pinned keys.
     const initializePinned = async <T>(load: () => Promise<T>): Promise<T> => {
       const previous = env.remotePathTemplate;
+      const originalFetch = env.fetch;
+      const installedExtension = globalThis.location?.protocol === 'chrome-extension:';
+      if (installedExtension) {
+        // Preflight may probe optional model files. Do not acquire anything
+        // outside the explicit, integrity-checked installer.
+        env.fetch = (input, options) => {
+          const url = input instanceof Request ? input.url : String(input);
+          return url.startsWith('https://huggingface.co/')
+            ? Promise.resolve(new Response(null, { status: 404 })) : originalFetch(input, options);
+        };
+      }
       env.remotePathTemplate = `{model}/resolve/${encodeURIComponent(model.revision)}/`;
       try { return await load(); }
-      finally { env.remotePathTemplate = previous; }
+      finally { env.remotePathTemplate = previous; env.fetch = originalFetch; }
     };
     let detector: Detector;
     if (kind === 'text') {

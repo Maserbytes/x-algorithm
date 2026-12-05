@@ -65,7 +65,7 @@ npm run package
   - **More**: performance mode, model choice, WebGPU, retention, prune/benchmark, and the before/after table.
 - **Dashboard (optional)** — topic weights, bipolar 0–100 sliders, country groups, ragebait categories, content filters, presets, shareable preset codes, adaptive learning, local model benchmarks, analytics, and retention controls.
 - **Ads and promotions** — **Paid ads on X** removes recognized placements before rendering. You can independently hide disclosed paid partnerships, affiliate marketing, and promotional spam. Prior settings carry forward to those controls until you set them individually.
-- **AI-generated content** — choose **Disclosures only** or **Disclosures and strong model signals**. Explicit X labels and author disclosures also cover video and GIFs. Desktop models check English text with at least 35 words and supported X photos. First use can download about 214 MB. Short, unsupported, ambiguous, failed, and deferred checks leave posts visible. On the Edge Android build, explicit disclosures remain available.
+- **AI-generated content** — choose **Disclosures only** or **Disclosures and strong model signals**. Explicit X labels and author disclosures also cover video and GIFs. Desktop models check English text with at least 35 words and supported X photos. Install either text detector and your choice of image detector in **More → AI models**. A missing detector pauses its neural checks without affecting disclosure and other filters. Short, unsupported, ambiguous, failed, and deferred checks leave posts visible. On the Edge Android build, explicit disclosures remain available.
 - **Ragebait** — use the Conservative, Balanced, or Aggressive sensitivity shortcut, or set each category’s action in the dashboard. Collapse adds a **Show post** control and gives the reason. Hide suppresses the post in place. Reduced ranking applies to the local ranking preview.
 - **Review recent filter decisions** — restore a post, confirm the decision, or ask to see fewer closely related ragebait posts. Each correction can be undone. The review controls apply to AI and ragebait decisions.
 
@@ -93,9 +93,17 @@ The default configuration filters paid ads, selected promotions, suspected engag
 
 ---
 
+## Local AI model manager
+
+Open **More → AI models** to install, switch, or remove detectors. Each install includes its pinned model, configuration and any required tokenizer. Files are downloaded from the model publisher and verified locally. A completed file can be reused on retry. Downloads do not transmit posts or photos for inference. Imported models and compatible existing caches are reused.
+
+ModernBERT Q8 is recommended for text based on fewer false positives and faster inference in [the saved validation](MODERNBERT-VALIDATION.md). TMR remains an alternative and existing detector selections are not changed. Direct downloads for derived Sieve QUInt8 are not provided, pending explicit redistribution clearance for the exact weights and upstream lineage. Advanced model options retains offline import and links to the original Sieve FP16 release. Existing Sieve installations continue to work. Neural inference on the Android package still depends on browser support; the availability of downloads does not imply Android neural inference support.
+
+**More → Appearance** is independent of filtering. System follows your device; Light and Dark override it without a restart.
+
 ## Privacy and performance
 - Posts, embeddings, analyses, and feedback stay in browser IndexedDB (`XAlgorithmDB` v3). Preferences remain in extension-local storage.
-- Network requests go only to the X endpoints the logged-in page already uses, plus optional model files from Hugging Face when you enable a neural feature. Posts and photos are analyzed on the device. The default engine downloads no models.
+- Network requests go only to the X endpoints the logged-in page already uses, plus optional model files from Hugging Face when you select Install (or separately enable a downloadable ranking model). Posts and photos are analyzed on the device. The default engine downloads no models.
 - No telemetry leaves the browser. Adaptive learning never performs automatic likes, follows, reposts, or replies.
 - The network bridge handles country rules and recognized paid placements synchronously. The DOM companion schedules content checks after rendering. The offscreen worker loads one neural model at a time. The persisted score cache can serve previously checked content after an offline restart.
 
@@ -103,6 +111,7 @@ The default configuration filters paid ads, selected promotions, suspected engag
 
 ## Verification and benchmarks
 
+- `npm run test:model-manager` checks a clean packaged profile, appearance settings, and the model manager layout. Add `-- --download` for live pinned downloads and offline text inference, or `-- --android` to check the Android package.
 - `npm run test:models` exercises the packaged desktop WASM classifiers with pinned, sourced text samples and public X photos. It requires Chromium and network access for the initial model downloads.
 - `npm run bench:content -- --baseline <checkout-of-8b208c0> --isarcasm` compares the JavaScript classifiers on synthetic scenarios and uses the pinned SemEval sets to measure sarcasm and satire preservation. The measurements and their limits are in the release notes.
 

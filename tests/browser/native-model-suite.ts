@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { launchExtensionHarness } from './x-harness.ts';
+
+const android = process.argv.includes('--android');
+const root = path.resolve(import.meta.dirname, android ? '../../dist-edge-android' : '../../dist');
+const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'feedsculpt-native-'));
+const setup = { batchesByOp: {}, aboutResponses: {}, userDataDir };
+let h: Awaited<ReturnType<typeof launchExtensionHarness>> | undefined;
+const start = () => launchExtensionHarness(root, setup, { width: android ? 320 : 380, height: 650 });
+try {
+  h = await start();
+  console.log('Launched', android ? 'Android package' : 'desktop package');
+  const panel = await h.context.newPage();
+  await panel.goto('chrome-extension://' + h.extensionId + '/popup.html');
+  await panel.getByRole('button', { name: 'More', exact: true }).click();
+  const appearance = panel.getByRole('group', { name: 'Appearance' });
+  const themeButton = (name: string) => appearance.getByRole('button', { name, exact: true });
+  assert.equal(await themeButton('System').getAttribute('aria-pressed'), 'true');
+  for (const theme of ['dark', 'light'] as const) {
+    await panel.emulateMedia({ colorScheme: theme });
+    assert.equal(await panel.locator('html').evaluate(node => getComputedStyle(node).colorScheme), theme);
+  }
+  await themeButton('Dark').click();
+  await panel.reload();
+  await panel.getByRole('button', { name: 'More', exact: true }).click();
+  assert.equal(await themeButton('Dark').getAttribute('aria-pressed'), 'true');
+  await panel.emulateMedia({ colorScheme: 'light' });
+  assert.equal(await panel.locator('html').evaluate(node => getComputedStyle(node).colorScheme), 'dark');
+  for (const theme of ['Light', 'Dark'] as const) {
+    await panel.emulateMedia({ colorScheme: theme === 'Light' ? 'dark' : 'light' });
+    await themeButton(theme).click();
+    for (const name of ['Feed', 'Countries', 'Filters', 'Blocked', 'Ranking', 'More']) {
+      await panel.getByRole('button', { name, exact: true }).click();
+      const layout = await panel.locator('html').evaluate(node => ({
+        scheme: getComputedStyle(node).colorScheme, width: node.clientWidth, scroll: node.scrollWidth,
+      }));
+      assert.equal(layout.scheme, theme.toLowerCase());
+      assert.ok(layout.scroll <= layout.width, JSON.stringify(layout));
+    }
+  }
+  const command = (action: string, id?: string) => panel.evaluate(({ action, id }) =>
+    chrome.runtime.sendMessage({ type: 'xalg:model_manager', payload: { action, id } }), { action, id });
+  console.log('PASS theme changes and layout on all tabs');
+  const initial = await command('status');
+  console.log('Model status response', initial.ok, initial.error ?? '');
+  assert.equal(initial.ok, true, JSON.stringify(initial));
+  for (const state of Object.values(initial.models) as any[]) {
+    assert.equal(state.installed, false);
+    assert.equal(state.stored, 0);
+  }
+  if (process.argv.includes('--cancel')) {
+    const card = panel.getByRole('article', { name: 'ModernBERT Q8' });
+    await card.getByRole('button', { name: 'Install', exact: true }).click();
+    await card.getByRole('progressbar').waitFor();
+    await card.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await card.getByRole('button', { name: 'Retry', exact: true }).waitFor();
+    const state = (await command('status')).models.modernbert;
+    assert.equal(state.installed, false);
+    assert.match(state.error, /cancelled/i);
+    console.log('PASS cancellation and retry from the packaged popup');
+  }
+  const fixtures = process.env.FEEDSCULPT_MODEL_FIXTURES;
+  if (!process.argv.includes('--download') && !fixtures) {
+    console.log('PASS clean installation, live system theme, manual persistence and all-tab widths:', android ? 'Android package' : 'desktop package');
+  } else {
+    const choice = ['modernbert', 'tmr', 'tamarillo'].filter(id => !process.env.TEST_MODEL || process.env.TEST_MODEL === id);
+    if (fixtures) {
+      await panel.getByText('Advanced model options', { exact: true }).click();
+      for (const [id, directory, model] of [
+        ['modernbert', 'text-model', 'model_quantized.onnx'],
+        ['tmr', 'tmr-model', 'onnx/model_quantized.onnx'],
+      ] as const) {
+        const label = id === 'tmr' ? 'Import TMR Q8' : 'Import ModernBERT Q8';
+        if (!choice.includes(id)) continue;
+        await panel.getByLabel(label).setInputFiles([model, 'tokenizer.json', 'tokenizer_config.json', 'config.json']
+          .map(file => path.join(fixtures, directory, file)));
+        await panel.getByRole('article', { name: label.slice(7) }).getByText(/^Installed/).waitFor({ timeout: 60_000 });
+        console.log('PASS Advanced import of exact pinned files', id);
+      }
+    }
+    if (fixtures) {
+      // Keep the exact existing weights, but make the native manager acquire
+      // required companion files across the real network.
+      await panel.evaluate(async () => {
+        const origin = await navigator.storage.getDirectory();
+        await origin.removeEntry('c16f1b07f93d05be753ec0acf8cb511d895a8bdb09669f6b156df81e3f96c2eb').catch(() => {});
+        await (await caches.open('transformers-cache')).delete(
+          'https://huggingface.co/onnx-community/tmr-ai-text-detector-ONNX/resolve/b9aa251e5bcda7e429fcc936767d921435945b60/tokenizer_config.json',
+        );
+      });
+    }
+    for (const id of fixtures ? choice.filter(id => id !== 'tamarillo') : choice) {
+      const card = panel.getByRole('article', { name: initial.models[id] && ({
+        modernbert: 'ModernBERT Q8', tmr: 'TMR Q8', tamarillo: 'Tamarillo Image Tiny',
+      } as Record<string, string>)[id] });
+      await card.getByRole('button', { name: 'Install', exact: true }).click();
+      const deadline = Date.now() + 20 * 60_000;
+      let logged = 0;
+      for (;;) {
+        const { models, error } = await command('status');
+        assert.ok(models, error);
+        const state = models[id];
+        if (Date.now() - logged > 5_000) { console.log(id, state); logged = Date.now(); }
+        if (state.installed) { console.log('PASS pinned upstream install', id, state.stored); break; }
+        assert.equal(state.error, undefined, state.error);
+        assert.ok(Date.now() < deadline, 'Native install timed out: ' + id);
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    }
+    await h.cleanup();
+    h = await start();
+    assert.ok((await h.sendExtMessage('xalg:model_manager', { action: 'status' })).models);
+    await h.context.setOffline(true);
+    const sample = 'The garden had a row of bricks along the path. While I waited for the kettle to boil, I noticed the rain had finally stopped. I brought my shoes into the hall and left the muddy pair by the door.';
+    const post = { id: '98012300', canonicalId: '98012300', authorHandle: 'fixture', authorId: '990011',
+      text: sample, language: 'en', textHash: 'offline', formats: ['text'], media: [], sources: ['for_you'] };
+    for (const id of choice.filter(id => id !== 'tamarillo')) {
+      await h.setPreferences({
+        ragebait: { enabled: false }, filters: { hideAiGeneratedContent: true, aiTextModel: id === 'tmr' ? 'legacy' : 'modernbert-q8' },
+      });
+      const result = await h.sendExtMessage('xalg:evaluate_ai_content', {
+        detector: 'text', posts: [{ ...post, id: id === 'tmr' ? '98012301' : post.id }],
+      });
+      assert.ok(result.ok && result.outcomes?.length === 1, JSON.stringify(result));
+      assert.ok(['no_evidence', 'ambiguous', 'likely'].includes(result.outcomes[0].outcome), JSON.stringify(result));
+      const status = await h.sendExtMessage('xalg:get_ai_status');
+      assert.equal(status.detectors.text.inferences > 0, true);
+      console.log('PASS offline inference after browser restart', id);
+    }
+  }
+} catch (error) {
+  console.error(error);
+  throw error;
+} finally {
+  await h?.cleanup();
+  rmSync(userDataDir, { recursive: true, force: true });
+}

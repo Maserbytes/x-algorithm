@@ -34,32 +34,35 @@ export const POTION_FILES = {
     sha: 'da4c828fe012ec97f053278f363645b52c3815ec9a1d13d695ac901398c10f2e',
   },
 };
-type Asset = typeof SIEVE_Q8;
+export type ModelAsset = typeof SIEVE_Q8;
+type Asset = ModelAsset;
 const cacheName = 'xalg-private-weights-v1';
 
 async function directory() {
   try { return await navigator.storage?.getDirectory?.(); } catch { return undefined; }
 }
 
-async function verify(asset: Asset, file: Blob) {
+export async function verifyWeight(asset: Asset, file: Blob) {
   if (file.size !== asset.size) throw new Error('Unexpected file size for ' + asset.name);
   const bytes = await file.arrayBuffer();
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   const hex = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
-  if (hex !== asset.sha) throw new Error('Checksum mismatch. Import the pinned ' + asset.name + ' file.');
+  if (hex !== asset.sha) throw new Error('Integrity check failed for ' + asset.name + '.');
   return bytes;
 }
 
 function url(asset: Asset) { return new URL('/private-models/' + asset.sha, location.origin + '/').href; }
 
-export async function installWeight(asset: Asset, file: Blob) {
-  await verify(asset, file);
+export async function installWeight(asset: Asset, file: Blob, signal?: AbortSignal, verified = false) {
+  if (!verified) await verifyWeight(asset, file);
+  signal?.throwIfAborted();
   const root = await directory();
   if (root) {
     const handle = await root.getFileHandle(asset.sha, { create: true });
     const writer = await handle.createWritable();
     try {
       await writer.write(file);
+      signal?.throwIfAborted();
       await writer.close(); // OPFS commits the temporary backing file on close.
     } catch (error) {
       await writer.abort().catch(() => {});
@@ -70,31 +73,32 @@ export async function installWeight(asset: Asset, file: Blob) {
   }
 }
 
-async function storedWeight(asset: Asset) {
+export async function getStoredWeight(asset: Asset) {
   const root = await directory();
   if (!root) return (await (await caches.open(cacheName)).match(url(asset)))?.blob();
   try {
     return await (await root.getFileHandle(asset.sha)).getFile();
   } catch (error) {
     if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error;
+    return (await (await caches.open(cacheName)).match(url(asset)))?.blob();
   }
 }
 
 export async function hasStoredWeight(asset: Asset) {
-  return (await storedWeight(asset))?.size === asset.size;
+  return (await getStoredWeight(asset))?.size === asset.size;
 }
 
 export async function verifyStoredWeight(asset: Asset) {
-  const file = await storedWeight(asset);
+  const file = await getStoredWeight(asset);
   if (!file) return false;
-  await verify(asset, file);
+  await verifyWeight(asset, file);
   return true;
 }
 
 export async function readWeight(asset: Asset) {
-  const file = await storedWeight(asset);
+  const file = await getStoredWeight(asset);
   if (!file) throw new Error('Import ' + asset.name + ' in Advanced settings.');
-  return verify(asset, file);
+  return verifyWeight(asset, file);
 }
 
 export async function removeWeight(asset: Asset) {

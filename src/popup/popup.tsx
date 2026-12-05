@@ -16,8 +16,9 @@ import {
 } from '../geo/blocked-log-utils';
 import type { AlgorithmPreset, AnalyticsSummary, FilteredPostRecord, ModelChoice, UserPreferences } from '../types/domain';
 import { POTION_MODEL } from '../ml/potion-relevance';
-import { hasStoredWeight, installWeight, MODERN_TEXT_FILES, POTION_FILES, removeWeight, SIEVE_FP16, SIEVE_Q8, verifyStoredWeight } from '../ml/model-store';
-import { describeAiTiming, selectedAiImageModel, selectedAiTextModel, type AiBatchTiming, type AiImageModel, type SieveBackendStatus } from '../ml/ai-content';
+import { hasStoredWeight, installWeight, POTION_FILES, removeWeight } from '../ml/model-store';
+import { ModelPanel } from './model-panel';
+import { describeAiTiming, selectedAiImageModel, type AiBatchTiming, type AiImageModel, type SieveBackendStatus } from '../ml/ai-content';
 import { sieveFallbackText } from '../ml/sieve/capabilities';
 import { ORGANIC_PROMOTIONS, promotionEnabled, setNativeAds } from '../filters/promotion';
 import { formatCountryCheckStatus, type LookupStatus, type TimelineStatus } from './feed-status';
@@ -46,9 +47,19 @@ const MODELS: ModelChoice[] = [
   'Xenova/multilingual-e5-small',
 ];
 
+function applyAppearance(preference: UserPreferences['themeOverride']) {
+  const theme = preference === 'dim' ? 'dark' : preference;
+  document.documentElement.dataset.xaTheme = theme;
+  document.documentElement.style.colorScheme = theme === 'auto' ? '' : theme;
+  try { localStorage.setItem('feedsculpt-popup-appearance', theme); } catch { /* preference is still persisted */ }
+}
+
 function sendBg<T = any>(type: string, payload?: unknown): Promise<T> {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type, payload }, (res) => resolve((res ?? { ok: false }) as T));
+    chrome.runtime.sendMessage({ type, payload }, (res) => {
+      void chrome.runtime.lastError;
+      resolve((res ?? { ok: false }) as T);
+    });
   });
 }
 
@@ -138,13 +149,8 @@ function PopupApp() {
   const [blockedTotal, setBlockedTotal] = useState(0);
   const [blockedLoading, setBlockedLoading] = useState(false);
   const [contentReview, setContentReview] = useState<ReviewItem[] | null>(null);
-  const [sieveStatus, setSieveStatus] = useState<'checking' | 'missing' | 'verified' | 'error'>('checking');
-  const [sieveFp16Ready, setSieveFp16Ready] = useState(false);
-  const [sieveBusy, setSieveBusy] = useState(false);
   const [potionReady, setPotionReady] = useState(false);
   const [potionBusy, setPotionBusy] = useState(false);
-  const [modernReady, setModernReady] = useState(false);
-  const [modernBusy, setModernBusy] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
   const [tabFeed, setTabFeed] = useState<{ tabId: number; status: TimelineStatus } | null>(null);
   const [lookupStatus, setLookupStatus] = useState<LookupStatus | null>(null);
@@ -220,13 +226,7 @@ function PopupApp() {
       setPresets(res.presets || []);
       setPoolCount(res.poolCount || 0);
       if (res.analytics) setAnalytics(res.analytics);
-      const theme =
-        res.prefs.themeOverride === 'auto'
-          ? window.matchMedia('(prefers-color-scheme: light)').matches
-            ? 'light'
-            : 'dark'
-          : res.prefs.themeOverride;
-      document.documentElement.setAttribute('data-xa-theme', theme);
+      applyAppearance(res.prefs.themeOverride);
     });
   }, []);
 
@@ -234,18 +234,6 @@ function PopupApp() {
     if (section !== 'advanced') return;
     if (!analytics) void refreshAnalytics();
     let active = true;
-    void hasStoredWeight(SIEVE_FP16).then((installed) => {
-      if (active) setSieveFp16Ready(installed);
-    }).catch(() => { if (active) setSieveFp16Ready(false); });
-    setSieveStatus('checking');
-    void verifyStoredWeight(SIEVE_Q8).then((installed) => {
-      if (active) setSieveStatus(installed ? 'verified' : 'missing');
-    }).catch(() => {
-      if (active) setSieveStatus('error');
-    });
-    void Promise.all(Object.values(MODERN_TEXT_FILES).map(hasStoredWeight)).then((installed) => {
-      if (active) setModernReady(installed.every(Boolean));
-    }).catch(() => { if (active) setModernReady(false); });
     void Promise.all(Object.values(POTION_FILES).map(hasStoredWeight)).then((installed) => {
       if (active) setPotionReady(installed.every(Boolean));
     }).catch(() => { if (active) setPotionReady(false); });
@@ -300,79 +288,6 @@ function PopupApp() {
     const res = await sendBg<any>('xalg:update_preferences', next);
     if (!res?.ok) setStatus(res?.error || 'Could not save settings');
     return Boolean(res?.ok);
-  };
-
-  const updateSieveWeight = async (file?: File) => {
-    if (!prefs) return;
-    setSieveBusy(true);
-    try {
-      if (file) {
-        await installWeight(SIEVE_Q8, file);
-        setSieveStatus('checking');
-        const installed = await verifyStoredWeight(SIEVE_Q8).catch(() => false);
-        setSieveStatus(installed ? 'verified' : 'error');
-        setStatus(installed ? 'Verified Sieve model imported' : 'Could not verify Sieve in extension storage');
-      } else {
-        if (selectedAiImageModel(prefs.filters) !== 'legacy' &&
-            !await commit({ ...prefs, filters: { ...prefs.filters, aiImageModel: 'legacy' } })) return;
-        await removeWeight(SIEVE_Q8);
-        setSieveStatus('missing');
-        setStatus('Sieve model removed');
-      }
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Could not update the Sieve model');
-    } finally {
-      setSieveBusy(false);
-    }
-  };
-
-  const updateSieveFp16 = async (file?: File) => {
-    if (!prefs) return;
-    setSieveBusy(true);
-    try {
-      if (file) {
-        await installWeight(SIEVE_FP16, file);
-        setSieveFp16Ready(true);
-        setStatus('Verified Sieve FP16 model imported');
-      } else {
-        if (selectedAiImageModel(prefs.filters) === 'sieve-auto' &&
-            !await commit({ ...prefs, filters: { ...prefs.filters, aiImageModel: sieveStatus === 'verified' ? 'sieve-q8' : 'legacy' } })) return;
-        await removeWeight(SIEVE_FP16);
-        setSieveFp16Ready(false);
-        setStatus('Sieve FP16 model removed');
-      }
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Could not update Sieve FP16');
-    } finally {
-      setSieveBusy(false);
-    }
-  };
-
-  const updateModernText = async (files?: File[]) => {
-    if (!prefs) return;
-    setModernBusy(true);
-    try {
-      if (files) {
-        const assets = Object.entries(MODERN_TEXT_FILES).map(([name, asset]) => ({
-          asset, file: files.find((file) => file.name === name),
-        }));
-        if (assets.some(({ file }) => !file)) throw new Error('Select all three pinned ModernBERT files');
-        // Verify and store one at a time to bound peak memory on small devices.
-        for (const { asset, file } of assets) await installWeight(asset, file!);
-        setModernReady(true);
-        setStatus('ModernBERT model and tokenizer imported');
-      } else {
-        if (selectedAiTextModel(prefs.filters) === 'modernbert-q8' &&
-            !await commit({ ...prefs, filters: { ...prefs.filters, aiTextModel: 'legacy' } })) return;
-        for (const asset of Object.values(MODERN_TEXT_FILES)) await removeWeight(asset);
-        setModernReady(false);
-        setStatus('ModernBERT files removed');
-      }
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Could not update ModernBERT');
-    } finally {
-      setModernBusy(false);
-    }
   };
 
   const updatePotion = async (files?: File[]) => {
@@ -886,11 +801,12 @@ function PopupApp() {
                 )}
                 {prefs.filters.aiGeneratedEvidence !== 'disclosed_only' && aiStatus?.available && (
                   <p class="xa-row-desc" role="status">
-                    First use can download about 214 MB of model files.{' '}
+                    Install the detectors you want under More → AI models.{' '}
                     {(['text', 'image'] as const).map((kind) => {
                       const state = aiStatus.detectors[kind]?.state;
                       const label = state === 'ready' ? 'active' : state === 'failed' ? 'check failed' :
-                        state === 'deferred' ? 'some checks deferred' : state === 'checking' ? 'downloading or checking' : 'waiting for eligible posts';
+                        state === 'unavailable' ? 'detector not installed' : state === 'deferred' ? 'some checks deferred' :
+                          state === 'checking' ? 'checking' : 'waiting for eligible posts';
                       return `${kind === 'text' ? 'Text' : 'Images'} ${label}.`;
                     }).join(' ')}
                   </p>
@@ -993,79 +909,43 @@ function PopupApp() {
 
         {section === 'advanced' ? (
           <div class="xa-section">
-            <label class="xa-select-row">
-              Image detector
-              <select value={selectedAiImageModel(prefs.filters)} disabled={sieveBusy} onChange={(event) => {
-                const aiImageModel = selectedAiImageModel({ aiImageModel: event.currentTarget.value as AiImageModel });
-                void commit({ ...prefs, filters: { ...prefs.filters, aiImageModel } });
-              }}>
-                <option value="legacy">Tamarillo (default)</option>
-                <option value="sieve-q8" disabled={sieveStatus !== 'verified'}>Sieve QUInt8 (experimental)</option>
-                <option value="sieve-auto" disabled={sieveStatus !== 'verified' || !sieveFp16Ready}>Sieve Auto (experimental)</option>
-              </select>
-            </label>
-            {selectedAiImageModel(prefs.filters) !== 'legacy' && (
+            <div class="xa-select-row xa-appearance">
+              <span id="xa-appearance-label">Appearance</span>
+              <div class="xa-appearance-options" role="group" aria-labelledby="xa-appearance-label">
+                {([['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']] as const).map(([next, name]) => (
+                  <button type="button" class="xa-chip" key={next}
+                    aria-pressed={(prefs.themeOverride === 'dim' ? 'dark' : prefs.themeOverride) === next}
+                    onClick={async () => {
+                      const previous = prefs.themeOverride;
+                      applyAppearance(next);
+                      if (!await commit({ ...prefs, themeOverride: next })) {
+                        setPrefs(prefs);
+                        applyAppearance(previous);
+                      }
+                    }}>{name}</button>
+                ))}
+              </div>
+            </div>
+            <ModelPanel prefs={prefs} commit={commit} advanced={<>
               <SieveStatusLine selected={selectedAiImageModel(prefs.filters)} status={aiStatus} />
-            )}
-            <label class="xa-select-row">
-              Import Sieve QUInt8
-              <input type="file" accept=".onnx" disabled={sieveBusy} onChange={(event) => {
-                const file = event.currentTarget.files?.[0];
-                event.currentTarget.value = '';
-                if (file) void updateSieveWeight(file);
+            <label class="xa-select-row xa-model-file">
+              Import Potion files
+              <input type="file" multiple accept=".onnx,.json" disabled={potionBusy} onChange={(event) => {
+                const input = event.currentTarget;
+                if (input.files?.length) void updatePotion(Array.from(input.files));
+                input.value = '';
               }} />
             </label>
-            <p class="xa-row-desc" role="status">
-              {sieveStatus === 'verified' ? 'Sieve installed · SHA-256 verified · 23,820,955 bytes' :
-                sieveStatus === 'missing' ? 'Sieve model not installed' :
-                sieveStatus === 'error' ? 'Stored Sieve model could not be verified. Import the pinned model again.' :
-                'Checking Sieve in extension storage…'}
+            <p class="xa-muted">
+              {potionReady ? 'Potion files installed. Select Balanced or Maximum to use semantic ranking.'
+                : 'Select the pinned model.onnx and tokenizer.json files together.'}
             </p>
-            {(sieveStatus === 'verified' || sieveStatus === 'error') && (
-              <button type="button" class="xa-action" disabled={sieveBusy} onClick={() => void updateSieveWeight()}>
-                Remove Sieve model
+            {potionReady && (
+              <button type="button" class="xa-action" disabled={potionBusy} onClick={() => void updatePotion()}>
+                Remove Potion files
               </button>
             )}
-            <label class="xa-select-row">
-              Import Sieve FP16
-              <input type="file" accept=".onnx" disabled={sieveBusy} onChange={(event) => {
-                const file = event.currentTarget.files?.[0];
-                event.currentTarget.value = '';
-                if (file) void updateSieveFp16(file);
-              }} />
-            </label>
-            <p class="xa-row-desc">{sieveFp16Ready ? 'FP16 file installed' : 'Import the pinned w5810_best_fp16.onnx to enable Sieve Auto.'}</p>
-            {sieveFp16Ready && (
-              <button type="button" class="xa-action" disabled={sieveBusy} onClick={() => void updateSieveFp16()}>
-                Remove Sieve FP16
-              </button>
-            )}
-            <label class="xa-select-row">
-              Text detector
-              <select value={selectedAiTextModel(prefs.filters)} disabled={modernBusy} onChange={(event) => {
-                const aiTextModel = event.currentTarget.value === 'modernbert-q8' ? 'modernbert-q8' : 'legacy';
-                void commit({ ...prefs, filters: { ...prefs.filters, aiTextModel } });
-              }}>
-                <option value="legacy">TMR (default)</option>
-                <option value="modernbert-q8" disabled={!modernReady}>ModernBERT Q8 (experimental)</option>
-              </select>
-            </label>
-            <label class="xa-select-row">
-              Import ModernBERT
-              <input type="file" multiple accept=".onnx,.json" disabled={modernBusy} onChange={(event) => {
-                const files = Array.from(event.currentTarget.files ?? []);
-                event.currentTarget.value = '';
-                if (files.length) void updateModernText(files);
-              }} />
-            </label>
-            <p class="xa-row-desc" role="status">
-              {modernReady ? 'ModernBERT files installed' : 'Select model_quantized.onnx, tokenizer.json and tokenizer_config.json together.'}
-            </p>
-            {modernReady && (
-              <button type="button" class="xa-action" disabled={modernBusy} onClick={() => void updateModernText()}>
-                Remove ModernBERT files
-              </button>
-            )}
+            </>} />
             <label class="xa-select-row">
               Performance
               <select
@@ -1103,23 +983,6 @@ function PopupApp() {
                 ))}
               </select>
             </label>
-            <label class="xa-select-row">
-              Import Potion files
-              <input type="file" multiple accept=".onnx,.json" disabled={potionBusy} onChange={(event) => {
-                const input = event.currentTarget;
-                if (input.files?.length) void updatePotion(Array.from(input.files));
-                input.value = '';
-              }} />
-            </label>
-            <p class="xa-muted">
-              {potionReady ? 'Potion files installed. Select Balanced or Maximum to use semantic ranking.'
-                : 'Select the pinned model.onnx and tokenizer.json files together.'}
-            </p>
-            {potionReady && (
-              <button type="button" class="xa-action" disabled={potionBusy} onClick={() => void updatePotion()}>
-                Remove Potion files
-              </button>
-            )}
             <div class="xa-grid">
               <Check label="Prefer WebGPU" checked={prefs.engine.preferWebGPU} onClick={() => void commit({ ...prefs, engine: { ...prefs.engine, preferWebGPU: !prefs.engine.preferWebGPU } })} />
               <Check label="Search custom interests" checked={prefs.engine.enableActiveInterestSearch} onClick={() => void commit({ ...prefs, engine: { ...prefs.engine, enableActiveInterestSearch: !prefs.engine.enableActiveInterestSearch } })} />

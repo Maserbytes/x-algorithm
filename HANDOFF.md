@@ -1,5 +1,10 @@
 # FeedSculpt engineering handoff · 4 December 2026
 
+## Native AI model installation and Appearance (FeedSculpt RC)
+
+See [MODEL-MANAGER-VALIDATION.md](MODEL-MANAGER-VALIDATION.md) for exact transfer sizes, upstream revisions, licensing and verification. TMR, ModernBERT, and Tamarillo Image Tiny each have a single install action. The installer shares the original private model and Transformers caches, verifies every downloaded artifact, and never uploads posts to a model service. ModernBERT is recommended without changing preferences. Unavailable detectors pause their neural checks only. Derived Sieve QUInt8 remains private/manual; pinned FP16 is linked from the upstream release and remains available to import. The logo and extension ID are unchanged. Chrome/Edge desktop and Edge Android archives were rebuilt without changing manifest permissions or adding model weights.
+
+
 ## Resume here
 
 FeedSculpt is the new user-facing name for X Algorithm. Keep the GitHub repository, unpacked install path, extension identity, and local storage identifiers unchanged.

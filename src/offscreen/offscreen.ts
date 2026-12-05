@@ -1,3 +1,4 @@
+import { modelCommand } from '../ml/model-manager';
 import type { AiDetectorKind, AiModelChoice } from '../ml/ai-content';
 import type { WorkerRequest } from '../ml/ml.worker';
 
@@ -142,7 +143,12 @@ function dispatch(): void {
   }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.target === 'offscreen-models') {
+    if (sender.url !== chrome.runtime.getURL('service-worker.js')) return false;
+    void modelCommand(message.command).then(sendResponse, (error) => sendResponse({ ok: false, error: error instanceof Error ? error.message : 'Model storage unavailable' }));
+    return true;
+  }
   if (message?.target !== 'offscreen-ml') return false;
   const payload = message.payload as Payload;
   if (payload.type === 'cancel') {

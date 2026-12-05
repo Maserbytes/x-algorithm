@@ -1,3 +1,4 @@
+import { modelCommand, modelInstalled, type ModelCommand } from '../ml/model-manager';
 import { matchMediaTile, type MediaTileIdentity } from '../ml/search-media';
 import { currentCountryAuditLocation, enrichCountryAuditRecord } from '../geo/blocked-log-utils';
 import { feedCountryIdentity, feedContentSignature, liveFilterSettings, type FeedCountryPlan } from '../geo/feed-country-plan';
@@ -1024,7 +1025,21 @@ async function planFeedCountries(posts: PostCandidate[], prefs: UserPreferences,
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const type = message?.type;
-  if (!type || message?.target === 'offscreen-ml') return false;
+  if (!type || message?.target) return false;
+  if (type === 'xalg:model_manager') {
+    // Content scripts and web pages cannot install or remove model files.
+    if (!sender.url?.startsWith(chrome.runtime.getURL('popup.html'))) return false;
+    const command = message.payload as ModelCommand;
+    const handle = async () => {
+      if (typeof chrome.offscreen?.createDocument === 'function') {
+        if (!await ensureOffscreen()) return { ok: false, error: 'Could not open the model installer' };
+        return chrome.runtime.sendMessage({ target: 'offscreen-models', command });
+      }
+      return modelCommand(command);
+    };
+    void handle().then(sendResponse, (error) => sendResponse({ ok: false, error: error instanceof Error ? error.message : 'Model storage unavailable' }));
+    return true;
+  }
 
   (async () => {
     const prefs = await getPrefs();
@@ -1832,6 +1847,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           imageTrace, unsupported: incoming.length - items.length };
       }
 
+      const installId = kind === 'text' ? (textModel === 'modernbert-q8' ? 'modernbert' : 'tmr')
+        : imageModel === 'legacy' ? 'tamarillo' : 'sieve';
+      if (!await modelInstalled(installId).catch(() => false)) {
+        aiStatus[kind] = { ...aiStatus[kind], state: 'unavailable' };
+        // Keep the selected model and all non-neural decisions. Never use
+        // another model's thresholds or fetch a model implicitly.
+        return { ok: false, matches: gridMatches, gridChecked, status: 'failed', error: 'Install the selected detector in More → AI models.', imageTrace };
+      }
       // Fast-path IDB ai_scores cache check in SW so 100% cached batches avoid waking offscreen/WASM
       // Adaptive Sieve resolves its precision in the worker before accepting cached scores.
       const distinctValues = modelChoice === 'sieve-auto' ? [] : [...new Set(items.flatMap(({ values }) => values))];
