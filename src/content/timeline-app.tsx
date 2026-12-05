@@ -580,12 +580,21 @@ function indexArticleAuthors(article: HTMLElement, newAuthors: string[], oldAuth
 }
 
 function neuralInputs(post: PostCandidate, detector: AiDetectorKind): string {
-  return detector === 'text'
-    ? textForAiDetection(post) ?? ''
-    : JSON.stringify(photosForAiDetection(post, selectedAiImageModel(prefs!.filters)).sort());
+  if (detector === 'text') {
+    const text = textForAiDetection(post) ?? (post.language === 'und'
+      ? textForAiDetection({ ...post, language: 'en' }) : null);
+    if (text) return text.replace(/\s+/g, ' ').trim();
+    return post.text.trim() ? 'ineligible:' + post.text.replace(/\s+/g, ' ').trim() : '';
+  }
+  // Compare the CDN asset, not X's responsive size/format. Keep the original
+  // model input URL and its quality settings for inference.
+  const assets = new Set(photosForAiDetection(post, selectedAiImageModel(prefs!.filters))
+    .map((url) => new URL(url).pathname));
+  return [...assets].sort().join('\n');
 }
 
-function restoreArticle(article: HTMLElement): void {
+function restoreArticle(article: HTMLElement, cause: string): void {
+  if (article.hasAttribute(HIDDEN_ATTR)) timelineTrace?.noteVisibilityWrite(article, false, cause);
   neuralHides.delete(article);
   article.removeAttribute(HIDDEN_ATTR);
   article.removeAttribute(LOCATION_HIDDEN);
@@ -607,7 +616,7 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
   }
   if (verdict.keep && !verdict.collapseReason) {
     if (enabled) currentStats().record(verdict.id, 'dom', 'kept');
-    restoreArticle(article);
+    restoreArticle(article, 'allow-decision');
     return;
   }
   const previous = article.previousElementSibling;
@@ -616,7 +625,12 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
   if (verdict.collapseReason && article.hasAttribute('data-xa-user-revealed')) return;
 
   if (enabled) currentStats().record(verdict.id, 'dom', 'hidden');
-  if (!article.hasAttribute(HIDDEN_ATTR)) article.setAttribute(HIDDEN_ATTR, '1');
+  if (!article.hasAttribute(HIDDEN_ATTR)) {
+    const cause = verdict.neural ? 'neural-hide' : verdict.category === 'country'
+      ? 'country-hide' : isHardCategory ? 'hard-hide' : 'content-hide';
+    timelineTrace?.noteVisibilityWrite(article, true, cause);
+    article.setAttribute(HIDDEN_ATTR, '1');
+  }
   article.toggleAttribute('data-xa-hard-decision', Boolean(verdict.hard) ||
     verdict.category === 'country' || verdict.category === 'account');
   article.toggleAttribute('data-xa-neural-decision', Boolean(verdict.neural));
@@ -633,7 +647,7 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
     reveal.textContent = 'Show post · ' + reason;
     reveal.addEventListener('click', () => {
       if (identityOf(article)?.id !== verdict.id || reveal.nextElementSibling !== article) return;
-      restoreArticle(article);
+      restoreArticle(article, 'user-reveal');
       if (enabled) currentStats().record(verdict.id, 'dom', 'kept');
       article.setAttribute('data-xa-user-revealed', '1');
       updateFilterDiagnostics();
@@ -816,7 +830,7 @@ async function flushContentPending(): Promise<void> {
       } else {
         if (article.hasAttribute(HIDDEN_ATTR) && !article.hasAttribute('data-xa-hard-decision') &&
             !article.hasAttribute('data-xa-neural-decision')) {
-          restoreArticle(article);
+          restoreArticle(article, 'background-allow');
         }
         if (!article.hasAttribute(HIDDEN_ATTR)) currentStats().record(state.post.id, 'dom', 'kept');
         aiCandidates.push(state.post);
@@ -845,6 +859,8 @@ function checkAiContent(
     for (const [article, state] of batch) {
       if (!eligible.has(state.post.id) || !applies(article, state)) continue;
       if (waitCountry && state.unresolvedLocation) continue;
+      // A rescan with the same confirmed evidence does not need another model job.
+      if (article.hasAttribute(HIDDEN_ATTR) && neuralHides.get(article)?.id === state.post.id) continue;
       if (detector === 'text' && !textForAiDetection(state.post)) continue;
       if (detector === 'image') {
         const photos = photosForAiDetection(state.post, prefs.filters.aiImageModel);
@@ -1120,7 +1136,7 @@ function evaluateSingleArticle(
         prev.post.quotedPost?.authorHandle !== quote?.handle ||
         prev.post.repostedByHandle !== repostHandle)
     ) {
-      queueWrite(() => restoreArticle(article));
+      queueWrite(() => restoreArticle(article, 'identity-change'));
       indexArticleAuthors(article, [], prev.authors);
       if (articlesByPostId.get(prev.post.id) === article) articlesByPostId.delete(prev.post.id);
       contentPending.delete(article);
@@ -1267,11 +1283,19 @@ function evaluateSingleArticle(
   }
 
   const neuralHide = neuralHides.get(article);
+  const observedInput = neuralHide && prev?.sig !== sig ? neuralInputs(post, neuralHide.detector) : '';
+  // X can detach a card's media/text while its shell remains mounted. Missing
+  // DOM input is not a new verdict. A new post or positively different input
+  // still invalidates the old verdict immediately.
   const neuralInputChanged = neuralHide && (neuralHide.id !== id ||
-    (prev?.sig !== sig && neuralHide.inputs !== neuralInputs(post, neuralHide.detector)));
+    (observedInput !== '' && neuralHide.inputs !== observedInput));
   const clearHide = article.hasAttribute('data-xa-hard-decision') ||
     (!shouldRunContent && article.hasAttribute(HIDDEN_ATTR)) || neuralInputChanged;
-  if (clearHide) queueWrite(() => restoreArticle(article));
+  if (clearHide) {
+    const cause = article.hasAttribute('data-xa-hard-decision') ? 'hard-cleared'
+      : neuralInputChanged ? 'neural-input-changed' : 'no-content-check';
+    queueWrite(() => restoreArticle(article, cause));
+  }
   if (enabled && (clearHide || !article.hasAttribute(HIDDEN_ATTR) || prev?.post.id !== id)) {
     currentStats().record(id, 'dom', 'kept');
   }
@@ -1290,7 +1314,7 @@ function visibleTimelineArticles(): HTMLElement[] {
 function unhideAll(): void {
   document
     .querySelectorAll<HTMLElement>(ARTICLE + '[' + HIDDEN_ATTR + '], ' + ARTICLE + '[data-xa-user-revealed]')
-    .forEach(restoreArticle);
+    .forEach((article) => restoreArticle(article, 'filter-off'));
   updateFilterDiagnostics();
 }
 
@@ -2099,7 +2123,7 @@ function bootstrap(): void {
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     if (message?.type === 'xalg:start_timeline_trace' && prefs?.engine.diagnosticsEnabled && onFeed) {
       timelineTrace?.finish();
-      timelineTrace = beginTimelineTrace(articleIdOf);
+      timelineTrace = beginTimelineTrace(articleIdOf, 40_000);
       reply({ ok: true });
       return;
     }
@@ -2123,7 +2147,7 @@ function bootstrap(): void {
       for (const article of visibleTimelineArticles()) {
         const state = cardStates.get(article);
         if (state && (!message.payload?.postId || state.post.id === message.payload.postId)) {
-          if (article.hasAttribute('data-xa-neural-decision')) restoreArticle(article);
+          if (article.hasAttribute('data-xa-neural-decision')) restoreArticle(article, 'feedback');
           state.settledContent = false;
           dirtyCards.add(article);
         }

@@ -559,9 +559,9 @@ function PopupApp() {
               <summary class="xa-subhead">Timeline stability diagnostics</summary>
               <button type="button" class="xa-action" disabled={tabFeed.status.trace?.active}
                 onClick={() => void chrome.tabs.sendMessage(tabFeed.tabId, { type: 'xalg:start_timeline_trace' })
-                  .then((result) => setStatus(result?.ok ? 'Recording for 20 seconds. Return to X now.' : 'Could not start timeline trace'))
+                  .then((result) => setStatus(result?.ok ? 'Recording for 40 seconds. Return to X now.' : 'Could not start timeline trace'))
                   .catch(() => setStatus('Could not start timeline trace'))}>
-                Record 20-second trace
+                Record 40-second trace
               </button>
               {tabFeed.status.trace && <p class="xa-note">
                 {tabFeed.status.trace.active ? 'Recording' : 'Recorded'} {Math.round(tabFeed.status.trace.ms / 1000)}s ·
@@ -573,6 +573,9 @@ function PopupApp() {
                 {' '}mutation batches {tabFeed.status.trace.mutationBatches} · snapshots {tabFeed.status.trace.snapshots} ·
                 {' '}restores {tabFeed.status.trace.restores} · automatic updates held {tabFeed.status.trace.automaticUpdatesHeld}
               </p>}
+              {Object.entries(tabFeed.status.trace?.reversalPaths ?? {}).map(([path, count]) =>
+                <p key={path} class="xa-note">{path}: {count}</p>
+              )}
             </details>}
             <button
               type="button"

@@ -11,6 +11,7 @@ export type TimelineTraceSummary = {
   recycled: number;
   visibilityChanges: number;
   reversals: number;
+  reversalPaths: Record<string, number>;
   scrollReversals: number;
   layoutShifts: number;
   stationaryLayoutShifts: number;
@@ -28,10 +29,11 @@ export function beginTimelineTrace(identity: (article: HTMLElement) => string | 
   let direction = 0;
   let lastScroll = -Infinity;
   const identities = new WeakMap<HTMLElement, string>();
-  const visibility = new WeakMap<HTMLElement, { id: string; hidden: boolean; at: number }>();
+  const visibility = new WeakMap<HTMLElement, { id: string; hidden: boolean; at: number; cause: string }>();
+  const writes = new WeakMap<HTMLElement, { hidden: boolean; cause: string }>();
   const summary: TimelineTraceSummary = {
     active: true, ms: 0, frames: 0, slowFrames: 0, inserted: 0, removed: 0, recycled: 0,
-    visibilityChanges: 0, reversals: 0, scrollReversals: 0, layoutShifts: 0,
+    visibilityChanges: 0, reversals: 0, reversalPaths: {}, scrollReversals: 0, layoutShifts: 0,
     stationaryLayoutShifts: 0, mutationBatches: 0, snapshots: 0, restores: 0, automaticUpdatesHeld: 0,
   };
   function observeIdentity(article: HTMLElement) {
@@ -66,9 +68,16 @@ export function beginTimelineTrace(identity: (article: HTMLElement) => string | 
         const at = performance.now(), previous = visibility.get(article);
         if (previous?.id === id && previous.hidden === hidden) continue;
         if (!previous && Boolean(record.oldValue) === hidden) continue;
+        const write = writes.get(article);
+        writes.delete(article);
+        const cause = write?.hidden === hidden ? write.cause : 'unattributed';
         summary.visibilityChanges++;
-        if (previous?.id === id && at - previous.at < 1000) summary.reversals++;
-        visibility.set(article, { id, hidden, at });
+        if (previous?.id === id && at - previous.at < 1000) {
+          summary.reversals++;
+          const path = previous.cause + ' to ' + cause;
+          summary.reversalPaths[path] = (summary.reversalPaths[path] ?? 0) + 1;
+        }
+        visibility.set(article, { id, hidden, at, cause });
       }
     }
   });
@@ -110,9 +119,12 @@ export function beginTimelineTrace(identity: (article: HTMLElement) => string | 
   const timer = window.setTimeout(finish, duration);
   return {
     finish,
+    noteVisibilityWrite(article: HTMLElement, hidden: boolean, cause: string) {
+      if (summary.active) writes.set(article, { hidden, cause });
+    },
     count(event: 'snapshots' | 'restores' | 'automaticUpdatesHeld') { if (summary.active) summary[event]++; },
     snapshot(): TimelineTraceSummary {
-      return { ...summary, ms: summary.active ? Math.round(performance.now() - started) : summary.ms };
+      return { ...summary, reversalPaths: { ...summary.reversalPaths }, ms: summary.active ? Math.round(performance.now() - started) : summary.ms };
     },
   };
 }

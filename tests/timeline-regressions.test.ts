@@ -10,6 +10,7 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
   const prefs = createDefaultPreferences();
   prefs.filterEnabled = true;
   prefs.filters.hideAiGeneratedContent = true;
+  prefs.filters.aiImageModel = 'sieve-q8';
   prefs.country.excludedCodes = ['IN'];
   prefs.country.filteringMode = 'smooth';
 
@@ -125,11 +126,24 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
     await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     expect(imagePost.getAttribute('data-xa-reason')).toBe('Likely AI-generated image');
   }
+  // A responsive variant or temporarily detached image is the same post,
+  // not proof that the AI image was replaced.
+  const picture = imagePost.querySelector('img')!;
+  for (const src of ['https://pbs.twimg.com/media/fixture?format=jpg&name=large',
+    'https://pbs.twimg.com/media/fixture.png?name=small']) {
+    picture.src = src;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    expect(imagePost.hasAttribute('data-xa-hidden')).toBe(true);
+  }
+  picture.remove();
+  await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  expect(imagePost.hasAttribute('data-xa-hidden')).toBe(true);
+  imagePost.append(picture);
+  await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
   visibilityObserver.disconnect();
   expect(imagePost.getAttribute('data-xa-reason')).toBe('Likely AI-generated image');
   expect(hiddenChanges).toHaveLength(0);
-
-  const picture = imagePost.querySelector('img')!;
+  expect(scoredImages.size).toBe(1);
   picture.src = 'https://pbs.twimg.com/media/replaced?format=jpg';
   await vi.waitFor(() => expect(imagePost.hasAttribute('data-xa-hidden')).toBe(false));
   picture.src = 'https://pbs.twimg.com/media/fixture?format=jpg';
