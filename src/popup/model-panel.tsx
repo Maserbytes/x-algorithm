@@ -57,16 +57,21 @@ export function ModelPanel({ prefs, commit, advanced }: {
   const image = selectedAiImageModel(prefs.filters);
   const current: Record<ModelId, boolean> = {
     modernbert: text === 'modernbert-q8', tmr: text === 'legacy',
-    tamarillo: image === 'legacy', sieve: image === 'sieve-q8' || image === 'sieve-auto',
+    tamarillo: image === 'legacy', sieve: image === 'sieve-q8',
     'sieve-fp16': image === 'sieve-auto',
   };
   const running = Object.values(models ?? {}).some((state) => state?.download);
+  const alternativeDownloading = (['tmr', 'tamarillo'] as const).find((id) => models?.[id]?.download);
+  const selectedTextLabel = text === 'modernbert-q8' ? catalog.modernbert.label : catalog.tmr.label;
+  const selectedImageLabel = image === 'legacy' ? catalog.tamarillo.label : image === 'sieve-auto' ? 'Sieve Auto' : catalog.sieve.label;
   const row = (id: ModelId) => {
     const item = catalog[id];
     const state = models?.[id];
     const download = state?.download;
     const available = !item.unavailable;
     const selected = current[id];
+    // Never recommend a fresh install unless its pinned download is available.
+    const recommended = id === 'modernbert' || (id === 'sieve' && available);
     const choose = () => {
       const filters = { ...prefs.filters };
       if (id === 'tmr' || id === 'modernbert') filters.aiTextModel = id === 'tmr' ? 'legacy' : 'modernbert-q8';
@@ -77,9 +82,10 @@ export function ModelPanel({ prefs, commit, advanced }: {
       <div class="xa-model-heading">
         <strong>{item.label}</strong>
         {selected && <span class="xa-model-selected">Selected</span>}
+        {recommended && <span class="xa-model-selected">Recommended</span>}
       </div>
-      {id === 'modernbert' && <p class="xa-row-desc">Recommended for text. Faster and fewer false positives in our tests; TMR caught slightly more generated samples overall.</p>}
-      {id === 'sieve-fp16' && <p class="xa-row-desc">Adds WebGPU support on compatible devices. Requires Sieve QUInt8.</p>}
+      {id === 'modernbert' && <p class="xa-row-desc">Faster with fewer false positives in our tests. TMR remains available in Advanced models.</p>}
+      {id === 'sieve-fp16' && <p class="xa-row-desc">Optional GPU acceleration on compatible devices. Requires Sieve QUInt8.</p>}
       <p class="xa-row-desc">
         {download ? (download.cancelling ? 'Cancelling…' : `Downloading or verifying · ${mb(download.received)} / ${mb(download.total)}`)
           : !state ? 'Checking storage…'
@@ -96,9 +102,9 @@ export function ModelPanel({ prefs, commit, advanced }: {
             <button class="xa-action xa-action-small" type="button" disabled={busy || running} onClick={() => void command('start', id)}>
               {state.error ? 'Retry' : 'Install'}
             </button> : null}
-        {state?.installed && (!selected || (id === 'sieve' && image === 'sieve-auto')) &&
+        {state?.installed && !selected &&
           <button class="xa-action xa-action-small" type="button" onClick={choose} disabled={busy || (id === 'sieve-fp16' && !models?.sieve?.installed)}>Use model</button>}
-        {!download && Boolean(state?.stored) && <button class="xa-action xa-action-small" type="button" disabled={busy || running}
+        {!download && state?.installed && <button class="xa-action xa-action-small" type="button" disabled={busy || running}
           onClick={() => void command('remove', id)}>Remove</button>}
       </div>
     </article>;
@@ -108,15 +114,20 @@ export function ModelPanel({ prefs, commit, advanced }: {
     <p class="xa-note">Models download only when you choose Install. Inference stays on this device.</p>
     {models && Object.values(models).some((state) => state?.download) && <p class="xa-note">You can close this popup while your model downloads.</p>}
     {models && <p class="xa-note">Detector files on this device: {mb(Object.values(models).reduce((n, state) => n + (state?.stored ?? 0), 0))}.</p>}
-    {models && (['modernbert', 'tmr', 'tamarillo', 'sieve'] as ModelId[]).some((id) => current[id] && !models[id]?.installed) &&
+    <p class="xa-note">Selected: <strong>{selectedTextLabel}</strong> for text · <strong>{selectedImageLabel}</strong> for images.</p>
+    {models && (['modernbert', 'tmr', 'tamarillo', 'sieve'] as ModelId[]).some((id) =>
+      (current[id] || (id === 'sieve' && image === 'sieve-auto')) && !models[id]?.installed) &&
       <p class="xa-note">If a selected detector is missing, its neural checks pause. Other filters and disclosure checks keep working. Install it or switch to an installed model.</p>}
     {error && <p role="alert" class="xa-note xa-model-error">{error}</p>}
     <h3 class="xa-subhead">Text detectors</h3>
-    {row('modernbert')}{row('tmr')}
+    {row('modernbert')}
     <h3 class="xa-subhead">Image detectors</h3>
-    {row('tamarillo')}{row('sieve')}{row('sieve-fp16')}
+    {row('sieve')}{row('sieve-fp16')}
+    {alternativeDownloading && <p class="xa-note">{catalog[alternativeDownloading].label} download in progress. Open Advanced models to manage it.</p>}
     <details class="xa-model-advanced">
-      <summary class="xa-subhead">Advanced model options</summary>
+      <summary class="xa-subhead">Advanced models</summary>
+      {row('tmr')}{row('tamarillo')}
+      <h3 class="xa-subhead">Manual import and diagnostics</h3>
       {ids.map((id) => <label class="xa-select-row xa-model-file" key={id}>
         Import {catalog[id].label}
         <input type="file" multiple={catalog[id].files.length > 1} accept=".onnx,.json" disabled={busy || running}

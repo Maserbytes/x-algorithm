@@ -62,13 +62,36 @@ try {
     assert.match(state.error, /cancelled/i);
     console.log('PASS cancellation and retry from the packaged popup');
   }
+  const advanced = panel.locator('details.xa-model-advanced');
+  const advancedSummary = advanced.locator('summary');
+  const textAlternative = panel.getByRole('article', { name: 'TMR Q8', includeHidden: true });
+  const imageAlternative = panel.getByRole('article', { name: 'Tamarillo Image Tiny', includeHidden: true });
+  const ensureAdvancedOpen = async () => {
+    if (!(await advanced.evaluate((node) => (node as HTMLDetailsElement).open))) await advancedSummary.click();
+  };
+  assert.equal(await advanced.evaluate((node) => (node as HTMLDetailsElement).open), false);
+  assert.equal(await textAlternative.isVisible(), false);
+  assert.equal(await imageAlternative.isVisible(), false);
+  await panel.getByRole('article', { name: 'ModernBERT Q8' }).getByText('Recommended', { exact: true }).waitFor();
+  const sieve = panel.getByRole('article', { name: 'Sieve QUInt8', exact: true });
+  await sieve.getByText(/Unavailable for download/).waitFor();
+  assert.equal(await sieve.getByRole('button', { name: 'Install', exact: true }).count(), 0);
+  assert.equal(await sieve.getByText('Recommended', { exact: true }).count(), 0);
+  await ensureAdvancedOpen();
+  for (const alternative of [textAlternative, imageAlternative]) {
+    await alternative.getByRole('button', { name: 'Install', exact: true }).waitFor();
+    assert.equal(await alternative.getByRole('button', { name: 'Remove', exact: true }).count(), 0);
+  }
+  await advancedSummary.click();
+  console.log('PASS collapsed Advanced models and availability-gated actions');
+
   const fixtures = process.env.FEEDSCULPT_MODEL_FIXTURES;
   if (!process.argv.includes('--download') && !fixtures) {
     console.log('PASS clean installation, live system theme, manual persistence and all-tab widths:', android ? 'Android package' : 'desktop package');
   } else {
     const choice = ['modernbert', 'tmr', 'tamarillo'].filter(id => !process.env.TEST_MODEL || process.env.TEST_MODEL === id);
     if (fixtures) {
-      await panel.getByText('Advanced model options', { exact: true }).click();
+      await ensureAdvancedOpen();
       for (const [id, directory, model] of [
         ['modernbert', 'text-model', 'model_quantized.onnx'],
         ['tmr', 'tmr-model', 'onnx/model_quantized.onnx'],
@@ -93,6 +116,7 @@ try {
       });
     }
     for (const id of fixtures ? choice.filter(id => id !== 'tamarillo') : choice) {
+      if (id === 'tmr' || id === 'tamarillo') await ensureAdvancedOpen();
       const card = panel.getByRole('article', { name: initial.models[id] && ({
         modernbert: 'ModernBERT Q8', tmr: 'TMR Q8', tamarillo: 'Tamarillo Image Tiny',
       } as Record<string, string>)[id] });

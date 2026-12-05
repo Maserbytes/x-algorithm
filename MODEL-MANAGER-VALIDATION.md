@@ -19,3 +19,7 @@
 - Full unit suite on this laptop: 134 passed, 5 optional skips with two workers. Full packaged browser regression suite passed, including country priority, pagination, and simultaneous feed filters. The initial complete clean TMR download trial exceeded its five-minute test window; the TMR companion repair and fresh offline execution did pass. A clean full Tamarillo live transfer is separate from the manifest/package check. No physical Edge Android device test was run.
 - In the original Chrome install, the native toolbar opened the final 380 px popup. More recognized the existing TMR (129.4 MB), Sieve QUInt8 (23.8 MB), and installed Potion files without downloading again. Light and Dark were selected and verified on that actual popup; the original System preference was restored. The packaged manifest, logo, country bridge and timeline bundles were byte-identical to the prior installed checkpoint.
 - The Android package in Chromium also completed a real download cancellation and displayed Retry; it did not commit an incomplete bundle.
+
+## Simplified model picker
+
+ModernBERT Q8 is marked Recommended. Existing selections are shown independently of the recommendation. TMR Q8, Tamarillo Image Tiny, and manual tools are in Advanced models, closed by default. Installed Sieve QUInt8 remains available, but no Sieve recommendation or native download is enabled until redistribution rights and a working pinned endpoint are confirmed. Sieve Auto remains an optional GPU upgrade. No installer, weights, model thresholds, or inference code changed.
