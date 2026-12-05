@@ -1,4 +1,4 @@
-import spec from '../../models/sieve-private.json';
+import spec from '../../models/sieve.json';
 let bundled: Promise<boolean> | undefined;
 function localUrl(file: string) {
   if (typeof location === 'undefined' || location.protocol !== 'chrome-extension:') return undefined;
@@ -10,7 +10,7 @@ export function hasBundledSieve() {
   return bundled ??= fetch(marker, { cache: 'no-store' }).then(async (r) => {
     if (!r.ok) return false;
     const manifest = await r.json();
-    return manifest.privateOnly === true && manifest.sha === spec.sha && manifest.size === spec.size;
+    return manifest.file === spec.file && manifest.sha === spec.sha && manifest.size === spec.size;
   }).catch(() => false);
 }
 export async function bundledSieveBytes() {

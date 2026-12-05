@@ -1,8 +1,14 @@
 # FeedSculpt engineering handoff · 4 December 2026
 
-## v1.3.0 private release QA - December 5, 2026
+## v1.3.0 distributable candidate - December 5, 2026
 
-**Do not publish this desktop package:** redistribution rights for the exact bundled 23,820,955-byte Sieve QUInt8 remain unconfirmed. The build also contains the pinned ModernBERT Q8 and selects both on new desktop installs. No extra downloads or storage duplication are needed for clean offline use. Existing model selections and imported files are unchanged. Android only has the existing non-neural functionality; physical Edge Android neural verification is intentionally deferred.
+Starting checkpoint: `aeb0a5918d948046d342d935f392b46ce3c222ec`. The maintainer reported confirmation from the original Sieve developer for the exact verified QUInt8 artifact; see [Sieve licensing](SIEVE-LICENSING.md). The standard desktop ZIP includes the unchanged QUInt8 and ModernBERT Q8 defaults, offline-ready on clean installs. Android continues without bundled detectors. Preserve the original unpacked Chrome path, preferences, installed files and cache when updating. Keep model weights out of Git. Do not publish or merge without explicit approval.
+
+Focused verification of the extracted ZIPs: desktop (59 files), Android (46 files), bundled SHA action, real offline Sieve and ModernBERT, Android gate closed, and a same-path trial upgrade preserving preferences, installed weights, Blocked history, cache and extension ID. Typecheck and 14 focused tests passed. Final ZIPs and SHA256SUMS.txt are in release/feedsculpt-v1.3.0-final/. This check did not repeat the whole QA campaign or test a physical Android device.
+
+## v1.3.0 private release QA (historical) - December 5, 2026
+
+**Historical QA note:** Sieve redistribution was unconfirmed at this checkpoint; see the current licensing record above. The build also contains the pinned ModernBERT Q8 and selects both on new desktop installs. No extra downloads or storage duplication are needed for clean offline use. Existing model selections and imported files are unchanged. Android only has the existing non-neural functionality; physical Edge Android neural verification is intentionally deferred.
 
 Fixed overlapping native model-install reservations, the bundled Sieve checksum action, active-control contrast, an unused manifest scripting permission, and a transient disposal of an independent AI hide on ragebait-only preference changes. Browser fixture tests now monitor the hidden attribute through preference changes, including equivalent preferences with reordered keys. No classifier thresholds or country-policy rules changed.
 
@@ -14,7 +20,7 @@ Both audited ZIPs, the test report and checksum manifest belong in the local pri
 
 The final candidate passed typecheck, 138 regression tests (5 optional research cases skipped), all 17 Chromium E2E scenarios and three repeated targeted filter-stability runs. The strengthened targeted test failed all three attempts against the pre-fix package. All desktop and Android ZIP entries matched the tested build byte-for-byte.
 
-## Native AI model installation and Appearance (FeedSculpt RC)
+## Earlier native AI model installation and Appearance checkpoint (historical)
 
 See [MODEL-MANAGER-VALIDATION.md](MODEL-MANAGER-VALIDATION.md) for exact transfer sizes, upstream revisions, licensing and verification. TMR, ModernBERT, and Tamarillo Image Tiny each have a single install action. The installer shares the original private model and Transformers caches, verifies every downloaded artifact, and never uploads posts to a model service. ModernBERT is recommended without changing preferences. Unavailable detectors pause their neural checks only. Derived Sieve QUInt8 remains private/manual; pinned FP16 is linked from the upstream release and remains available to import. The logo and extension ID are unchanged. Chrome/Edge desktop and Edge Android archives were rebuilt without changing manifest permissions or adding model weights.
 
@@ -23,7 +29,7 @@ See [MODEL-MANAGER-VALIDATION.md](MODEL-MANAGER-VALIDATION.md) for exact transfe
 
 FeedSculpt is the new user-facing name for X Algorithm. Keep the GitHub repository, unpacked install path, extension identity, and local storage identifiers unchanged.
 
-The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
+The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Fresh desktop profiles default to verified Sieve QUInt8 when bundled. Existing preferences are preserved. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
 ### Feed popup cleanup and finalized logo - December 5, 2026
 

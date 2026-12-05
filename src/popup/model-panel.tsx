@@ -61,7 +61,7 @@ export function ModelPanel({ prefs, commit, advanced }: {
     'sieve-fp16': image === 'sieve-auto',
   };
   const running = Object.values(models ?? {}).some((state) => state?.download);
-  const alternativeDownloading = (['tmr', 'tamarillo'] as const).find((id) => models?.[id]?.download);
+  const alternativeDownloading = (['tmr', 'tamarillo', 'sieve-fp16'] as const).find((id) => models?.[id]?.download);
   const selectedTextLabel = text === 'modernbert-q8' ? catalog.modernbert.label : catalog.tmr.label;
   const selectedImageLabel = image === 'legacy' ? catalog.tamarillo.label : image === 'sieve-auto' ? 'Sieve Auto' : catalog.sieve.label;
   const row = (id: ModelId) => {
@@ -70,7 +70,7 @@ export function ModelPanel({ prefs, commit, advanced }: {
     const download = state?.download;
     const available = !item.unavailable;
     const selected = current[id];
-    // Never recommend a fresh install unless its pinned download is available.
+    // Recommend Sieve only when it is bundled or has a pinned download.
     const recommended = id === 'modernbert' || (id === 'sieve' && (available || state?.bundled));
     const choose = () => {
       const filters = { ...prefs.filters };
@@ -123,11 +123,11 @@ export function ModelPanel({ prefs, commit, advanced }: {
     <h3 class="xa-subhead">Text detectors</h3>
     {row('modernbert')}
     <h3 class="xa-subhead">Image detectors</h3>
-    {row('sieve')}{row('sieve-fp16')}
+    {row('sieve')}
     {alternativeDownloading && <p class="xa-note">{catalog[alternativeDownloading].label} download in progress. Open Advanced models to manage it.</p>}
     <details class="xa-model-advanced">
       <summary class="xa-subhead">Advanced models</summary>
-      {row('tmr')}{row('tamarillo')}
+      {row('tmr')}{row('tamarillo')}{row('sieve-fp16')}
       <h3 class="xa-subhead">Manual import and diagnostics</h3>
       {ids.filter((id) => !models?.[id]?.bundled).map((id) => <label class="xa-select-row xa-model-file" key={id}>
         Import {catalog[id].label}

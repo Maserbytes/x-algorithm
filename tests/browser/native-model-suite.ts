@@ -5,8 +5,9 @@ import path from 'node:path';
 import { launchExtensionHarness } from './x-harness.ts';
 
 const android = process.argv.includes('--android');
-const privateSieve = !android && process.argv.includes('--private-sieve');
-const root = path.resolve(import.meta.dirname, android ? '../../dist-edge-android' : '../../dist');
+const desktopSieve = !android;
+const modelOnly = process.argv.includes('--model-only');
+const root = process.env.FEEDSCULPT_TEST_DIST || path.resolve(import.meta.dirname, android ? '../../dist-edge-android' : '../../dist');
 const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'feedsculpt-native-'));
 const setup = { batchesByOp: {}, aboutResponses: {}, userDataDir };
 let h: Awaited<ReturnType<typeof launchExtensionHarness>> | undefined;
@@ -17,49 +18,51 @@ try {
   const panel = await h.context.newPage();
   await panel.goto('chrome-extension://' + h.extensionId + '/popup.html');
   await panel.getByRole('button', { name: 'More', exact: true }).click();
-  const appearance = panel.getByRole('group', { name: 'Appearance' });
-  const themeButton = (name: string) => appearance.getByRole('button', { name, exact: true });
-  assert.equal(await themeButton('System').getAttribute('aria-pressed'), 'true');
-  for (const theme of ['dark', 'light'] as const) {
-    await panel.emulateMedia({ colorScheme: theme });
-    assert.equal(await panel.locator('html').evaluate(node => getComputedStyle(node).colorScheme), theme);
-  }
-  await themeButton('Dark').click();
-  await panel.reload();
-  await panel.getByRole('button', { name: 'More', exact: true }).click();
-  assert.equal(await themeButton('Dark').getAttribute('aria-pressed'), 'true');
-  await panel.emulateMedia({ colorScheme: 'light' });
-  assert.equal(await panel.locator('html').evaluate(node => getComputedStyle(node).colorScheme), 'dark');
-  for (const theme of ['Light', 'Dark'] as const) {
-    await panel.emulateMedia({ colorScheme: theme === 'Light' ? 'dark' : 'light' });
-    await themeButton(theme).click();
-    const contrast = await panel.evaluate(() => {
-      const style=getComputedStyle(document.documentElement);
-      const brightness=(hex:string)=>{
-        const v=hex.trim().slice(1); const r=v.length===3?[...v].map(c=>c+c):v.match(/../g)!;
-        return r.reduce((sum,n,i)=>{const c=parseInt(n,16)/255;const x=c<=.04045?c/12.92:((c+.055)/1.055)**2.4;return sum+x*[.2126,.7152,.0722][i]!},0);
-      };
-      const on=brightness(style.getPropertyValue('--xa-on-fill'));
-      return ['--xa-accent','--xa-fill'].map(name=>{const bg=brightness(style.getPropertyValue(name));return (Math.max(on,bg)+.05)/(Math.min(on,bg)+.05)});
-    });
-    assert.ok(contrast.every(ratio=>ratio>=3), 'Checked state and active toggle contrast: '+JSON.stringify({theme,contrast}));
-    for (const name of ['Feed', 'Countries', 'Filters', 'Blocked', 'Ranking', 'More']) {
-      await panel.getByRole('button', { name, exact: true }).click();
-      const layout = await panel.locator('html').evaluate(node => ({
-        scheme: getComputedStyle(node).colorScheme, width: node.clientWidth, scroll: node.scrollWidth,
-      }));
-      assert.equal(layout.scheme, theme.toLowerCase());
-      assert.ok(layout.scroll <= layout.width, JSON.stringify(layout));
+  if (!modelOnly) {
+    const appearance = panel.getByRole('group', { name: 'Appearance' });
+    const themeButton = (name: string) => appearance.getByRole('button', { name, exact: true });
+    assert.equal(await themeButton('System').getAttribute('aria-pressed'), 'true');
+    for (const theme of ['dark', 'light'] as const) {
+      await panel.emulateMedia({ colorScheme: theme });
+      assert.equal(await panel.locator('html').evaluate(node => getComputedStyle(node).colorScheme), theme);
+    }
+    await themeButton('Dark').click();
+    await panel.reload();
+    await panel.getByRole('button', { name: 'More', exact: true }).click();
+    assert.equal(await themeButton('Dark').getAttribute('aria-pressed'), 'true');
+    await panel.emulateMedia({ colorScheme: 'light' });
+    assert.equal(await panel.locator('html').evaluate(node => getComputedStyle(node).colorScheme), 'dark');
+    for (const theme of ['Light', 'Dark'] as const) {
+      await panel.emulateMedia({ colorScheme: theme === 'Light' ? 'dark' : 'light' });
+      await themeButton(theme).click();
+      const contrast = await panel.evaluate(() => {
+        const style=getComputedStyle(document.documentElement);
+        const brightness=(hex:string)=>{
+          const v=hex.trim().slice(1); const r=v.length===3?[...v].map(c=>c+c):v.match(/../g)!;
+          return r.reduce((sum,n,i)=>{const c=parseInt(n,16)/255;const x=c<=.04045?c/12.92:((c+.055)/1.055)**2.4;return sum+x*[.2126,.7152,.0722][i]!},0);
+        };
+        const on=brightness(style.getPropertyValue('--xa-on-fill'));
+        return ['--xa-accent','--xa-fill'].map(name=>{const bg=brightness(style.getPropertyValue(name));return (Math.max(on,bg)+.05)/(Math.min(on,bg)+.05)});
+      });
+      assert.ok(contrast.every(ratio=>ratio>=3), 'Checked state and active toggle contrast: '+JSON.stringify({theme,contrast}));
+      for (const name of ['Feed', 'Countries', 'Filters', 'Blocked', 'Ranking', 'More']) {
+        await panel.getByRole('button', { name, exact: true }).click();
+        const layout = await panel.locator('html').evaluate(node => ({
+          scheme: getComputedStyle(node).colorScheme, width: node.clientWidth, scroll: node.scrollWidth,
+        }));
+        assert.equal(layout.scheme, theme.toLowerCase());
+        assert.ok(layout.scroll <= layout.width, JSON.stringify(layout));
+      }
     }
   }
   const command = (action: string, id?: string) => panel.evaluate(({ action, id }) =>
     chrome.runtime.sendMessage({ type: 'xalg:model_manager', payload: { action, id } }), { action, id });
-  console.log('PASS theme changes and layout on all tabs');
+  if (!modelOnly) console.log('PASS theme changes and layout on all tabs');
   const initial = await command('status');
   console.log('Model status response', initial.ok, initial.error ?? '');
   assert.equal(initial.ok, true, JSON.stringify(initial));
   for (const [id, state] of Object.entries(initial.models) as [string, any][]) {
-    if ((!android && id === 'modernbert') || (privateSieve && id === 'sieve')) {
+    if ((!android && id === 'modernbert') || (desktopSieve && id === 'sieve')) {
       const modernCard = panel.getByRole('article', { name: id === 'sieve' ? 'Sieve QUInt8' : 'ModernBERT Q8', exact: true });
       assert.equal(state.bundled, true);
       assert.equal(state.installed, true);
@@ -94,13 +97,18 @@ try {
   assert.equal(await advanced.evaluate((node) => (node as HTMLDetailsElement).open), false);
   assert.equal(await textAlternative.isVisible(), false);
   assert.equal(await imageAlternative.isVisible(), false);
+  const fp16Alternative = advanced.getByRole('article', { name: 'Sieve Auto upgrade (FP16)', includeHidden: true });
+  assert.equal(await fp16Alternative.count(), 1);
+  assert.equal(await fp16Alternative.isVisible(), false);
   await panel.getByRole('article', { name: 'ModernBERT Q8' }).getByText('Recommended', { exact: true }).waitFor();
   const sieve = panel.getByRole('article', { name: 'Sieve QUInt8', exact: true });
-  if (!privateSieve) await sieve.getByText(/Unavailable for download/).waitFor();
+  if (!desktopSieve) await sieve.getByText(/Unavailable for download/).waitFor();
+  else assert.equal(await sieve.getByText(/experimental|unavailable for download/i).count(), 0);
   assert.equal(await sieve.getByRole('button', { name: 'Install', exact: true }).count(), 0);
-  assert.equal(await sieve.getByText('Recommended', { exact: true }).count(), privateSieve ? 1 : 0);
+  assert.equal(await sieve.getByText('Recommended', { exact: true }).count(), desktopSieve ? 1 : 0);
   await ensureAdvancedOpen();
-  if (privateSieve) {
+  assert.equal(await fp16Alternative.isVisible(), true);
+  if (desktopSieve) {
     await panel.getByRole('button', { name: 'Verify installed Sieve checksum' }).click();
     await panel.getByText('Sieve QUInt8 SHA-256 verified.', { exact: true }).waitFor();
     console.log('PASS checksum control verifies bundled Sieve on a fresh install');
@@ -137,7 +145,7 @@ try {
     assert.equal(status.detectors.text.inferences > 0, true);
     assert.deepEqual(requests.filter(url => /huggingface|xethub/.test(url)), []);
     console.log('PASS fresh default ModernBERT ran offline with zero model download');
-    if (privateSieve) {
+    if (desktopSieve) {
       const assets = readdirSync(path.join(root, 'assets'));
       const worker = 'assets/' + assets.find(name => /^ml\.worker-.*\.js$/.test(name));
       const photo = 'assets/' + assets.find(name => /^sieve-check-photo-.*\.jpg$/.test(name));
@@ -175,7 +183,7 @@ try {
   }
   const fixtures = process.env.FEEDSCULPT_MODEL_FIXTURES;
   if (!process.argv.includes('--download') && !fixtures) {
-    console.log('PASS clean installation, live system theme, manual persistence and all-tab widths:', android ? 'Android package' : 'desktop package');
+    console.log(modelOnly ? 'PASS clean installation and model manager:' : 'PASS clean installation, live system theme, manual persistence and all-tab widths:', android ? 'Android package' : 'desktop package');
   } else {
     const choice = ['modernbert', 'tmr', 'tamarillo'].filter(id =>
       !initial.models[id]?.bundled && (!process.env.TEST_MODEL || process.env.TEST_MODEL === id));

@@ -1,0 +1,16 @@
+FeedSculpt bundled image detector: Sieve w5810 QUInt8
+
+Sieve AI Image Detector (Phineas1500 / Sriram Kiron)
+https://github.com/Phineas1500/sieve-ai-image-detector
+Upstream model: w5810_best_fp16.onnx, release v0.14.0
+https://github.com/Phineas1500/sieve-ai-image-detector/releases/tag/v0.14.0
+Copyright (c) 2026 Sriram Kiron. MIT license: Sieve-MIT.txt.
+
+Upstream initialization: Community Forensics (Jeongsoo Park and Andrew Owens, CVPR 2025)
+https://github.com/JeongsooP/Community-Forensics
+Copyright (c) 2025 Jeongsoo Park. MIT license: Community-Forensics-MIT.txt.
+
+FeedSculpt conversion: pinned dynamic unsigned 8-bit ONNX quantization of the
+upstream w5810 FP16 artifact. The packaged QUInt8 file is the exact verified
+23,820,955-byte artifact, SHA-256
+e43ea7da0e1d08620062d00152094ab0c670fbdc971918ef7c3307c427a55cd3.

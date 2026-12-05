@@ -9,6 +9,7 @@ vi.mock('../scripts/bundle-modernbert.mjs', () => ({
   verifyBundledBytes: (bytes, spec) => bytes.length === spec.size,
 }));
 import { verifyBothBuilds } from '../scripts/verify-package.mjs';
+import { SIEVE_PATH, SIEVE_NOTICES, sieveSpec } from '../scripts/bundle-sieve.mjs';
 
 const opened = new Set();
 const src = JSON.parse(fs.readFileSync(new URL('../public/manifest.json', import.meta.url), 'utf8'));
@@ -37,6 +38,11 @@ function fixture() {
   put('dist', 'bundled-models/modernbert/model.onnx', 'foo');
   put('dist', 'bundled-models/modernbert/notice.txt', 'license');
   put('dist', 'bundled-models/modernbert/bundle.json', JSON.stringify({ files: { 'model.onnx': { size: 3 } } }));
+  put('dist', SIEVE_PATH + '/' + sieveSpec.file, Buffer.alloc(sieveSpec.size));
+  put('dist', SIEVE_PATH + '/bundle.json', JSON.stringify(sieveSpec));
+  for (const notice of SIEVE_NOTICES) {
+    put('dist', SIEVE_PATH + '/' + notice, fs.readFileSync(new URL('../models/' + notice, import.meta.url)));
+  }
   function change(variant, changeManifest) {
     const manifest = JSON.parse(fs.readFileSync(path.join(root, variant, 'manifest.json'), 'utf8'));
     changeManifest(manifest);
@@ -52,7 +58,7 @@ afterEach(() => {
 
 it('accepts both expected artifact shapes', () => {
   const { root } = fixture();
-  expect(verifyBothBuilds(root)).toEqual({ desktop: 18, android: 14 });
+  expect(verifyBothBuilds(root)).toEqual({ desktop: 23, android: 14 });
 });
 it('rejects newly added network permissions', () => {
   const { root, change } = fixture();
@@ -83,10 +89,19 @@ it('rejects a different filter implementation across variants', () => {
   expect(() => verifyBothBuilds(root)).toThrow('Content asset differs between variants');
 });
 
-it('rejects private Sieve in a public build and requires exact Sieve in a private build', () => {
+it('rejects missing, invalid or misplaced Sieve weights', () => {
   const { root, put } = fixture();
-  const model = 'bundled-models/sieve-q8/sieve_w5810_uint8_dyn.onnx';
-  put('dist', model, 'not-the-verified-weight');
+  const model = SIEVE_PATH + '/' + sieveSpec.file;
+  fs.unlinkSync(path.join(root, 'dist', model));
+  expect(() => verifyBothBuilds(root)).toThrow('Missing or invalid bundled Sieve QUInt8 weight');
+  put('dist', model, 'wrong weight');
+  expect(() => verifyBothBuilds(root)).toThrow('Missing or invalid bundled Sieve QUInt8 weight');
+  put('dist', model, Buffer.alloc(sieveSpec.size));
+  put('dist-edge-android', model, 'must not be shipped');
   expect(() => verifyBothBuilds(root)).toThrow('Unexpected packaged model artifact');
-  expect(() => verifyBothBuilds(root, { privateSieve: true })).toThrow('Missing or invalid exact private Sieve weight');
+});
+it('rejects missing or altered Sieve attribution', () => {
+  const { root, put } = fixture();
+  put('dist', SIEVE_PATH + '/Sieve-MIT.txt', 'wrong notice');
+  expect(() => verifyBothBuilds(root)).toThrow('Missing or altered Sieve notice');
 });

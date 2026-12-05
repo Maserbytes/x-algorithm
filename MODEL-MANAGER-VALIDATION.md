@@ -1,5 +1,7 @@
 # Native model manager and Appearance
 
+**Current release note:** The earlier private-build Sieve restriction below is historical. See [the December 5 redistribution and attribution record](SIEVE-LICENSING.md). Standard desktop packaging now requires the exact pinned Sieve QUInt8 file and includes its MIT notices. Android remains without bundled weights.
+
 ## Release-candidate behavior
 
 - **More → AI models** installs an entire pinned detector with one button; no detector is downloaded by default. Progress includes bytes already verified and reused from local storage. Cancel stops the active transfer; Retry rechecks existing complete files and fetches the missing files. A failed or partial bundle is not used. Removing detector files does not clear preferences, post caches, or other detectors. A missing selected detector pauses only its own neural checks; no threshold or detector is silently substituted.

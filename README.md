@@ -42,6 +42,7 @@ Verification uses Node.js 24. The browser suites use Playwright Chromium with an
 npm ci
 npm run typecheck
 npm test
+$env:FEEDSCULPT_SIEVE_ONNX = "C:/path/to/sieve_w5810_uint8_dyn.onnx"
 npm run build
 npm run test:browser
 npm run test:stress
@@ -49,7 +50,7 @@ npm run package
 ```
 
 - `npm run build` writes `dist/` and `dist-edge-android/`.
-- `npm run package` writes ZIP archives to `release/`.
+- `npm run package` writes the desktop and Android ZIPs to `release/`. For source builds, set `FEEDSCULPT_SIEVE_ONNX` to the exact local artifact pinned in `models/sieve.json` (or place it in `.bundled-model-cache/sieve-q8/`). The build refuses a missing or mismatched file. This is a build-time requirement only; extension users do not download weights.
 - After rebuilding, click **Reload** on the extension card in `chrome://extensions`. If upgrading from X Algorithm, update the existing unpacked folder in place rather than installing a second copy. Keeping that folder preserves your settings, models, and cached data. Refresh open X tabs after the update.
 
 ---
@@ -97,7 +98,7 @@ The default configuration filters paid ads, selected promotions, suspected engag
 
 Open **More → AI models** to install, switch, or remove optional detectors. Each manual installation includes its pinned model, configuration and any required tokenizer. Files are downloaded from the model publisher and verified locally. A completed file can be reused on retry. Downloads do not transmit posts or photos for inference. Imported models and compatible existing caches are reused.
 
-ModernBERT Q8 is included in the desktop extension and selected on a fresh install. It runs without a separate download. It is recommended for text based on fewer false positives and faster inference in [the saved validation](MODERNBERT-VALIDATION.md). TMR remains an alternative and existing detector selections are not changed. Direct downloads for derived Sieve QUInt8 are not provided, pending explicit redistribution clearance for the exact weights and upstream lineage. Advanced models retains offline import and links to the original Sieve FP16 release. Existing Sieve installations continue to work. Neural inference on the Android package still depends on browser support; the availability of downloads does not imply Android neural inference support, and the Android package omits the bundled weight.
+ModernBERT Q8 (text) and Sieve QUInt8 (images) are included and selected on fresh desktop installations. Both run locally offline with no model download, import, or API key. Existing choices, models and caches are kept. TMR, Tamarillo, and the original Sieve FP16 upgrade are optional in **Advanced models**. See [Sieve licensing and attribution](SIEVE-LICENSING.md). The Android package omits neural inference and model weights for now.
 
 **More → Appearance** is independent of filtering. System follows your device; Light and Dark override it without a restart.
 

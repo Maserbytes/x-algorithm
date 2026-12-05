@@ -1,5 +1,5 @@
 import modernBundle from '../../models/modernbert.json';
-import sieveBundle from '../../models/sieve-private.json';
+import sieveBundle from '../../models/sieve.json';
 import { bundledSieveBytes } from './bundled-sieve';
 
 // Imported development weights remain private to this extension origin.

@@ -34,7 +34,7 @@ export const MODEL_CATALOG = {
     tamarillo('onnx/model.onnx', 88527361, '6e2d9fb000bcbd1552c7cdb719d8e5fdf378a589c7f56ad391808537c6aac832'),
   ] },
   sieve: { label: 'Sieve QUInt8', files: [{ ...SIEVE_Q8, path: 'sieve_w5810_uint8_dyn.onnx' }],
-    unavailable: 'This exact weight is not offered for public download. An existing copy or an Advanced import still works.' },
+    unavailable: 'Included in the desktop package. An existing copy or an Advanced import can be used on compatible builds.' },
   'sieve-fp16': { label: 'Sieve Auto upgrade (FP16)', files: [{ ...SIEVE_FP16, path: 'w5810_best_fp16.onnx' }],
     unavailable: 'Use Advanced to import the pinned upstream FP16 file. Sieve Auto also requires QUInt8.' },
 } satisfies Record<string, InstallableModel>;
