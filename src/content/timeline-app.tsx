@@ -44,8 +44,6 @@ import {
 } from './page-bridge';
 import './timeline.css';
 
-const TOGGLE_ID = 'x-algorithm-filter-toggle';
-const STATUS_PILL_ID = 'x-algorithm-status-pill';
 const ARTICLE = '[data-testid="tweet"]';
 const COLUMN = ':is([data-testid="primaryColumn"], main, [role="main"])';
 const AD_WIDGET = '[data-testid="trend"], [data-testid="eventHero"], [data-testid="UserCell"]';
@@ -192,9 +190,7 @@ let lastSwPrefsRev = -1;
 let lastScrollAt = 0;
 
 let networkBlockedCount = 0;
-let domHiddenCount = 0;
 let strictStatus: StrictBufferStatus = { readyCount: 0, pendingCount: 0, pausedCursor: false };
-let showedReloadHintForNetworkFilter = false;
 let fallbackActive = false;
 let rateLimitedUntil = 0;
 let schedulerStats: SchedulerStatusInfo | null = null;
@@ -204,13 +200,6 @@ let fastFrameStreak = 0;
 
 function isAdaptiveOverloaded(now = Date.now()): boolean {
   return adaptiveDegradedUntil > now;
-}
-
-function formatPauseRemaining(until: number): string {
-  const sec = Math.max(1, Math.ceil((until - Date.now()) / 1000));
-  if (sec < 60) return `${sec}s`;
-  const min = Math.ceil(sec / 60);
-  return `${min}m`;
 }
 
 function isLookupPaused(now = Date.now()): boolean {
@@ -623,13 +612,13 @@ function applyDecision(article: HTMLElement, verdict: Decision): void {
   if (verdict.collapseReason && !previous?.matches('.xa-reveal')) {
     const reveal = document.createElement('button');
     reveal.type = 'button';
-    reveal.className = 'xa-filter-toggle xa-reveal';
+    reveal.className = 'xa-reveal';
     reveal.textContent = 'Show post · ' + reason;
     reveal.addEventListener('click', () => {
       if (identityOf(article)?.id !== verdict.id || reveal.nextElementSibling !== article) return;
       restoreArticle(article);
       article.setAttribute('data-xa-user-revealed', '1');
-      updateStatusControls();
+      updateFilterDiagnostics();
     });
     article.before(reveal);
   }
@@ -722,103 +711,10 @@ function observeViewportPriority(article: HTMLElement, authors: Array<{ handle: 
   viewportObserver.observe(article);
 }
 
-function updateStatusControls(): void {
-  domHiddenCount = document.querySelectorAll(ARTICLE + '[' + HIDDEN_ATTR + ']').length;
+function updateFilterDiagnostics(): void {
   if (diagnostics.enabled) {
     diagnostics.domHidden = domHiddenPostIds.size;
     diagnostics.cacheSize = l1Cache.size;
-  }
-  const totalHidden = networkBlockedCount + domHiddenCount;
-  const toggle = document.getElementById(TOGGLE_ID);
-  if (toggle) {
-    const accessibleLabel = enabled
-      ? 'X Algorithm is on. ' + totalHidden + ' posts hidden from your feed. Click to turn off.'
-      : 'X Algorithm is off. Click to turn on feed filtering.';
-    if (toggle.getAttribute('aria-label') !== accessibleLabel) toggle.setAttribute('aria-label', accessibleLabel);
-    const label = toggle.querySelector<HTMLElement>('.xa-filter-label');
-    const text = enabled ? (totalHidden ? 'On · ' + totalHidden + ' hidden' : 'On') : 'Off';
-    if (label && label.textContent !== text) label.textContent = text;
-    toggle.classList.toggle('is-on', enabled);
-  }
-
-  let pill = document.getElementById(STATUS_PILL_ID) as HTMLButtonElement | null;
-  let pillText = '';
-  let onPillClick: (() => void) | null = null;
-  const now = Date.now();
-  const rlActive = rateLimitedUntil > now || Boolean(schedulerStats?.rateLimited && (schedulerStats.backoffUntil || 0) > now);
-  const effectiveRlUntil = Math.max(rateLimitedUntil, schedulerStats?.backoffUntil || 0);
-  const budgetActive = !rlActive && Boolean(schedulerStats?.budgetPaused && (schedulerStats.pausedUntil || 0) > now);
-  const nativeActive = !rlActive && !budgetActive && Boolean(schedulerStats?.nativePaused);
-
-  if (!enabled && showedReloadHintForNetworkFilter && networkBlockedCount > 0) {
-    pillText = `Reload feed to restore ${networkBlockedCount} pre-filtered`;
-    onPillClick = () => {
-      showedReloadHintForNetworkFilter = false;
-      networkBlockedCount = 0;
-      window.location.reload();
-    };
-  } else if (enabled && prefs?.country.filteringMode === 'strict') {
-    if (strictStatus.readyCount > 0) {
-      pillText = `${strictStatus.readyCount} verified ready · Refresh`;
-      onPillClick = () => window.location.reload();
-    } else if (rlActive) {
-      pillText = `Strict: paused (rate limit · ${formatPauseRemaining(effectiveRlUntil)})`;
-      onPillClick = () => {
-        if (prefs) {
-          void sendBg('xalg:update_preferences', {
-            ...prefs,
-            country: { ...prefs.country, filteringMode: 'smooth' },
-          });
-        }
-      };
-    } else if (budgetActive && schedulerStats?.pausedUntil) {
-      pillText = `Strict: paced (budget · ${formatPauseRemaining(schedulerStats.pausedUntil)})`;
-      onPillClick = () => {
-        if (prefs) {
-          void sendBg('xalg:update_preferences', {
-            ...prefs,
-            country: { ...prefs.country, filteringMode: 'smooth' },
-          });
-        }
-      };
-    } else if (strictStatus.pausedCursor || strictStatus.pendingCount > 0) {
-      pillText = nativeActive
-        ? 'Strict: paused for native About check'
-        : `Strict: verifying ${strictStatus.pendingCount || 'authors'}…`;
-      onPillClick = () => {
-        if (prefs) {
-          void sendBg('xalg:update_preferences', {
-            ...prefs,
-            country: { ...prefs.country, filteringMode: 'smooth' },
-          });
-        }
-      };
-    }
-  } else if (enabled && prefs?.country.lookupPlatformMetadata && hasLocationExclusions(prefs.country)) {
-    if (rlActive) {
-      pillText = `Country check paused · rate limit (${formatPauseRemaining(effectiveRlUntil)})`;
-    } else if (budgetActive && schedulerStats?.pausedUntil) {
-      pillText = `Country check paced · budget (${formatPauseRemaining(schedulerStats.pausedUntil)})`;
-    } else if (nativeActive) {
-      pillText = 'Country check yielded to About check';
-    }
-  }
-
-  if (!pillText) {
-    if (pill) pill.remove();
-    return;
-  }
-
-  if (!pill && toggle) {
-    pill = document.createElement('button');
-    pill.id = STATUS_PILL_ID;
-    pill.type = 'button';
-    pill.className = 'xa-status-pill';
-    toggle.insertAdjacentElement('afterend', pill);
-  }
-  if (pill) {
-    if (pill.textContent !== pillText) pill.textContent = pillText;
-    pill.onclick = onPillClick;
   }
 }
 
@@ -908,7 +804,7 @@ async function flushContentPending(): Promise<void> {
         aiCandidates.push(state.post);
       }
     }
-    updateStatusControls();
+    updateFilterDiagnostics();
     if (prefs?.filters.hideAiGeneratedContent && aiCandidates.length) {
       checkAiContent(batch, aiCandidates, applies);
     }
@@ -1022,7 +918,7 @@ function drainAiContent(preferred?: keyof typeof aiPending): void {
         }));
       }
     }
-    updateStatusControls();
+    updateFilterDiagnostics();
   }).finally(() => {
     aiInFlight.delete(detector);
     const recentlyScrolling = lastScrollAt > 0 && Date.now() - lastScrollAt < 2000;
@@ -1091,7 +987,7 @@ function enqueueUnknownAuthors(
           if (item.priority !== 'stale') l1Cache.clearPending(item.handle);
         }
       }
-      updateStatusControls();
+      updateFilterDiagnostics();
     }
   });
 }
@@ -1378,7 +1274,7 @@ function unhideAll(): void {
   document
     .querySelectorAll<HTMLElement>(ARTICLE + '[' + HIDDEN_ATTR + '], ' + ARTICLE + '[data-xa-user-revealed]')
     .forEach(restoreArticle);
-  updateStatusControls();
+  updateFilterDiagnostics();
 }
 
 const mediaGrid = createMediaGridController(PAGE_SESSION_ID, () => enabled && isSearchMediaGrid(location), () => diagnostics.enabled);
@@ -1450,40 +1346,6 @@ function syncTheme(): void {
   document.documentElement.setAttribute('data-xa-theme', theme);
 }
 
-function ensureToggle(): void {
-  if (document.getElementById(TOGGLE_ID)) return;
-  const tabList = Array.from(document.querySelectorAll<HTMLElement>('[role="tablist"]')).find(
-    (list) => list.querySelectorAll('[role="tab"]').length >= 2,
-  );
-  if (!tabList || !/^\/home\/?$/i.test(window.location.pathname)) return;
-
-  const toggle = document.createElement('button');
-  toggle.id = TOGGLE_ID;
-  const version = chrome.runtime.getManifest?.().version;
-  if (version) {
-    toggle.dataset.xaVersion = version;
-    toggle.title = 'X Algorithm ' + version;
-  }
-  toggle.type = 'button';
-  toggle.className = 'xa-filter-toggle';
-  toggle.innerHTML = `<span class="xa-filter-dot"></span><span class="xa-filter-label"></span>`;
-  toggle.addEventListener('click', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    void setEnabled(!enabled);
-  });
-  tabList.insertAdjacentElement('afterend', toggle);
-  updateStatusControls();
-}
-
-async function setEnabled(next: boolean): Promise<void> {
-  if (!prefs || enabled === next) return;
-  const result = await sendBg<{ ok: boolean }>('xalg:set_filter_enabled', { enabled: next });
-  if (result.ok && prefs.filterEnabled !== next) {
-    applyPreferences({ ...prefs, filterEnabled: next });
-  }
-}
-
 function isFeedRoute(): boolean {
   const path = window.location.pathname.toLowerCase();
   if (/^\/(?:home|search|explore|i\/lists\/\d+)(?:\/|$)/.test(path)) return true;
@@ -1516,10 +1378,7 @@ function applyPreferences(next: UserPreferences): void {
   if (wasEnabled && !enabled) {
     lookupGeneration++;
     void sendBg('xalg:cancel_tab_lookups', { generation: lookupGeneration, sessionEpoch: PAGE_SESSION_ID });
-    showedReloadHintForNetworkFilter = networkBlockedCount > 0;
     strictStatus = { readyCount: 0, pendingCount: 0, pausedCursor: false };
-  } else if (!wasEnabled && enabled) {
-    showedReloadHintForNetworkFilter = false;
   }
 
   sendConfigUpdateToPage(filterConfig, Boolean(next.engine?.diagnosticsEnabled));
@@ -1543,7 +1402,7 @@ function applyPreferences(next: UserPreferences): void {
       refreshCards();
     }
   }
-  updateStatusControls();
+  updateFilterDiagnostics();
 }
 
 function scheduleScan(): void {
@@ -1609,7 +1468,6 @@ function scheduleScan(): void {
     mediaGrid.schedule();
     // Phase 2: Batched DOM Write pass (zero layout reads after mutations)
     for (const write of pendingWrites) write();
-    ensureToggle();
     if (enabled && prefs?.freezeTimeline && evaluatedCards.length) {
       applyFreeze(evaluatedCards);
     }
@@ -1641,7 +1499,7 @@ function scheduleScan(): void {
     if (contentPending.size) scheduleContentFlush(activeOverload ? 220 : 40);
     if (enabled && dirtyCards.size > 0) scheduleScan();
 
-    updateStatusControls();
+    updateFilterDiagnostics();
     if (diagnostics.enabled) diagnostics.recordDomBatch(frameElapsedMs);
   });
 }
@@ -1709,7 +1567,7 @@ function handleL1Updates(tuples: CompactL1Tuple[], incomingRev?: number): void {
   for (const write of pendingWrites) write();
   if (toLookup.length) enqueueUnknownAuthors(toLookup);
   if (contentPending.size) scheduleContentFlush(40);
-  updateStatusControls();
+  updateFilterDiagnostics();
 }
 
 function handleL0Sync(pairs: Array<[string, string]>, meta?: L0SyncMeta): void {
@@ -1739,7 +1597,7 @@ function handleL0Sync(pairs: Array<[string, string]>, meta?: L0SyncMeta): void {
 function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
   if (payload.preBlocked?.length) {
     networkBlockedCount += payload.preBlocked.length;
-    updateStatusControls();
+    updateFilterDiagnostics();
   }
   if (payload.fallbackNeeded) {
     fallbackActive = true;
@@ -1882,7 +1740,7 @@ registerBridgeCallbacks({
     const wasPaused = isLookupPaused();
     rateLimitedUntil = Math.max(0, until);
     if (stats) schedulerStats = stats;
-    updateStatusControls();
+    updateFilterDiagnostics();
     if (!wasPaused && isLookupPaused() && enabled && onFeed && prefs && neuralAiEnabled(prefs.filters)) {
       let anyWoken = false;
       for (const card of visibleTimelineArticles()) {
@@ -1896,7 +1754,7 @@ registerBridgeCallbacks({
   },
   onStrictBufferStatus: (status) => {
     strictStatus = status;
-    updateStatusControls();
+    updateFilterDiagnostics();
   },
   onTimelineFallback: () => {
     fallbackActive = true;
@@ -2134,7 +1992,8 @@ function attachTimelineObserver(): void {
       dirtyCards.add(card);
     }
 
-    if (changed.size || tabSwitched || (!document.getElementById(TOGGLE_ID) && isFeedRoute())) {
+    if (changed.size || tabSwitched || isFeedRoute() !== onFeed ||
+        (onFeed && location.pathname + location.search !== feedRoute)) {
       scheduleScan();
     }
   });
@@ -2216,6 +2075,18 @@ function bootstrap(): void {
 
   let collecting: ReturnType<typeof collectExtraSources> | null = null;
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+    if (message?.type === 'xalg:get_timeline_status') {
+      reply({
+        ok: true,
+        onFeed,
+        domHidden: document.querySelectorAll(ARTICLE + '[' + HIDDEN_ATTR + ']').length,
+        preFiltered: networkBlockedCount,
+        strict: strictStatus,
+        rateLimitedUntil,
+        scheduler: schedulerStats,
+      });
+      return;
+    }
     if (message?.type === 'xalg:content_feedback_updated') {
       cancelAiContent();
       for (const article of visibleTimelineArticles()) {
@@ -2254,6 +2125,8 @@ function bootstrap(): void {
     return true;
   });
 
+  document.getElementById('x-algorithm-filter-toggle')?.remove();
+  document.getElementById('x-algorithm-status-pill')?.remove();
   attachTimelineObserver();
   scheduleScan();
 }

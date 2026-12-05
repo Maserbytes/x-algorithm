@@ -20,6 +20,7 @@ import { hasStoredWeight, installWeight, MODERN_TEXT_FILES, POTION_FILES, remove
 import { describeAiTiming, selectedAiImageModel, selectedAiTextModel, type AiBatchTiming, type AiImageModel, type SieveBackendStatus } from '../ml/ai-content';
 import { sieveFallbackText } from '../ml/sieve/capabilities';
 import { ORGANIC_PROMOTIONS, promotionEnabled, setNativeAds } from '../filters/promotion';
+import { formatCountryCheckStatus, type LookupStatus, type TimelineStatus } from './feed-status';
 import './popup.css';
 
 type SectionId = 'feed' | 'countries' | 'filters' | 'blocked' | 'ranking' | 'advanced';
@@ -144,6 +145,8 @@ function PopupApp() {
   const [modernReady, setModernReady] = useState(false);
   const [modernBusy, setModernBusy] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
+  const [tabFeed, setTabFeed] = useState<{ tabId: number; status: TimelineStatus } | null>(null);
+  const [lookupStatus, setLookupStatus] = useState<LookupStatus | null>(null);
 
   const loadContentReview = async () => {
     const res = await sendBg<{ ok: boolean; items?: ReviewItem[] }>('xalg:get_content_review');
@@ -215,6 +218,7 @@ function PopupApp() {
       setPrefs(res.prefs);
       setPresets(res.presets || []);
       setPoolCount(res.poolCount || 0);
+      if (res.analytics) setAnalytics(res.analytics);
       const theme =
         res.prefs.themeOverride === 'auto'
           ? window.matchMedia('(prefers-color-scheme: light)').matches
@@ -257,6 +261,37 @@ function PopupApp() {
     const timer = window.setInterval(refresh, 2000);
     return () => { active = false; clearInterval(timer); };
   }, [section, prefs?.filters.hideAiGeneratedContent]);
+
+  useEffect(() => {
+    if (section !== 'feed' && section !== 'countries') return;
+    let active = true;
+    let busy = false;
+    const refresh = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        let status: TimelineStatus | null = null;
+        if (tab?.id !== undefined && /^https:\/\/(?:x|twitter)\.com\//i.test(tab.url ?? '')) {
+          status = await chrome.tabs.sendMessage(tab.id, { type: 'xalg:get_timeline_status' })
+            .catch(() => null) as TimelineStatus | null;
+        }
+        if (!active) return;
+        setTabFeed(status?.ok && tab?.id !== undefined ? { tabId: tab.id, status } : null);
+        if (status?.ok) setLookupStatus(status);
+        else {
+          const fallback = await sendBg<LookupStatus & { ok: boolean }>('xalg:get_sw_diagnostics');
+          if (active && fallback.ok) setLookupStatus(fallback);
+        }
+      } finally {
+        busy = false;
+      }
+    };
+    const check = () => void refresh().catch(() => {});
+    check();
+    const timer = window.setInterval(check, 2000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [section]);
 
   const commit = async (next: UserPreferences, note = '') => {
     setPrefs(next);
@@ -497,6 +532,19 @@ function PopupApp() {
             >
               Bring back timeline before refresh
             </button>
+            {tabFeed?.status.onFeed && (
+              <p class="xa-note" aria-label="Hidden on this X tab">
+                Hidden on this X tab: {tabFeed.status.domHidden + tabFeed.status.preFiltered}
+              </p>
+            )}
+            {tabFeed && ((!prefs.filterEnabled && tabFeed.status.preFiltered > 0) ||
+              (prefs.filterEnabled && prefs.country.filteringMode === 'strict' && tabFeed.status.strict.readyCount > 0)) && (
+              <button type="button" class="xa-action" onClick={() => void chrome.tabs.reload(tabFeed.tabId)
+                .catch(() => setStatus('Could not reload the X tab'))}>
+                {!prefs.filterEnabled ? 'Reload feed to restore pre-filtered posts' : 'Refresh feed to show verified posts'}
+              </button>
+            )}
+            <p class="xa-note">Country checks: {formatCountryCheckStatus(prefs, lookupStatus, tabFeed?.status.strict)}</p>
             <div class="xa-stats">
               <div><b>{analytics?.totalAnalyzed ?? '-'}</b><span>Analyzed</span></div>
               <div><b>{analytics?.totalRecommended ?? '-'}</b><span>Kept</span></div>
@@ -514,6 +562,7 @@ function PopupApp() {
 
         {section === 'countries' ? (
           <div class="xa-section">
+            <p class="xa-note">Country checks: {formatCountryCheckStatus(prefs, lookupStatus, tabFeed?.status.strict)}</p>
             <div class="xa-subhead">Block whole regions</div>
             <div class="xa-grid">
               {MACRO_REGIONS.map((region) => (

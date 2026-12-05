@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { launchExtensionHarness, type FixtureTweetSpec, type TimelinePageBatch } from './x-harness.ts';
 import { runContentScenarios } from './content-suite.ts';
+import { formatCountryCheckStatus } from '../../src/popup/feed-status.ts';
 
 const DIST_DIR = path.resolve(import.meta.dirname, '../../dist');
 
@@ -207,12 +208,14 @@ await runTest('3. Strict mode withholds unknown batch without pagination loop + 
       rendered: (window as any).__xMockStats.renderedIds.length,
       requests: (window as any).__xMockStats.timelineRequests,
       loops: (window as any).__xMockStats.loadingLoops,
-      pill: document.getElementById('x-algorithm-status-pill')?.textContent || '',
+      controls: document.querySelectorAll('#x-algorithm-filter-toggle, #x-algorithm-status-pill').length,
     }));
     assert.equal(state.rendered, 0, 'Unverified posts must not visibly render in Strict mode');
     assert.equal(state.requests, 1, 'Strict mode must pause Bottom cursor on empty batch instead of looping');
     assert.equal(state.loops, 0);
-    assert.ok(state.pill.includes('Strict') || state.pill.includes('verified'), `Expected strict status pill, got "${state.pill}"`);
+    assert.equal(state.controls, 0);
+    const status = await h.getTimelineStatus();
+    assert.ok(status?.strict.pausedCursor || status?.strict.pendingCount || status?.strict.readyCount);
   } finally {
     await h.cleanup();
   }
@@ -333,15 +336,16 @@ await runTest('5. Multi-tab shared lookups + pref switch without refetch + On/Of
     );
     assert.equal(h.aboutCallLog.length, callsBeforePrefChange, 'Pref change must recompute from cached metadata without refetching');
 
-    // Toggle Off via page pill -> restores DOM-hidden 9301 and shows reload hint for network-blocked 9302
-    await h.page.click('#x-algorithm-filter-toggle');
+    // Turning filtering off restores DOM-hidden posts and keeps the reload count for the popup.
+    await h.sendExtMessage('xalg:set_filter_enabled', { enabled: false });
     await h.page.waitForTimeout(150);
     const afterOff = await h.page.evaluate(() => ({
       hiddenCount: document.querySelectorAll('article[data-xa-hidden]').length,
-      pill: document.getElementById('x-algorithm-status-pill')?.textContent || '',
+      controls: document.querySelectorAll('#x-algorithm-filter-toggle, #x-algorithm-status-pill').length,
     }));
     assert.equal(afterOff.hiddenCount, 0);
-    assert.ok(afterOff.pill.includes('Reload feed'), `Expected reload restore prompt, got "${afterOff.pill}"`);
+    assert.equal(afterOff.controls, 0);
+    assert.ok((await h.getTimelineStatus())?.preFiltered > 0, 'Popup should still offer reload to restore pre-filtered posts');
     await tab2.close();
   } finally {
     await h.cleanup();
@@ -491,7 +495,6 @@ await runTest('7. Sustained deep scroll after reload, L2 IDB fallback after L1 c
           deepColdPresent: Boolean(el),
           deepColdAttr: el?.getAttribute('data-xa-hidden') ?? null,
           diag: (window as any).__xAlgorithmDiagnostics?.snapshot?.() ?? null,
-          pill: document.getElementById('x-algorithm-status-pill')?.textContent ?? null,
         };
       });
       const swDiag = await h.sendExtMessage('xalg:get_sw_diagnostics');
@@ -600,17 +603,17 @@ await runTest('9. Strict mode withheld feed shows honest rate-limit notice on 42
       country: { excludedCodes: ['IN'], filteringMode: 'strict', requireConfirmedLocation: true },
     });
     await h.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
-    await h.page.waitForFunction(
-      () => (document.getElementById('x-algorithm-status-pill')?.textContent || '').includes('rate limit'),
-      null,
-      { timeout: 8000 },
-    );
-    const state = await h.page.evaluate(() => ({
-      rendered: (window as any).__xMockStats.renderedIds.length,
-      pill: document.getElementById('x-algorithm-status-pill')?.textContent || '',
-    }));
-    assert.equal(state.rendered, 0, 'Strict mode must never render unverified posts on 429');
-    assert.ok(state.pill.includes('Strict: paused (rate limit'), `Expected strict rate-limit indicator, got "${state.pill}"`);
+    const deadline = Date.now() + 8000;
+    let status = await h.getTimelineStatus();
+    while ((status?.rateLimitedUntil ?? 0) <= Date.now() && Date.now() < deadline) {
+      await h.page.waitForTimeout(200);
+      status = await h.getTimelineStatus();
+    }
+    assert.ok(status?.rateLimitedUntil > Date.now(), 'Popup receives the country rate-limit cooldown');
+    const { prefs } = await h.sendExtMessage('xalg:get_popup_state');
+    assert.match(formatCountryCheckStatus(prefs, status, status.strict), /Strict: Paused by rate limit/);
+    const rendered = await h.page.evaluate(() => (window as any).__xMockStats.renderedIds.length);
+    assert.equal(rendered, 0, 'Strict mode must never render unverified posts on 429');
     assert.equal(h.aboutCallLog.length, 1, 'Circuit breaker must halt after first 429 with zero retry storm');
   } finally {
     await h.cleanup();

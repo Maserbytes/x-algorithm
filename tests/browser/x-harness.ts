@@ -697,6 +697,7 @@ export async function launchExtensionHarness(
   setPreferences: (prefsPatch: Record<string, unknown>) => Promise<void>;
   seedGeoCache: (records: any[]) => Promise<void>;
   sendExtMessage: (type: string, payload?: unknown) => Promise<any>;
+  getTimelineStatus: () => Promise<any>;
   stopServiceWorkers: () => Promise<void>;
   cleanup: () => Promise<void>;
 }> {
@@ -867,6 +868,21 @@ export async function launchExtensionHarness(
     return res;
   };
 
+  const getTimelineStatus = async () => {
+    if (!extensionId) return null;
+    const extPage = await context.newPage();
+    try {
+      await extPage.goto(`chrome-extension://${extensionId}/popup.html`);
+      return await extPage.evaluate(async (url) => {
+        const [tab] = (await chrome.tabs.query({})).filter((tab) => tab.url === url);
+        if (tab?.id === undefined) return null;
+        return await chrome.tabs.sendMessage(tab.id, { type: 'xalg:get_timeline_status' }).catch(() => null);
+      }, page.url());
+    } finally {
+      await extPage.close();
+    }
+  };
+
   const setPreferences = async (prefsPatch: Record<string, unknown>) => {
     if (!extensionId) return;
     const extPage = await context.newPage();
@@ -939,6 +955,7 @@ export async function launchExtensionHarness(
     setPreferences,
     seedGeoCache,
     sendExtMessage,
+    getTimelineStatus,
     stopServiceWorkers,
     cleanup,
   };

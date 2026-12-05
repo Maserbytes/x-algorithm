@@ -510,7 +510,7 @@ await runStressTest('S3. Concurrent native AboutAccountQuery during active backg
     assert.ok(swMid.otherRateLimitEvents >= 1);
 
     // Disable extension via toggle -> remaining queued lookups halt completely across full pacing interval
-    await h.page.click('#x-algorithm-filter-toggle');
+    await h.sendExtMessage('xalg:set_filter_enabled', { enabled: false });
     await h.page.waitForTimeout(200);
     const callsAfterDisable = h.aboutCallLog.length;
     await h.page.waitForTimeout(2800);

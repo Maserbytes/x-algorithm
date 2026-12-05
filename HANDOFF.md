@@ -4,6 +4,12 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Popup-only timeline controls
+
+Removed the injected On/Off counter and status pill from X; kept the popup's feed toggle, overall Hidden statistic, current-tab hidden count, and location status on Feed and Countries. The popup still offers reload when disabling filtering leaves pre-filtered posts to recover or Strict has verified posts ready. Location scheduling, filtering and neural inference behavior were not changed. In-place reveal buttons are unchanged.
+
+Verified typecheck, 13 targeted unit/DOM tests, and three Chromium fixture scenarios (Strict withholding, restoring on disable, and rate-limit pause). Both 44-file package contracts passed; development ZIPs are suffixed popup-ui. Updated the existing unpacked Chrome extension in place and verified the signed-in For You timeline, popup country status and hidden counts, and the existing Sieve model's stored hash. Physical Edge Android runtime was not checked.
+
 ### Signed-in follow-up for 538eef4
 
 The corrected build loaded under the original extension identity and remained installed and enabled for manual testing. No preferences, model imports or account settings were changed. The installed Sieve QUInt8 file still verified in the popup.

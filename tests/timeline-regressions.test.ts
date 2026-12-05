@@ -99,7 +99,12 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
     articles.join('') +
     '</div>';
 
+  // A page reinjected after upgrade must not retain either old control slot.
+  const tabList = document.querySelector('[role="tablist"]')!;
+  tabList.insertAdjacentHTML('afterend', '<button id="x-algorithm-filter-toggle"></button><button id="x-algorithm-status-pill"></button>');
   await import('../src/content/timeline-app');
+  expect(tabList.nextElementSibling).toBeNull();
+  expect(document.querySelector('#x-algorithm-filter-toggle, #x-algorithm-status-pill')).toBeNull();
 
   // All 45 allowed cards drain across frames without waiting on geo lookups
   await vi.waitFor(() => expect(seenContentIds.size).toBe(45), { timeout: 7000 });
@@ -368,7 +373,11 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
   expect(document.querySelectorAll('article[data-xa-hidden]')).toHaveLength(0);
   expect(latePost.hasAttribute('data-xa-frozen')).toBe(false);
   expect(getComputedStyle(paid).display).not.toBe('none');
-  expect(document.getElementById('x-algorithm-status-pill')?.textContent).toContain('Reload feed');
+  expect(document.querySelector('#x-algorithm-filter-toggle, #x-algorithm-status-pill')).toBeNull();
+  let snapshot: unknown;
+  messages.forEach((listener) => (listener as Function)({ type: 'xalg:get_timeline_status' }, {},
+    (value: unknown) => { snapshot = value; }));
+  expect(snapshot).toMatchObject({ ok: true, onFeed: true, domHidden: 0, preFiltered: 1 });
 
   vi.unstubAllGlobals();
 }, 20000);
