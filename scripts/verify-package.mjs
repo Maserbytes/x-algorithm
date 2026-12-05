@@ -1,6 +1,7 @@
 // Inspect built, unpacked artifacts before producing either release ZIP. This
 // checks the package contract only; it is not a browser installation test.
 import assert from 'node:assert/strict';
+import { bundleManifest, MODEL_NOTICES, MODEL_PATH, verifyBundledBytes } from './bundle-modernbert.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,6 +52,7 @@ export function verifyBuiltVariant(dir, isAndroid) {
   for (const item of manifest.web_accessible_resources ?? []) {
     assert.deepEqual([...item.matches].sort(), HOSTS, 'Unexpected public resource scope');
     for (const file of item.resources ?? []) {
+      assert.ok(!file.startsWith('bundled-models/') && file !== '*', 'Bundled models must stay private to the extension');
       if (file.endsWith('/*')) {
         const resourcePrefix = file.slice(0, -1);
         assert.ok([...files].some((entry) => entry.startsWith(resourcePrefix)), 'Empty public resource pattern: ' + file);
@@ -60,7 +62,28 @@ export function verifyBuiltVariant(dir, isAndroid) {
   assert.ok([...files].some((file) => /^assets\/gpu-[\w-]+\.js$/.test(file)), 'Missing Sieve WebGPU worker chunk');
   assert.ok([...files].some((file) => /^assets\/sieve-check-photo-[\w-]+\.jpg$/.test(file)), 'Missing Sieve photo probe');
   for (const file of refs) assert.ok(files.has(file), 'Missing referenced artifact: ' + file);
-  for (const file of files) assert.ok(!NO_WEIGHT_FILE.test(file), 'Unexpected packaged model weights: ' + file);
+  const bundledFiles = new Set();
+  if (!isAndroid) {
+    for (const [name, spec] of Object.entries(bundleManifest.files)) {
+      const file = MODEL_PATH + '/' + name;
+      assert.ok(files.has(file), 'Missing bundled ModernBERT file: ' + file);
+      assert.ok(verifyBundledBytes(fs.readFileSync(path.join(dir, file)), spec), 'Invalid bundled ModernBERT file: ' + file);
+      bundledFiles.add(file);
+    }
+    const bundleJson = MODEL_PATH + '/bundle.json';
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, bundleJson), 'utf8')), bundleManifest);
+    bundledFiles.add(bundleJson);
+    for (const name of MODEL_NOTICES) {
+      const file = MODEL_PATH + '/' + name;
+      assert.ok(files.has(file) && fs.statSync(path.join(dir, file)).size > 0, 'Missing model notice: ' + file);
+      bundledFiles.add(file);
+    }
+  }
+  for (const file of files) {
+    if (file.startsWith('bundled-models/') || NO_WEIGHT_FILE.test(file)) {
+      assert.ok(bundledFiles.has(file), 'Unexpected packaged model artifact: ' + file);
+    }
+  }
   return { fileCount: files.size, scripts: (manifest.content_scripts ?? []).flatMap((script) => [...(script.js ?? []), ...(script.css ?? [])]) };
 }
 

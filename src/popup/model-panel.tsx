@@ -89,6 +89,7 @@ export function ModelPanel({ prefs, commit, advanced }: {
       <p class="xa-row-desc">
         {download ? (download.cancelling ? 'Cancelling…' : `Downloading or verifying · ${mb(download.received)} / ${mb(download.total)}`)
           : !state ? 'Checking storage…'
+          : state.bundled ? 'Included with FeedSculpt · ready offline'
           : state.installed ? `Installed · ${mb(state.stored)} on this device`
           : available ? `Not installed · ${mb(state.remaining)} download`
           : `Unavailable for download · ${mb(state.total)}`}
@@ -104,14 +105,14 @@ export function ModelPanel({ prefs, commit, advanced }: {
             </button> : null}
         {state?.installed && !selected &&
           <button class="xa-action xa-action-small" type="button" onClick={choose} disabled={busy || (id === 'sieve-fp16' && !models?.sieve?.installed)}>Use model</button>}
-        {!download && state?.installed && <button class="xa-action xa-action-small" type="button" disabled={busy || running}
+        {!download && state?.installed && !state.bundled && <button class="xa-action xa-action-small" type="button" disabled={busy || running}
           onClick={() => void command('remove', id)}>Remove</button>}
       </div>
     </article>;
   };
   return <section aria-label="AI models" class="xa-model-panel">
     <h2 class="xa-subhead">AI models</h2>
-    <p class="xa-note">Models download only when you choose Install. Inference stays on this device.</p>
+    <p class="xa-note">Optional models download only when you choose Install. Inference stays on this device.</p>
     {models && Object.values(models).some((state) => state?.download) && <p class="xa-note">You can close this popup while your model downloads.</p>}
     {models && <p class="xa-note">Detector files on this device: {mb(Object.values(models).reduce((n, state) => n + (state?.stored ?? 0), 0))}.</p>}
     <p class="xa-note">Selected: <strong>{selectedTextLabel}</strong> for text · <strong>{selectedImageLabel}</strong> for images.</p>
@@ -128,7 +129,7 @@ export function ModelPanel({ prefs, commit, advanced }: {
       <summary class="xa-subhead">Advanced models</summary>
       {row('tmr')}{row('tamarillo')}
       <h3 class="xa-subhead">Manual import and diagnostics</h3>
-      {ids.map((id) => <label class="xa-select-row xa-model-file" key={id}>
+      {ids.filter((id) => !models?.[id]?.bundled).map((id) => <label class="xa-select-row xa-model-file" key={id}>
         Import {catalog[id].label}
         <input type="file" multiple={catalog[id].files.length > 1} accept=".onnx,.json" disabled={busy || running}
           onChange={(event) => {

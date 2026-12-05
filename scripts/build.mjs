@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { bundleModernBert } from './bundle-modernbert.mjs';
 import path from 'node:path';
 import { build } from 'vite';
 import preact from '@preact/preset-vite';
@@ -145,6 +146,9 @@ async function runBuild() {
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   manifest.permissions = (manifest.permissions || []).filter((p) => p !== 'offscreen');
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+  // The Android fallback build has no browser offscreen inference API.
+  await bundleModernBert(root, distDir);
 
   console.log('Build complete: dist/ (Chrome & Edge Desktop) and dist-edge-android/ (Edge on Android)');
 }

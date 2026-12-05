@@ -1,3 +1,4 @@
+import { hasBundledModernBert } from '../ml/bundled-modernbert';
 import { modelCommand, modelInstalled, type ModelCommand } from '../ml/model-manager';
 import { matchMediaTile, type MediaTileIdentity } from '../ml/search-media';
 import { currentCountryAuditLocation, enrichCountryAuditRecord } from '../geo/blocked-log-utils';
@@ -566,7 +567,10 @@ if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
 }
 
 async function getPrefs(): Promise<UserPreferences> {
-  if (!prefsCache) prefsCache = await loadPreferences();
+  if (!prefsCache) {
+    const loaded = await loadPreferences(await hasBundledModernBert());
+    prefsCache ??= loaded;
+  }
   return prefsCache;
 }
 

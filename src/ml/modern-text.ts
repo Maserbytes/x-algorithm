@@ -1,6 +1,6 @@
 import { Tokenizer } from '@huggingface/tokenizers';
 import { env, InferenceSession, Tensor } from 'onnxruntime-web/wasm';
-import { MODERN_TEXT, MODERN_TEXT_TOKENIZER, MODERN_TEXT_TOKENIZER_CONFIG, readWeight } from './model-store';
+import { readModernBertFile } from './bundled-modernbert';
 
 const tokenLimit = 512;
 const clsId = 50281;
@@ -29,11 +29,11 @@ export function modernTextProbability(logits: ArrayLike<number>) {
 
 export async function loadModernTextDetector(wasmBaseUrl?: string) {
   const decoder = new TextDecoder();
-  const json = async (asset: typeof MODERN_TEXT_TOKENIZER) => JSON.parse(decoder.decode(await readWeight(asset)));
-  const tokenizer = modernTextTokenizer(await json(MODERN_TEXT_TOKENIZER), await json(MODERN_TEXT_TOKENIZER_CONFIG));
+  const json = async (file: 'tokenizer.json' | 'tokenizer_config.json') => JSON.parse(decoder.decode(await readModernBertFile(file)));
+  const tokenizer = modernTextTokenizer(await json('tokenizer.json'), await json('tokenizer_config.json'));
   env.wasm.numThreads = 1;
   if (wasmBaseUrl) env.wasm.wasmPaths = wasmBaseUrl;
-  const session = await InferenceSession.create(await readWeight(MODERN_TEXT), { executionProviders: ['wasm'] });
+  const session = await InferenceSession.create(await readModernBertFile('model_quantized.onnx'), { executionProviders: ['wasm'] });
   if (session.inputNames.length !== 2 || !session.inputNames.includes('input_ids') ||
       !session.inputNames.includes('attention_mask') || session.outputNames.join() !== 'logits' ||
       !session.inputMetadata.every((input) => input.isTensor && input.type === 'int64' && input.shape.length === 2)) {

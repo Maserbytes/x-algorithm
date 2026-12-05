@@ -23,3 +23,9 @@
 ## Simplified model picker
 
 ModernBERT Q8 is marked Recommended. Existing selections are shown independently of the recommendation. TMR Q8, Tamarillo Image Tiny, and manual tools are in Advanced models, closed by default. Installed Sieve QUInt8 remains available, but no Sieve recommendation or native download is enabled until redistribution rights and a working pinned endpoint are confirmed. Sieve Auto remains an optional GPU upgrade. No installer, weights, model thresholds, or inference code changed.
+
+## Desktop first-install model
+
+Desktop builds now bundle the pinned ModernBERT model and tokenizer bytes unchanged, including Apache-2.0 and Ettin MIT notices. Fresh installations select it without a network download. Upgrades do not change the selected detector or delete manual installs. The Android package keeps its existing disclosure-only behavior because it omits the desktop offscreen inference API, and does not carry unused model weights. Sieve QUInt8 and its FP16 upgrade are not redistributed in either package.
+
+The build verifies SHA-256 before bundling and again before writing ZIPs. If packaging offline, set FEEDSCULPT_MODERNBERT_DIR to a directory holding the four exact files in models/modernbert.json. Otherwise the build retrieves them from the pinned upstream revision. No weights are checked into source control.

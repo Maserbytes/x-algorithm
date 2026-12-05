@@ -1,3 +1,4 @@
+import { hasBundledModernBert } from './bundled-modernbert';
 import { isModelId, MODEL_CATALOG, type InstallableModel, type ModelFile, type ModelId } from './model-catalog';
 import { getStoredWeight, installWeight, removeWeight, verifyWeight } from './model-store';
 
@@ -5,7 +6,7 @@ const transformersCache = 'transformers-cache';
 const stagingCache = 'feedsculpt-model-staging-v1';
 type Download = { id: ModelId; controller: AbortController; received: number; total: number; cancelling: boolean };
 export type ModelStatus = {
-  installed: boolean; stored: number; total: number; remaining: number;
+  installed: boolean; stored: number; total: number; remaining: number; bundled?: boolean;
   error?: string; download?: { received: number; total: number; cancelling: boolean };
 };
 export type ModelSnapshot = Partial<Record<ModelId, ModelStatus>>;
@@ -38,6 +39,7 @@ async function removeFile(file: ModelFile) {
   else await removeWeight(file);
 }
 export async function modelInstalled(id: ModelId) {
+  if (id === 'modernbert' && await hasBundledModernBert()) return true;
   const required = bundle(id).files.filter((file) => !file.optionalForUpgrade);
   return (await Promise.all(required.map(haveFile))).every(Boolean);
 }
@@ -45,6 +47,10 @@ async function snapshot(): Promise<ModelSnapshot> {
   const running = current;
   return Object.fromEntries(await Promise.all((Object.keys(catalog) as ModelId[]).map(async (id) => {
     const files = bundle(id).files;
+    if (id === 'modernbert' && await hasBundledModernBert()) {
+      const total = files.reduce((sum, file) => sum + file.size, 0);
+      return [id, { installed: true, bundled: true, stored: total, total, remaining: 0 }];
+    }
     const blobs = await Promise.all(files.map(fileStored));
     const stored = blobs.reduce((sum, blob) => sum + (blob?.size ?? 0), 0);
     const total = files.reduce((sum, file) => sum + file.size, 0);
@@ -158,6 +164,9 @@ export async function modelCommand(command: ModelCommand, fetcher?: typeof fetch
     return { ok: true };
   }
   if (current) return { ok: false, error: 'Another model download is in progress.' };
+  if (id === 'modernbert' && await hasBundledModernBert()) {
+    return { ok: false, error: 'ModernBERT Q8 is included with this build.' };
+  }
   if (command.action === 'remove') {
     await exclusive(async () => {
       for (const file of bundle(id).files) {

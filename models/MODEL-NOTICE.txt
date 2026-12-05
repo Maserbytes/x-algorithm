@@ -1,0 +1,9 @@
+ModernBERT Q8 text detector: Tamarillo Labs, Apache License 2.0.
+Original unchanged upstream ONNX and tokenizer files:
+https://huggingface.co/Tamarillo/ai-text-forensics-guard-tiny-en/tree/8d8113c4f95f37bc90dbfffab564bba2fc1ed5d4/onnx
+License: Apache-2.0.txt
+
+Based on Ettin Encoder 32M, MIT License.
+Copyright (c) 2025 Johns Hopkins University Center for Language and Speech Processing
+https://huggingface.co/jhu-clsp/ettin-encoder-32m
+License: Ettin-MIT.txt

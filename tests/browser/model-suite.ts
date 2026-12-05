@@ -52,7 +52,7 @@ try {
   h = await launchExtensionHarness(root, setup);
   await h.setPreferences({
     ragebait: { enabled: false },
-    filters: { hideAiGeneratedContent: true, hideGiveaways: false, hideSuspectedAiSpam: false },
+    filters: { hideAiGeneratedContent: true, hideGiveaways: false, hideSuspectedAiSpam: false, aiTextModel: 'legacy' },
   });
   const execute = (detector: string, posts: ReturnType<typeof fixture>[]) =>
     h!.sendExtMessage('xalg:evaluate_ai_content', { detector, posts });
@@ -152,7 +152,7 @@ try {
 // Playwright's offline setting does not always reach the extension's offscreen Worker.
 const cold = await launchExtensionHarness(root, { batchesByOp: {}, aboutResponses: {}, blockModelDownloads: true });
 try {
-  await cold.setPreferences({ filters: { hideAiGeneratedContent: true } });
+  await cold.setPreferences({ filters: { hideAiGeneratedContent: true, aiTextModel: 'legacy' } });
   await cold.context.setOffline(true);
   const failed = await cold.sendExtMessage('xalg:evaluate_ai_content', {
     detector: 'text', posts: [fixture(983001, texts[0]!.text)],

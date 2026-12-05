@@ -1,3 +1,5 @@
+import modernBundle from '../../models/modernbert.json';
+
 // Imported development weights remain private to this extension origin.
 export const SIEVE_Q8 = {
   name: 'Sieve w5810 QUInt8', size: 23820955,
@@ -7,18 +9,9 @@ export const SIEVE_FP16 = {
   name: 'Sieve w5810 FP16', size: 43772286,
   sha: '8392faaf0191c339ed76cf68861b1f4fac15da67e8669fa222e3181c59b2d748',
 };
-export const MODERN_TEXT = {
-  name: 'Tamarillo ModernBERT Q8', size: 70426604,
-  sha: '8d340b157e6d04f55b50571fbb80b0d83124bc3b9ec2c3a60427ce899d1c7485',
-};
-export const MODERN_TEXT_TOKENIZER = {
-  name: 'ModernBERT tokenizer.json', size: 3583327,
-  sha: 'c4d6854a74370769dcf674360468feb68f80d5c14ab4e9ebe388914f1e646a34',
-};
-export const MODERN_TEXT_TOKENIZER_CONFIG = {
-  name: 'ModernBERT tokenizer_config.json', size: 20836,
-  sha: 'c16f1b07f93d05be753ec0acf8cb511d895a8bdb09669f6b156df81e3f96c2eb',
-};
+export const MODERN_TEXT = modernBundle.files['model_quantized.onnx'];
+export const MODERN_TEXT_TOKENIZER = modernBundle.files['tokenizer.json'];
+export const MODERN_TEXT_TOKENIZER_CONFIG = modernBundle.files['tokenizer_config.json'];
 export const MODERN_TEXT_FILES = {
   'tokenizer.json': MODERN_TEXT_TOKENIZER,
   'tokenizer_config.json': MODERN_TEXT_TOKENIZER_CONFIG,

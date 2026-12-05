@@ -19,3 +19,5 @@ Thumbs.db
 .env.*
 /browser-profile*/
 /playwright/.auth/
+
+/.bundled-model-cache/

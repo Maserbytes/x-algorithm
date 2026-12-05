@@ -47,11 +47,22 @@ try {
   const initial = await command('status');
   console.log('Model status response', initial.ok, initial.error ?? '');
   assert.equal(initial.ok, true, JSON.stringify(initial));
-  for (const state of Object.values(initial.models) as any[]) {
-    assert.equal(state.installed, false);
-    assert.equal(state.stored, 0);
+  const modernCard = panel.getByRole('article', { name: 'ModernBERT Q8' });
+  for (const [id, state] of Object.entries(initial.models) as [string, any][]) {
+    if (!android && id === 'modernbert') {
+      assert.equal(state.bundled, true);
+      assert.equal(state.installed, true);
+      await modernCard.getByText('Included with FeedSculpt · ready offline').waitFor();
+      await modernCard.getByText('Selected', { exact: true }).waitFor();
+      assert.equal(await modernCard.getByRole('button', { name: 'Install', exact: true }).count(), 0);
+      assert.equal(await modernCard.getByRole('button', { name: 'Remove', exact: true }).count(), 0);
+      assert.equal((await command('remove', id)).ok, false);
+    } else {
+      assert.equal(state.installed, false);
+      assert.equal(state.stored, 0);
+    }
   }
-  if (process.argv.includes('--cancel')) {
+  if (android && process.argv.includes('--cancel')) {
     const card = panel.getByRole('article', { name: 'ModernBERT Q8' });
     await card.getByRole('button', { name: 'Install', exact: true }).click();
     await card.getByRole('progressbar').waitFor();
@@ -85,11 +96,33 @@ try {
   await advancedSummary.click();
   console.log('PASS collapsed Advanced models and availability-gated actions');
 
+  if (!android && process.argv.includes('--bundled')) {
+    const requests: string[] = [];
+    h.context.on('request', request => { if (/^https?:/.test(request.url())) requests.push(request.url()); });
+    await h.context.setOffline(true);
+    await h.setPreferences({ ragebait: { enabled: false }, filters: { hideAiGeneratedContent: true } });
+    const post = { id: '98014901', canonicalId: '98014901', authorHandle: 'fixture', authorId: '990011',
+      text: 'The garden had a row of bricks along the path. While I waited for the kettle to boil, I noticed the rain had finally stopped. I brought my shoes into the hall and left the muddy pair by the door.',
+      language: 'en', textHash: 'bundled-offline', formats: ['text'], media: [], sources: ['for_you'] };
+    const result = await h.sendExtMessage('xalg:evaluate_ai_content', { detector: 'text', posts: [post] });
+    assert.ok(result.ok && result.outcomes?.length === 1, JSON.stringify(result));
+    assert.ok(['no_evidence', 'ambiguous', 'likely'].includes(result.outcomes[0].outcome), JSON.stringify(result));
+    const status = await h.sendExtMessage('xalg:get_ai_status');
+    assert.equal(status.detectors.text.inferences > 0, true);
+    assert.deepEqual(requests.filter(url => /huggingface|xethub/.test(url)), []);
+    console.log('PASS fresh default ModernBERT ran offline with zero model download');
+    await h.setPreferences({ filters: { aiTextModel: 'legacy' } });
+    await h.cleanup(); h = await start();
+    const upgraded = await h.sendExtMessage('xalg:get_popup_state');
+    assert.equal(upgraded.prefs.filters.aiTextModel, 'legacy');
+    console.log('PASS persisted TMR selection survived extension reload');
+  }
   const fixtures = process.env.FEEDSCULPT_MODEL_FIXTURES;
   if (!process.argv.includes('--download') && !fixtures) {
     console.log('PASS clean installation, live system theme, manual persistence and all-tab widths:', android ? 'Android package' : 'desktop package');
   } else {
-    const choice = ['modernbert', 'tmr', 'tamarillo'].filter(id => !process.env.TEST_MODEL || process.env.TEST_MODEL === id);
+    const choice = ['modernbert', 'tmr', 'tamarillo'].filter(id =>
+      !initial.models[id]?.bundled && (!process.env.TEST_MODEL || process.env.TEST_MODEL === id));
     if (fixtures) {
       await ensureAdvancedOpen();
       for (const [id, directory, model] of [

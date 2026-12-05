@@ -1,4 +1,5 @@
 import { AI_MODELS_META } from './ai-content';
+import modernBundle from '../../models/modernbert.json';
 import {
   MODERN_TEXT, MODERN_TEXT_TOKENIZER, MODERN_TEXT_TOKENIZER_CONFIG, SIEVE_FP16, SIEVE_Q8,
   type ModelAsset,
@@ -12,7 +13,7 @@ const hf = (model: { id: string; revision: string }, path: string, file: ModelAs
 const tmr = (path: string, bytes: number, sha: string) => hf(AI_MODELS_META.text, path, asset(path, bytes, sha), true);
 const tamarillo = (path: string, bytes: number, sha: string) => hf(AI_MODELS_META.image, path, asset(path, bytes, sha), true);
 const modern = (path: string, file: ModelAsset) =>
-  hf({ id: 'Tamarillo/ai-text-forensics-guard-tiny-en', revision: '8d8113c4f95f37bc90dbfffab564bba2fc1ed5d4' }, path, file);
+  hf(modernBundle, path, file);
 export const MODEL_CATALOG = {
   tmr: { label: 'TMR Q8', files: [
     tmr('config.json', 866, 'd9d45b537b9cf386a0ce958f8b2f840b0529ed846e45c4e26bc53a62dcb06f1f'),
@@ -22,7 +23,7 @@ export const MODEL_CATALOG = {
   ] },
   modernbert: { label: 'ModernBERT Q8', files: [
     // The legacy loader only needs the original three manually installed assets.
-    { ...modern('onnx/config.json', asset('ModernBERT config.json', 1401, '982aee22a7bd7bef34a49dc10d13a786d76303b6ffb1bd14fb2b925ac818dd98')), optionalForUpgrade: true },
+    { ...modern('onnx/config.json', modernBundle.files['config.json']), optionalForUpgrade: true },
     modern('onnx/tokenizer_config.json', MODERN_TEXT_TOKENIZER_CONFIG),
     modern('onnx/tokenizer.json', MODERN_TEXT_TOKENIZER),
     modern('onnx/model_quantized.onnx', MODERN_TEXT),
