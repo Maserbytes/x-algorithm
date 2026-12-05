@@ -4,6 +4,12 @@
 
 The checkout at `D:/x-algorithm` is on branch `feat/next-gen-local-inference`. Preserve the working Sieve QUInt8 integration from `1063be1`. Sieve remains installed and selected in the existing Chrome profile, with AI-generated content filtering, strong model signals and developer diagnostics enabled. Tamarillo remains the product default for profiles that have not selected Sieve. Experimental weights are imported privately and stay in extension-origin storage until removed.
 
+### Actual Chrome toolbar popup width hotfix - December 5, 2026
+
+Compared d804f2b with the working 0e9f92f popup. The regression replaced the fixed intrinsic 380 px width with a viewport-based width inside a Chrome toolbar popup whose viewport depends on the document's preferred size. Reproduced an actual toolbar popup only 25 px wide; the regular tab fixture had a pre-sized viewport and had not detected it. The popup body now supplies a 380 px preferred width capped by its containing block, while the app fills the body and only scrolls vertically when needed. The six-tab grid and all Countries and ragebait controls are unchanged.
+
+Installed in place and opened the real Chrome toolbar popup. Clicked and verified Feed, Countries, Filters, Blocked, Ranking and More. Each measured 380 px wide with six tabs on one row; heights adapted to content and capped at 600 px. The expanded browser fixture also switched all six tabs at widths 320, 360 and 380 for both packages. Typecheck and both 44-file package contracts passed. Packages are suffixed toolbar-width. Compared against the installed d804f2b files: popup, service worker and timeline/bridge JS were byte-identical; no preferences were reset.
+
 ### Ragebait restriction and popup layout - December 5, 2026
 
 The popup uses six equal-width single-row tabs, including the shortened Blocked label. The Countries page keeps Block countries, shortens Block regions and no longer repeats the country check status; Feed still shows it. Tested both packaged popups at 320, 360 and 380 CSS pixels in Chromium. The Android package was built and tested at mobile widths, not on a physical phone.

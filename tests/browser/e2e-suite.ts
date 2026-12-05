@@ -1158,6 +1158,12 @@ await runTest('Ragebait popup and six tabs fit desktop and Android package width
       for (const width of [320, 360, 380]) {
         await h.page.setViewportSize({ width, height: 650 });
         assert.deepEqual(await nav.allTextContents(), ['Feed', 'Countries', 'Filters', 'Blocked', 'Ranking', 'More']);
+        for (const tab of await nav.all()) {
+          await tab.click();
+          const bounds = await h.page.locator('.xa-popup').boundingBox();
+          assert.equal(bounds?.width, width, 'Each section should retain the popup width');
+        }
+        await nav.first().click();
         assert.ok(await nav.evaluateAll((buttons) => {
           const boxes = buttons.map((button) => button.getBoundingClientRect());
           return boxes.every((box) => box.top === boxes[0]!.top && box.height === boxes[0]!.height &&
