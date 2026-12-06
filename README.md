@@ -6,13 +6,13 @@
 
 FeedSculpt (formerly X Algorithm) is a standalone Manifest V3 browser extension that filters the posts in X's own **For You** and **Following** timelines using a local recommendation engine. It does not build a second timeline. The main control is one **On/Off** switch; advanced settings are optional.
 
-**[Download FeedSculpt v1.3.0 Beta](https://github.com/Maserbytes/x-algorithm/releases/tag/v1.3.0)** · [Install](#install) · [Benchmarks](#verification-and-benchmarks)
+**[Download FeedSculpt v1.3.1 for desktop](https://github.com/Maserbytes/x-algorithm/releases/tag/v1.3.1)** · [Install](#install) · [Benchmarks](#verification-and-benchmarks)
 
 - **Offline AI detection on desktop:** Sieve QUInt8 for images and ModernBERT Q8 for text are bundled and selected on fresh installs. No model downloads, API keys or cloud inference.
 - **Country and ragebait filters:** choose countries or regions to block and decide how to handle unknown locations. Collapse or hide detected ragebait.
 - **Personalized ranking and Blocked Posts:** tune topics and ranking weights, and review posts that the extension filtered with the available reasons.
 
-No backend, subscriptions, or companion extensions are required. The GitHub beta is not a browser store listing.
+No backend, subscriptions, or companion extensions are required. The GitHub desktop ZIP is not a browser store listing.
 
 ## Screenshots
 
@@ -39,7 +39,7 @@ The engine is the same local stack as before — semantic encoder, 11-category r
 
 ### Chrome / Microsoft Edge (desktop)
 
-1. Download the desktop ZIP from the beta release and extract it.
+1. Download the desktop ZIP and SHA256SUMS.txt from the [v1.3.1 release](https://github.com/Maserbytes/x-algorithm/releases/tag/v1.3.1). Verify the ZIP, then extract it.
 2. Open the browser Extensions page, turn on **Developer mode**, and select **Load unpacked**. Choose the extracted folder containing the manifest.
 3. Sign in to X, open your Home feed, and pin FeedSculpt from the toolbar. To use the neural detectors, turn on AI-generated content filtering and choose **Disclosures and strong model signals**.
 4. **Upgrading an existing unpacked copy:** replace the files in the same folder and reload its existing extension card. Refresh open X tabs. Do not uninstall or move the folder if you want to keep the current extension identity, settings and locally stored models.
@@ -48,12 +48,9 @@ See [Chrome unpacked installation](https://developer.chrome.com/docs/extensions/
 
 ### Microsoft Edge on Android
 
-1. Download `feedsculpt-1.3.0-edge-android.zip` from the beta release. Use an Edge Android channel that exposes **Developer Options** (Microsoft's developer guide describes Canary or Beta).
-2. In **Settings → About Microsoft Edge**, tap the build number five times, then open **Developer Options**.
-3. If your version offers ZIP installation, select the original Android ZIP. If it only offers **Extension install by crx**, extract the ZIP on desktop and use **Pack extension** on the desktop Chrome/Edge Extensions page to create a genuine CRX. Transfer the CRX to Android and select it. Renaming a ZIP to `.crx` does not work. For upgrades of an existing packed install, reuse its signing key to retain the same extension ID; keep the key private.
-4. Open X in Edge and enable FeedSculpt from the browser's Extensions menu. If your version provides neither local installer, this beta is not installable through that build's normal extensions menu.
+Android distribution is moving to Microsoft Edge Add-ons. Starting with v1.3.1, the GitHub release carries the desktop ZIP only. A published Android store listing is not announced here yet.
 
-See [Microsoft's Android developer guide](https://github.com/microsoft/amplifier-browser-bridge/blob/main/docs/ANDROID.md). The beta Android ZIP has no neural inference or bundled detector weights. Physical Android compatibility is not yet verified; neural inference is planned for a future update.
+The Android build supports country and region filters, ragebait controls, content filtering, and personalized ranking. It does not include the desktop neural detectors or their bundled model weights. Physical Android compatibility has not been verified.
 
 ### Build from source
 
