@@ -30,6 +30,7 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
   const initialTuples = encodeL1Tuples([
     toL1GeoEntry(buildGeoMetadata({ accountId: '10', handle: 'account', platformLocation: 'Japan', locationAccurate: true })),
     toL1GeoEntry(buildGeoMetadata({ accountId: '11', handle: 'preblocked', platformLocation: 'India', locationAccurate: true })),
+    toL1GeoEntry(buildGeoMetadata({ accountId: '12', handle: 'late_rebind', platformLocation: 'Japan', locationAccurate: true })),
   ]);
 
   vi.stubGlobal('chrome', {
@@ -48,6 +49,8 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
               ['9101', 'IN'],
               ['9102', 'IN'],
               ['9103', 'IN'],
+              ['9104', 'IN'],
+              ['9105', 'IN'],
             ],
             swEpoch: 'epoch-1',
             l0Revision: 5,
@@ -346,6 +349,27 @@ it('hydrates L1 cache, evaluates DOM in bounded frames, reacts to L1 deltas, blo
   expect(enqueuedHandles.has('evicted_rep')).toBe(false);
   expect(enqueuedStaleItems.get('evicted_pri')).toBe('9101');
   expect(enqueuedStaleItems.has('preblocked')).toBe(false);
+
+  // The response can identify an account without including a post already mounted in X.
+  // One case has no L1 entry; the other has an older allowed owner of the same handle.
+  const lateBlocked = makeArticle('late-blocked', '7105', 'late_known');
+  const lateRebind = makeArticle('late-rebind', '7106', 'late_rebind');
+  await vi.waitFor(() => {
+    expect(seenContentIds.has('7105')).toBe(true);
+    expect(seenContentIds.has('7106')).toBe(true);
+  }, { timeout: 5000 });
+  expect(lateBlocked.hasAttribute('data-xa-hidden')).toBe(false);
+  expect(lateRebind.hasAttribute('data-xa-hidden')).toBe(false);
+  capturedPayload([
+    { id: '9104', handle: 'late_known', updatedAt: nowTs + 1 },
+    { id: '9105', handle: 'late_rebind', updatedAt: nowTs + 1 },
+  ], [], nowTs + 1);
+  await vi.waitFor(() => {
+    expect(lateBlocked.getAttribute('data-xa-reason')).toContain('India');
+    expect(lateRebind.getAttribute('data-xa-reason')).toContain('India');
+  });
+  expect(getComputedStyle(lateBlocked).display).toBe('none');
+  expect(getComputedStyle(lateRebind).display).toBe('none');
 
   // Native ads in other surfaces stay hidden while organic video with placementTracking stays visible
   const otherSurface = document.createElement('aside');

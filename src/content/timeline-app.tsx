@@ -157,13 +157,14 @@ function resolveDomNumericAuthorId(
     }
   }
   const l1Match = l1Cache.peek(null, normHandle);
+  const mapped = trustedHandleToId.get(normHandle);
+  if (mapped && (!l1Match || mapped.observedAt >= l1Match.updatedAt)) {
+    return mapped.id;
+  }
   if (l1Match && NUMERIC_ID_RE.test(l1Match.accountId) && l1Match.handle === normHandle) {
     return l1Match.accountId;
   }
-  const mapped = trustedHandleToId.get(normHandle);
-  if (mapped && NUMERIC_ID_RE.test(mapped.id)) {
-    return mapped.id;
-  }
+  if (mapped) return mapped.id;
   return `handle:${normHandle}`;
 }
 
@@ -1669,6 +1670,8 @@ function handleTimelineCaptured(payload: TimelineCapturedPayload): void {
       if (set) {
         for (const card of set) {
           if (card.isConnected) {
+            // Re-read the author's ID even if the DOM and geo revision stayed unchanged.
+            domMutatedCards.add(card);
             dirtyCards.add(card);
             anyDirty = true;
           }

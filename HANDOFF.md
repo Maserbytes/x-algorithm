@@ -1,5 +1,17 @@
 # FeedSculpt engineering handoff · 4 December 2026
 
+## Country-filter hotfix · December 6, 2026
+
+Started from published v1.3.0 and the integration tip 3f86540. The existing Chrome install loaded D:/x-algorithm/dist. Its popup showed feed filtering on, India checked, Smooth mode and unknown locations set to Leave them alone.
+
+- For mounted timeline cards, a new numeric author identity now invalidates the settled DOM evaluation. When the same handle has an older allowed L1 owner, the newer trusted X observation supplies the ID. Exact per-post identities still take priority. The normal L0/L1 evaluator decides the block.
+- During pre-render filtering, opaque user identifiers no longer replace a valid numeric tweet-author fallback. The same resolved identity keys inline X location metadata, including for quote and repost authors.
+- Replayed the two new fixture paths against the released source in a detached worktree. Both failed there and passed on the hotfix. The full Vitest run passed 143 tests in 32 files with one optional test skipped. Typecheck passed. The package contract verified 59 desktop files and 46 Android files.
+- The same Chrome extension was restored to On after the build replaced its unpacked files. The signed-in For You smoke test observed one South Asia block computed as hidden through two scrolls. Following rendered eight cards in the sample, and the tab was returned to For You. The user's originally reported posts were not identified or reproduced in that session. Smooth still allows accounts whose location remains unknown and Strict retains its original withholding policy.
+- Development ZIPs are release/feedsculpt-1.3.0-chrome-edge-desktop.zip and release/feedsculpt-1.3.0-edge-android.zip. The verified Sieve source is supplied to the build through FEEDSCULPT_SIEVE_ONNX. The unpacked desktop runtime was exercised in Chrome. Physical Edge Android was not tested. The published tag and release stay at 3f86540.
+
+
+
 ## v1.3.0 distributable candidate - December 5, 2026
 
 Starting checkpoint: `aeb0a5918d948046d342d935f392b46ce3c222ec`. The maintainer reported confirmation from the original Sieve developer for the exact verified QUInt8 artifact; see [Sieve licensing](SIEVE-LICENSING.md). The standard desktop ZIP includes the unchanged QUInt8 and ModernBERT Q8 defaults, offline-ready on clean installs. Android continues without bundled detectors. Preserve the original unpacked Chrome path, preferences, installed files and cache when updating. Keep model weights out of Git. Do not publish or merge without explicit approval.

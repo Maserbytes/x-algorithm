@@ -1127,13 +1127,22 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
             result: {
               __typename: 'Tweet',
               rest_id: '8102',
-              core: { user_results: { result: {} } },
-              legacy: { id_str: '8102', user_id_str: '7703', full_text: 'Missing screen_name, only user_id_str' },
+              core: { user_results: { result: { rest_id: 'opaque-user-key' } } },
+              legacy: { id_str: '8102', user_id_str: '7703', full_text: 'Numeric author ID only on the tweet' },
             },
           },
         },
       },
     };
+
+    const inlineIndiaEntry = structuredClone(numericOnlyEntry);
+    inlineIndiaEntry.entryId = 'tweet-8106';
+    inlineIndiaEntry.sortIndex = '8106';
+    const inlineTweet = inlineIndiaEntry.content.itemContent.tweet_results.result;
+    inlineTweet.rest_id = '8106';
+    inlineTweet.legacy.id_str = '8106';
+    inlineTweet.legacy.user_id_str = '7706';
+    Object.assign(inlineTweet.core.user_results.result, { about_profile: { account_based_in: 'India' } });
 
     // 3. Repost where target tweet author is missing but reposter (reposter_lk) is in South Asia -> blocked!
     const repostBlockedEntry = {
@@ -1225,7 +1234,7 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
               instructions: [
                 {
                   type: 'TimelineAddEntries',
-                  entries: [wrappedEntry, numericOnlyEntry, repostBlockedEntry, quotedLkEntry, unresolvableEntry, cursorEntry],
+                  entries: [wrappedEntry, numericOnlyEntry, inlineIndiaEntry, repostBlockedEntry, quotedLkEntry, unresolvableEntry, cursorEntry],
                 },
               ],
             },
@@ -1240,7 +1249,8 @@ describe('v1.3.0 Coordinated GeoLookupScheduler & PerfDiagnostics', () => {
     });
 
     expect(res.emittedTweetCount).toBe(0);
-    expect(res.blocked).toHaveLength(4);
+    expect(res.blocked).toHaveLength(5);
+    expect(res.blocked.find((row) => row.postId === '8106')).toMatchObject({ matchedLocationCode: 'IN' });
     expect(res.withheld.some((w) => w.id === '8105')).toBe(true);
     expect(res.bottomCursor).toBe('cur_bottom_1');
   });

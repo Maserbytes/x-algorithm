@@ -82,7 +82,9 @@ function extractUserIds(rawUser: any, fallbackUserId?: string): { id: string; ha
   if (user.__typename === 'UserUnavailable' || user.__typename === 'UserTombstone') {
     return rawFallbackId ? { id: rawFallbackId, handle: '' } : null;
   }
-  const id = String(user.rest_id || user.id_str || rawFallbackId || '').trim();
+  const restId = String(user.rest_id ?? '').trim();
+  const legacyId = String(user.id_str ?? '').trim();
+  const id = NUMERIC_USER_ID_RE.test(restId) ? restId : NUMERIC_USER_ID_RE.test(legacyId) ? legacyId : rawFallbackId;
   const handle = normalizeHandle(user.core?.screen_name || user.legacy?.screen_name || user.screen_name);
   if (!handle) {
     return NUMERIC_USER_ID_RE.test(id) ? { id, handle: '' } : null;
@@ -132,13 +134,14 @@ function hasIdentifiableTweetContent(rawResult: any, itemContent: any): boolean 
 
 function seedInlineAboutGeo(
   rawUser: any,
+  author: { id: string; handle: string } | null,
   cache: L1CountryCache | undefined,
   now: number,
   collected?: Map<string, L1GeoEntry>,
   l0?: L0BlockedAccounts | null,
   country?: CountrySettings,
 ): void {
-  if (!cache) return;
+  if (!cache || !author) return;
   const user = unwrapUserResult(rawUser);
   if (!user || typeof user !== 'object') return;
   const about = user.about_profile ?? user.aboutProfile;
@@ -147,9 +150,7 @@ function seedInlineAboutGeo(
   const platformLocation = typeof rawLoc === 'string' ? rawLoc.trim() : '';
   if (!platformLocation) return;
 
-  const id = String(user.rest_id || user.id_str || '');
-  const handle = normalizeHandle(user.core?.screen_name || user.legacy?.screen_name || user.screen_name);
-  if (!handle && !NUMERIC_USER_ID_RE.test(id)) return;
+  const { id, handle } = author;
 
   const resolved = resolvePlatformLocation(platformLocation);
   const accurateRaw = about.location_accurate ?? about.locationAccurate;
@@ -224,8 +225,8 @@ function extractAuthorsFromTweetResult(
     tweetNode.user_results ||
     rawResult.core?.user_results ||
     rawResult.user_results;
-  seedInlineAboutGeo(primaryUserRaw, cache, now, collectedGeo, l0, country);
   const primaryAuthor = extractUserIds(primaryUserRaw, legacy?.user_id_str || rawResult.legacy?.user_id_str);
+  seedInlineAboutGeo(primaryUserRaw, primaryAuthor, cache, now, collectedGeo, l0, country);
   const repostResult =
     legacy?.retweeted_status_result?.result ||
     legacy?.retweeted_status_result ||
@@ -236,12 +237,12 @@ function extractAuthorsFromTweetResult(
   const isRepost = Boolean(repostResult || legacy?.retweeted_status_id_str);
   const targetTweet = isRepost ? unwrapTweetResult(repostResult) : tweetNode;
   const targetUserRaw = targetTweet?.core?.user_results || targetTweet?.user_results;
-  if (isRepost && targetUserRaw) {
-    seedInlineAboutGeo(targetUserRaw, cache, now, collectedGeo, l0, country);
-  }
   const targetAuthor = isRepost
     ? extractUserIds(targetUserRaw, targetTweet?.legacy?.user_id_str || legacy?.retweeted_status_user_id_str)
     : primaryAuthor;
+  if (isRepost && targetUserRaw) {
+    seedInlineAboutGeo(targetUserRaw, targetAuthor, cache, now, collectedGeo, l0, country);
+  }
   const id = String(tweetNode.rest_id || rawResult.rest_id || legacy?.id_str || '');
   if (!id || (!targetAuthor && !primaryAuthor)) return null;
 
@@ -263,10 +264,11 @@ function extractAuthorsFromTweetResult(
     rawResult.quoted_status_result;
   const quotedTweet = unwrapTweetResult(quotedRaw);
   const quotedUserRaw = quotedTweet?.core?.user_results || quotedTweet?.user_results;
+  const quotedAuthor = extractUserIds(quotedUserRaw, quotedTweet?.legacy?.user_id_str);
   if (quotedUserRaw) {
-    seedInlineAboutGeo(quotedUserRaw, cache, now, collectedGeo, l0, country);
+    seedInlineAboutGeo(quotedUserRaw, quotedAuthor, cache, now, collectedGeo, l0, country);
   }
-  pushAuthor(extractUserIds(quotedUserRaw, quotedTweet?.legacy?.user_id_str));
+  pushAuthor(quotedAuthor);
 
   const targetUserRawObj = targetUserRaw ? unwrapUserResult(targetUserRaw) : unwrapUserResult(primaryUserRaw);
   const leadAuthor = authors[0]!;
